@@ -1963,6 +1963,9 @@ private:
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
+            // startup adapters are already applied to the model; recording them keeps the first
+            // request from looking like an adapter change and clearing a restored prompt
+            slot.lora                   = params_base.lora_adapters;
 
             if (has_cap_tts()) {
                 slot.tts.ctx.init(ctx_tgt, mctx);
@@ -2032,10 +2035,18 @@ private:
             // Native MTP uses the target model's own tensors; an external draft would need a separate file identity.
             const bool native_mtp = spec && ctx_dft && !has_draft && !params_base.speculative.has_synth() &&
                     types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
-            if (mctx || ctx_spf || params_base.embedding || params_base.ctx_shift ||
-                    !params_base.lora_adapters.empty() || !params_base.control_vectors.empty() ||
+            // Static adapters and a projector are part of the cache identity: the key hashes every
+            // adapter (with its scale) and the projector file, so a saved state is only reused by a
+            // worker configured the same way. Two contracts keep that identity valid:
+            //   - adapters must not change at runtime (see the SET_LORA handler);
+            //   - prompts carrying media are never persisted, because the token comparison cannot
+            //     tell two different images of the same size apart.
+            // Audio-generation projectors change the batch/output contract and stay unsupported.
+            const bool audio_gen = !params_base.mmproj.path.empty() &&
+                    mtmd_get_cap_from_file(params_base.mmproj.path.c_str()).gen_audio;
+            if (audio_gen || ctx_spf || params_base.embedding || params_base.ctx_shift ||
                     (!no_spec && !native_mtp) || decision.type != COMMON_DECISION_TYPE_NONE) {
-                SRV_ERR("%s", "--cache-dir requires a text model without adapters or context shift, with native MTP or no speculation\n");
+                SRV_ERR("%s", "--cache-dir requires a text or vision model with fixed adapters, without context shift, with native MTP or no speculation\n");
                 return false;
             }
             try {
@@ -2375,6 +2386,12 @@ private:
         dash_sample();
 
         // per-request lora if given, otherwise the global config
+        if (disk_prompt_cache && !task.params.lora.empty()) {
+            // the cache identity covers the startup adapters; an override would compute state the key cannot describe
+            send_error(task, "per-request adapters are not supported with --cache-dir; "
+                    "set the adapter weights and scales at startup", ERROR_TYPE_NOT_SUPPORTED);
+            return false;
+        }
         auto task_loras = task.params.lora.empty() ? params_base.lora_adapters : construct_lora_list(task.params.lora);
         if (!are_lora_equal(task_loras, slot.lora)) {
             // if lora has changed, check to see if the cache should be cleared
@@ -3624,6 +3641,8 @@ private:
     void save_disk_prompt(const server_slot & slot) {
         const auto boundary = slot.disk_cache_prompt_tokens;
         if (boundary < 8 || slot.prompt.tokens.size() < boundary) { return; }
+        // a text-only comparison of the saved prefix cannot distinguish different images
+        if (slot.prompt.tokens.has_media()) { return; }
         try {
             const auto & tokens = slot.prompt.tokens;
             for (const auto & entry : disk_prompt_cache->entries()) {
@@ -3653,6 +3672,8 @@ private:
     }
 
     void restore_disk_prompt(server_slot & slot, const server_tokens & tokens) {
+        // only text prompts are persisted, and a media prompt must not match one by token count
+        if (tokens.has_media()) { return; }
         bool started = false;
         try {
             const auto entries = disk_prompt_cache->entries();
@@ -4091,6 +4112,12 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SET_LORA:
                 {
+                    if (disk_prompt_cache) {
+                        send_error(task.id, "changing adapters is not supported with --cache-dir; "
+                                "restart the server with the required adapter weights and scales",
+                                ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
                     auto new_loras = construct_lora_list(task.set_lora);
                     // logging
                     for (size_t i = 0; i < new_loras.size(); ++i) {

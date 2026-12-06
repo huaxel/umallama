@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
@@ -26,6 +27,12 @@ def server(args, cache_dir, log_path, *, ctx=2048, limit=256, extra_args=()):
     if cache_dir is not None:
         command += ["--cache-dir", str(cache_dir), "--cache-dir-max", str(limit)]
     command.extend(extra_args)
+    # a load that cannot fit is killed by the OOM killer and looks like a flaky cache
+    need_mib = float(os.environ.get("HALOBOX_PROBE_MIN_FREE_MIB", "1024"))
+    with open("/proc/meminfo") as meminfo:
+        available_mib = next(int(line.split()[1]) for line in meminfo if line.startswith("MemAvailable:")) / 1024
+    if available_mib < need_mib:
+        raise RuntimeError(f"needs {need_mib:.0f} MiB free, {available_mib:.0f} MiB available")
     with log_path.open("wb") as log:
         with subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as proc:
             try:
@@ -56,6 +63,136 @@ def complete(base, prompt, *, cache_prompt=True, n_predict=8):
                       headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=float(os.environ.get("HALOBOX_PROBE_REQUEST_SEC", "30"))) as response:
         return json.load(response)
+
+
+def chat_image(base, image_url, question="What colour is this image? Answer with one word."):
+    payload = {"messages": [{"role": "user", "content": [
+        {"type": "text", "text": question},
+        {"type": "image_url", "image_url": {"url": image_url}}]}],
+        "temperature": 0, "max_tokens": 8}
+    request = Request(f"{base}/v1/chat/completions", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    with urlopen(request, timeout=float(os.environ.get("HALOBOX_PROBE_REQUEST_SEC", "30"))) as response:
+        return json.load(response)
+
+
+def solid_png(rgb, size=64):
+    """Smallest useful vision fixture; avoids a binary test asset and numpy."""
+    import base64
+    import struct
+    import zlib
+
+    raw = b"".join(b"\x00" + bytes(rgb) * size for _ in range(size))
+
+    def chunk(tag, data):
+        body = tag + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)) +
+           chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+def check_adapters(args, root):
+    """A startup adapter and its scale are part of the cache identity."""
+    if not args.lora:
+        raise ValueError("--adapter-checks requires --lora")
+    # small workload: CPU loads of a large base model must still finish quickly
+    prompt = "List the capital city. Return only the city name.\n" + "Reference: copper, nickel, tin.\n" * 6 + "Country: France\nCity:"
+    n_predict = 4
+    warm_extra = ("--lora", args.lora)
+    other_extra = ("--lora-scaled", f"{args.lora}:0.5")
+    cache = root / "adapter"
+    cache.mkdir(mode=0o700)
+    with server(args, cache, root / "adapter-seed.log", ctx=1024, limit=4096, extra_args=warm_extra) as base:
+        cold = complete(base, prompt, n_predict=n_predict)
+        complete(base, "Unrelated task: count to five.")
+    with server(args, cache, root / "adapter-restart.log", ctx=1024, limit=4096, extra_args=warm_extra) as base:
+        warm = complete(base, prompt, n_predict=n_predict)
+        overridden = per_request_lora(base, prompt)
+        changed = post_lora_adapters(base, [{"id": 0, "scale": 0.25}])
+    if warm["timings"].get("cache_n", 0) == 0 or warm["timings"]["prompt_n"] * 2 >= cold["timings"]["prompt_n"]:
+        raise AssertionError("startup adapter did not reuse the persisted prompt")
+    if warm["content"] != cold["content"]:
+        raise AssertionError(f"adapter restart output differs: {warm['content']!r} != {cold['content']!r}")
+    if changed is None or changed.get("success"):
+        raise AssertionError("changing adapter scales must be refused while disk cache is on")
+    if overridden:
+        raise AssertionError("a per-request adapter override must be refused while disk cache is on")
+    with server(args, cache, root / "adapter-scale.log", ctx=1024, limit=4096, extra_args=other_extra) as base:
+        rescaled = complete(base, prompt, n_predict=n_predict)
+    if rescaled["timings"].get("cache_n") != 0:
+        raise AssertionError("a different adapter scale reused another scale's state")
+    print(f"Adapters: startup adapter reused {warm['timings']['cache_n']} of {cold['timings']['prompt_n']} tokens, "
+          f"scale change refused ({changed.get('status')}), rescaled reuse {rescaled['timings'].get('cache_n')}")
+    return cold
+
+
+def per_request_lora(base, prompt):
+    payload = {"prompt": prompt, "temperature": 0, "n_predict": 2, "cache_prompt": True,
+               "lora": [{"id": 0, "scale": 0.5}]}
+    request = Request(f"{base}/completion", data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=30) as response:
+            return bool(json.load(response).get("content") is not None)
+    except HTTPError as err:
+        if err.code not in (400, 501):
+            raise
+        return False
+    except URLError as err:
+        raise RuntimeError(f"server stopped answering after the adapter override: {err}") from None
+
+
+def post_lora_adapters(base, body):
+    request = Request(f"{base}/lora-adapters", data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            return json.load(response)
+    except HTTPError as err:
+        return {"success": False, "status": err.code, "body": err.read().decode(errors="replace")}
+
+
+def cached_tokens(response):
+    return (response.get("usage", {}).get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+
+
+def check_vision(args, root, prompt):
+    """Text prompts reuse; media prompts are never persisted or restored."""
+    if not args.mmproj:
+        raise ValueError("--vision-checks requires --mmproj")
+    extra = ("--mmproj", args.mmproj)
+    image = solid_png((200, 30, 30))
+    cache = root / "vision"
+    cache.mkdir(mode=0o700)
+    with server(args, cache, root / "vision-seed.log", extra_args=extra) as base:
+        cold = complete(base, prompt)
+        complete(base, "Unrelated task: count to five.")
+        image_cold = chat_image(base, image)
+        text_entries = list(cache.glob("slot-v1-*/entry-*"))
+        # the image prompt must not have added an entry of its own
+        image_tokens = image_cold.get("usage", {}).get("prompt_tokens", -1)
+        if any(f"-{image_tokens}-" in path.name for path in text_entries):
+            raise AssertionError("an image prompt was persisted to the disk cache")
+        persisted = len(text_entries)
+    with server(args, cache, root / "vision-restart.log", extra_args=extra) as base:
+        warm = complete(base, prompt)
+        image_warm = chat_image(base, image)
+    if warm["timings"].get("cache_n", 0) == 0:
+        raise AssertionError("text prompt on a vision model did not reuse the disk cache")
+    if warm["content"] != cold["content"]:
+        raise AssertionError("vision-model text restart output differs from cold")
+    if image_warm["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0) != 0:
+        raise AssertionError("an image prompt reused cached state")
+    if cached_tokens(image_warm) != 0:
+        raise AssertionError("an image prompt reused cached state")
+    after = len(list(cache.glob("slot-v1-*/entry-*")))
+    if after != persisted:
+        raise AssertionError("the image request changed the persisted entry set")
+    print(f"Vision: text reused {warm['timings']['cache_n']} tokens; image prompt "
+          f"({image_tokens} tokens) stayed cold with {after} text entries")
+    return cold
 
 
 def draft_metrics(base):
@@ -116,6 +253,10 @@ def main():
     modes.add_argument("--storage-checks", action="store_true", help="verify storage and locking (uses PORT and PORT+1)")
     modes.add_argument("--shard-identity-checks", action="store_true", help="verify that replacing a later shard invalidates cache")
     modes.add_argument("--mtp-checks", action="store_true", help="verify native MTP target and draft restore on an MTP GGUF")
+    modes.add_argument("--adapter-checks", action="store_true", help="verify startup adapters reuse cache and runtime scale changes are refused")
+    modes.add_argument("--vision-checks", action="store_true", help="verify text reuse and that media prompts are never persisted")
+    parser.add_argument("--lora", help="adapter GGUF for --adapter-checks")
+    parser.add_argument("--mmproj", help="projector GGUF for --vision-checks")
     args = parser.parse_args()
     repeats = 10 if args.mtp_checks else 45
     prefix = "List the capital city. Return only the city name.\n" + "Reference material: copper, nickel, tin.\n" * repeats
@@ -129,6 +270,12 @@ def main():
         root = Path(tmp)
         if args.shard_identity_checks:
             check_shard_identity(args, root, original)
+            return
+        if args.adapter_checks:
+            check_adapters(args, root)
+            return
+        if args.vision_checks:
+            check_vision(args, root, original)
             return
         for name, prompt in (("exact", original), ("changed", changed)):
             cache = root / name
