@@ -20,6 +20,9 @@
 // all the LLM architectures known to the library
 LLAMA_API std::vector<llm_arch> llama_arch_all();
 
+// Files opened by the model loader, in load order (includes split and PLE files).
+LLAMA_API const std::vector<std::string> & llama_model_source_paths(const llama_model * model);
+
 // the canonical name of an architecture (e.g. "llama"), or "unknown"
 LLAMA_API const char * llama_arch_name(llm_arch arch);
 

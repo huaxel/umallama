@@ -1366,6 +1366,7 @@ struct llama_model::impl {
 
     size_t n_bytes = 0;
 
+    std::vector<std::string> source_paths;
     std::string desc_str;
 
     llama_ftype ftype = LLAMA_FTYPE_ALL_F32;
@@ -1470,6 +1471,11 @@ llama_model::~llama_model() {
 void llama_model_base::load_stats(llama_model_loader & ml) {
     pimpl->n_elements = ml.n_elements;
     pimpl->n_bytes = ml.n_bytes;
+    pimpl->source_paths = ml.fnames;
+}
+
+const std::vector<std::string> & llama_model_source_paths(const llama_model * model) {
+    return model->pimpl->source_paths;
 }
 
 void llama_model_base::load_hparams(llama_model_loader & ml) {

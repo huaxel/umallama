@@ -152,13 +152,6 @@ int main(int argc, char ** argv) {
 
     const llama_vocab * vocab = llama_model_get_vocab(model);
 
-    llama_context_params ctx_params = llama_context_default_params();
-    llama_context * ctx = llama_init_from_model(model, ctx_params);
-    if (!ctx) {
-        LOG_ERR("error: could not create context.\n");
-        return 1;
-    }
-
     // read entire prompt from stdin?
     if (params.tokenize_stdin) {
         std::stringstream stdin_buffer;
@@ -197,7 +190,7 @@ int main(int argc, char ** argv) {
         } else {
             bool invalid_utf8 = false;
             printf("%6d -> '", tokens[i]);
-            write_utf8_cstr_to_stdout(common_token_to_piece(ctx, tokens[i]).c_str(), invalid_utf8);
+            write_utf8_cstr_to_stdout(common_token_to_piece(vocab, tokens[i]).c_str(), invalid_utf8);
             if (invalid_utf8) {
                 printf("' (utf-8 decode failure)\n");
             } else {
@@ -215,7 +208,6 @@ int main(int argc, char ** argv) {
     }
 
     // silence valgrind
-    llama_free(ctx);
     llama_model_free(model);
 
     return 0;

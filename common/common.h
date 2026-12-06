@@ -738,6 +738,8 @@ struct common_params {
     std::string ctx_checkpoints_dir;     // context checkpoints beyond ctx_checkpoints_ram_mib go to unlinked files here
     int32_t ctx_checkpoints_ram_mib = 8192; // with ctx_checkpoints_dir: checkpoint memory kept before the oldest are written
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+    std::string cache_dir_path;          // persistent prompt cache root
+    int32_t cache_dir_max_mib = 32768;    // per-identity disk limit, 0 disables, -1 unlimited
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
 
     // llama-connect params

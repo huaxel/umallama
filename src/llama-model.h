@@ -1102,6 +1102,8 @@ protected:
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+
+    friend const std::vector<std::string> & llama_model_source_paths(const llama_model * model);
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

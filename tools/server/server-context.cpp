@@ -7,6 +7,7 @@
 #include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
+#include "server-prompt-disk.h"
 #include "server-queue.h"
 #include "server-realtime.h"
 #include "server-schema.h"
@@ -51,6 +52,169 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+static void server_prompt_cache_key_add_file(
+        std::ostringstream & key,
+        const char * label,
+        const std::string & path) {
+    key << label << '=' << path.size() << ':' << path;
+    if (path.empty()) {
+        key << "\n";
+        return;
+    }
+
+    std::error_code ec;
+    const auto absolute_path = std::filesystem::absolute(path, ec);
+    if (!ec) {
+        const std::string normalized = absolute_path.lexically_normal().string();
+        key << '|' << normalized.size() << ':' << normalized;
+    }
+
+    // Resolve symlinks so retargeting a model path cannot reuse same-size, same-mtime state.
+    ec.clear();
+    const auto resolved_path = std::filesystem::canonical(path, ec);
+    if (!ec) {
+        const std::string resolved = resolved_path.lexically_normal().string();
+        key << "|target=" << resolved.size() << ':' << resolved;
+
+#ifdef _WIN32
+        HANDLE file = CreateFileW(resolved_path.c_str(), FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (GetFileInformationByHandle(file, &info)) {
+                key << "|file=" << info.dwVolumeSerialNumber << ':'
+                    << info.nFileIndexHigh << ':' << info.nFileIndexLow;
+            }
+            CloseHandle(file);
+        }
+#else
+        struct stat info{};
+        if (stat(resolved_path.c_str(), &info) == 0) {
+            key << "|file=" << info.st_dev << ':' << info.st_ino;
+        }
+#endif
+    }
+
+    ec.clear();
+    const auto size = std::filesystem::file_size(path, ec);
+    key << "|size=" << (ec ? 0 : size);
+
+    ec.clear();
+    const auto modified = std::filesystem::last_write_time(path, ec);
+    key << "|mtime=" << static_cast<long long>(ec ? 0 : modified.time_since_epoch().count()) << "\n";
+}
+
+static std::string server_prompt_cache_key(
+        const common_params & params,
+        const llama_context * ctx_tgt,
+        const llama_context * ctx_dft) {
+    std::ostringstream key;
+    key << "format=slot-cache-v2\n";
+    key << "commit=" << llama_commit() << "\n";
+    const auto & paths = llama_model_source_paths(llama_get_model(ctx_tgt));
+    if (paths.empty()) {
+        throw std::runtime_error("no local model files available for disk cache identity");
+    }
+    key << "model_files=" << paths.size() << "\n";
+    for (const auto & path : paths) {
+        if (!std::filesystem::is_regular_file(path)) {
+            throw std::runtime_error("cannot identify disk cache model source: " + path);
+        }
+        server_prompt_cache_key_add_file(key, "model_file", path);
+    }
+    server_prompt_cache_key_add_file(key, "draft", params.speculative.draft.mparams.path);
+    server_prompt_cache_key_add_file(key, "mmproj", params.mmproj.path);
+
+    key << "n_ctx_tgt=" << llama_n_ctx(ctx_tgt) << "\n";
+    key << "n_batch_tgt=" << llama_n_batch(ctx_tgt) << "\n";
+    key << "n_ubatch_tgt=" << llama_n_ubatch(ctx_tgt) << "\n";
+    key << "n_ctx_dft=" << (ctx_dft ? llama_n_ctx(ctx_dft) : 0) << "\n";
+    key << "n_batch_dft=" << (ctx_dft ? llama_n_batch(ctx_dft) : 0) << "\n";
+    key << "n_ubatch_dft=" << (ctx_dft ? llama_n_ubatch(ctx_dft) : 0) << "\n";
+    key << "n_parallel=" << params.n_parallel << "\n";
+    key << "cache_type_k=" << (int) params.cache_type_k << "\n";
+    key << "cache_type_v=" << (int) params.cache_type_v << "\n";
+    key << "draft_cache_type_k=" << (int) params.speculative.draft.cache_type_k << "\n";
+    key << "draft_cache_type_v=" << (int) params.speculative.draft.cache_type_v << "\n";
+    if (ctx_dft) {
+        const auto & draft = params.speculative.draft;
+        key << "spec_type=draft-mtp\n";
+        key << "exact_request_boundary=1\n";
+        key << "draft_n_gpu_layers=" << draft.n_gpu_layers << "\n";
+        key << "draft_n_max=" << draft.n_max << "\n";
+        key << "draft_n_min=" << draft.n_min << "\n";
+        key << "draft_n_seq_rs=" << llama_n_rs_seq(ctx_dft) << "\n";
+        key << "target_n_seq_rs=" << llama_n_rs_seq(ctx_tgt) << "\n";
+        key << "draft_backend_sampling=" << draft.backend_sampling << "\n";
+        key << "draft_probabilistic=" << draft.probabilistic << "\n";
+        key << "draft_adaptive=" << draft.adaptive << "\n";
+        key << "draft_max_slots=" << draft.max_slots << "\n";
+        key << "draft_mtp_vocab=" << draft.mtp_vocab << "\n";
+        key << "draft_vocab_dynamic=" << draft.vocab_dynamic << "\n";
+        key << std::hexfloat << "draft_p_min=" << draft.p_min << "\n";
+        key << "draft_p_split=" << draft.p_split << "\n";
+        key << "draft_mtp_pcum=" << draft.mtp_pcum << "\n";
+    }
+    key << "swa_full=" << params.swa_full << "\n";
+    key << "kv_unified=" << params.kv_unified << "\n";
+    key << "flash_attn=" << (int) params.flash_attn_type << "\n";
+    key << "n_gpu_layers=" << params.n_gpu_layers << "\n";
+    key << "no_kv_offload=" << params.no_kv_offload << "\n";
+    key << "rope_scaling_type=" << static_cast<int>(params.rope_scaling_type) << "\n";
+    key << "pooling_type=" << static_cast<int>(params.pooling_type) << "\n";
+    key << "attention_type=" << static_cast<int>(params.attention_type) << "\n";
+    key << "embedding=" << params.embedding << "\n";
+    key << "lora_init_without_apply=" << params.lora_init_without_apply << "\n";
+    key << "control_vector_layer_start=" << params.control_vector_layer_start << "\n";
+    key << "control_vector_layer_end=" << params.control_vector_layer_end << "\n";
+
+    key << std::hexfloat;
+    key << "rope_freq_base=" << params.rope_freq_base << "\n";
+    key << "rope_freq_scale=" << params.rope_freq_scale << "\n";
+    key << "yarn_ext_factor=" << params.yarn_ext_factor << "\n";
+    key << "yarn_attn_factor=" << params.yarn_attn_factor << "\n";
+    key << "yarn_beta_fast=" << params.yarn_beta_fast << "\n";
+    key << "yarn_beta_slow=" << params.yarn_beta_slow << "\n";
+    key << "yarn_orig_ctx=" << params.yarn_orig_ctx << "\n";
+    for (const auto & override : params.kv_overrides) {
+        if (override.key[0] == '\0') {
+            break;
+        }
+        const std::string name(override.key);
+        key << "kv_override=" << name.size() << ':' << name << "|type=" << static_cast<int>(override.tag) << "|value=";
+        switch (override.tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:
+                key << override.val_i64;
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
+                key << override.val_f64;
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:
+                key << override.val_bool;
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR: {
+                const std::string value(override.val_str);
+                key << value.size() << ':' << value;
+            } break;
+            default:
+                key << "unknown";
+                break;
+        }
+        key << "\n";
+    }
+    for (const auto & lora : params.lora_adapters) {
+        server_prompt_cache_key_add_file(key, "lora", lora.path);
+        key << "lora_scale=" << lora.scale << "\n";
+    }
+    for (const auto & control_vector : params.control_vectors) {
+        server_prompt_cache_key_add_file(key, "control_vector", control_vector.fname);
+        key << "control_vector_strength=" << control_vector.strength << "\n";
+    }
+
+    return key.str();
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -351,6 +515,9 @@ struct server_slot {
     slot_state state = SLOT_STATE_IDLE;
 
     server_prompt prompt;
+
+    // 0 means the request did not opt in to a persistent cache entry.
+    size_t disk_cache_prompt_tokens = 0;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
         if (prompt.tokens.size() == 0) {
@@ -1177,6 +1344,7 @@ private:
     int n_empty_consecutive = 0;
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
+    std::unique_ptr<server_prompt_disk> disk_prompt_cache;
 
     // --ctx-checkpoints-dir: the checkpoints whose state is still in memory, oldest first
     mutable std::list<std::weak_ptr<common_prompt_checkpoint>> ckpt_in_mem;
@@ -1856,6 +2024,29 @@ private:
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
         }
 
+        disk_prompt_cache.reset();
+        if (!params_base.cache_dir_path.empty() && params_base.cache_dir_max_mib != 0) {
+            auto types = params_base.speculative.types;
+            types.erase(std::remove(types.begin(), types.end(), COMMON_SPECULATIVE_TYPE_NONE), types.end());
+            const bool no_spec = !spec && !ctx_dft && types.empty();
+            // Native MTP uses the target model's own tensors; an external draft would need a separate file identity.
+            const bool native_mtp = spec && ctx_dft && !has_draft && !params_base.speculative.has_synth() &&
+                    types == std::vector<common_speculative_type>{COMMON_SPECULATIVE_TYPE_DRAFT_MTP};
+            if (mctx || ctx_spf || params_base.embedding || params_base.ctx_shift ||
+                    !params_base.lora_adapters.empty() || !params_base.control_vectors.empty() ||
+                    (!no_spec && !native_mtp) || decision.type != COMMON_DECISION_TYPE_NONE) {
+                SRV_ERR("%s", "--cache-dir requires a text model without adapters or context shift, with native MTP or no speculation\n");
+                return false;
+            }
+            try {
+                disk_prompt_cache = std::make_unique<server_prompt_disk>(params_base.cache_dir_path,
+                        server_prompt_cache_key(params_base, ctx_tgt, ctx_dft), params_base.cache_dir_max_mib);
+            } catch (const std::exception & err) {
+                SRV_ERR("cannot open disk prompt cache: %s\n", err.what());
+                return false;
+            }
+        }
+
         // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
         if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
             SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
@@ -1949,15 +2140,15 @@ private:
         metrics.init();
 
         if (params_base.cache_idle_slots) {
-            if (params_base.cache_ram_mib == 0) {
-                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram, disabling\n");
+            if (!prompt_cache && !disk_prompt_cache) {
+                SRV_WRN("%s", "--cache-idle-slots requires --cache-ram or --cache-dir, disabling\n");
                 params_base.cache_idle_slots = false;
             } else {
                 if (params_base.kv_unified) {
                     SRV_TRC("%s", "idle slots will be saved to prompt cache and cleared upon starting a new task\n");
                 } else {
                     // without a unified KV cache, clearing a slot frees no reusable room, so we only
-                    // publish a RAM-cache copy of idle slots (their KV stays in VRAM) [TAG_IDLE_SLOT_CLEAR]
+                    // save a cache copy of idle slots (their KV stays in VRAM) [TAG_IDLE_SLOT_CLEAR]
                     SRV_TRC("%s", "idle slots will be saved to prompt cache upon starting a new task\n");
                 }
                 SRV_DBG("%s", "__TEST_TAG_CACHE_IDLE_SLOTS_ENABLED__\n");
@@ -3197,7 +3388,7 @@ private:
     }
 
     // returns the number of bytes consumed, 0 if there is no usable appendix
-    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot) const {
+    size_t load_slot_checkpoints(const std::string & filepath, size_t offset, server_slot & slot, bool require_draft = false) const {
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -3231,8 +3422,8 @@ private:
                 return 0;
             }
             // a saved checkpoint always holds a target state - an empty blob would roll back without restoring anything
-            if (cur.data_tgt.empty()) {
-                SLT_WRN(slot, "invalid context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
+            if (cur.data_tgt.empty() || (require_draft && cur.data_dft.empty())) {
+                SLT_WRN(slot, "incomplete context checkpoint appendix in '%s' - ignored\n", filepath.c_str());
                 return 0;
             }
             checkpoints.push_back(std::move(ckpt));
@@ -3246,6 +3437,7 @@ private:
             const bool ok = checkpoints.back()->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
             if (!ok) {
+                if (require_draft) { return 0; }
                 SLT_WRN(slot, "draft context checkpoint data in '%s' does not match the draft context - dropped\n", filepath.c_str());
                 for (auto & cur : checkpoints) {
                     cur->clear_dft();
@@ -3273,7 +3465,9 @@ private:
         std::vector<uint8_t> data_spec;
         if (ctx_dft != nullptr) {
             data_dft.resize(llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE));
-            llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (llama_state_seq_get_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
+                return false;
+            }
         }
         common_speculative_get_state(spec.get(), slot.id, data_spec);
         if (data_dft.empty() && data_spec.empty()) {
@@ -3301,7 +3495,7 @@ private:
 
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
-    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
+    size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot, bool require_draft = false) const {
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
@@ -3325,6 +3519,13 @@ private:
             SLT_WRN(slot, "invalid draft state in '%s' - ignored\n", filepath.c_str());
             return 0;
         }
+        if (require_draft) {
+            std::vector<uint8_t> expected_spec;
+            if (data_dft.empty() || !common_speculative_get_state(spec.get(), slot.id, expected_spec) ||
+                    data_spec.empty() || data_spec.size() != expected_spec.size()) {
+                return 0;
+            }
+        }
         if (!data_dft.empty()) {
             if (ctx_dft == nullptr ||
                 llama_state_seq_set_data_ext(ctx_dft, data_dft.data(), data_dft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != data_dft.size()) {
@@ -3332,7 +3533,7 @@ private:
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
                 }
                 SLT_WRN(slot, "draft state in '%s' does not match the draft context - dropped\n", filepath.c_str());
-                return n_read;
+                return require_draft ? 0 : n_read;
             }
         }
         if (!data_spec.empty()) {
@@ -3340,6 +3541,157 @@ private:
         }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
+    }
+
+    struct slot_state_write_result {
+        size_t size;
+        const char * error;
+    };
+
+    slot_state_write_result write_slot_state(const std::string & filepath, const server_slot & slot,
+                                            const std::vector<char> & packed) const {
+        GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
+        const size_t nwrite = llama_state_seq_save_file(
+            ctx_tgt, filepath.c_str(), slot.id,
+            reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
+        if (nwrite == 0) {
+            return {0, "Unable to save slot"};
+        }
+
+        size_t nwrite_ckpt = 0;
+        if (!save_slot_checkpoints(filepath, slot, nwrite_ckpt)) {
+            return {0, "Unable to save slot: incomplete context checkpoints"};
+        }
+
+        size_t nwrite_dft = 0;
+        if (!save_slot_draft(filepath, slot, nwrite_dft)) {
+            return {0, "Unable to save slot: incomplete draft state"};
+        }
+        return {nwrite + nwrite_ckpt + nwrite_dft, nullptr};
+    }
+
+    // Returns the offset of the checkpoint/draft appendices after the target payload.
+    size_t read_slot_target_state(const std::string & filepath, server_slot & slot) const {
+        size_t nread = 0;
+        size_t n_packed = 0;
+        llama_tokens packed;
+        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, nullptr, 0, &n_packed);
+        if (nread != 0) {
+            packed.resize(std::max<size_t>(1, n_packed));
+            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot.id, packed.data(), packed.size(), &n_packed);
+        }
+        if (nread == 0) {
+            throw std::runtime_error("No available space in KV cache or invalid slot save file");
+        }
+        packed.resize(n_packed);
+
+        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
+
+        if (restored.size() > (size_t) slot.n_ctx) {
+            throw std::runtime_error("Restored prompt does not fit in the slot context");
+        }
+
+        if (!restored.validate(ctx_tgt)) {
+            throw std::runtime_error("Invalid tokens in slot save file");
+        }
+
+        slot.prompt.clear();
+        slot.prompt.tokens = std::move(restored);
+        return nread;
+    }
+
+    // Read only the bounded token prefix; probing candidates must not mutate a slot.
+    server_tokens disk_entry_tokens(const server_prompt_disk::entry & entry, const server_slot & slot) const {
+        const auto path = entry.path.string();
+        size_t count = 0;
+        const auto offset = llama_state_seq_load_file(ctx_tgt, path.c_str(), slot.id, nullptr, 0, &count);
+        if (offset == 0 || count == 0 || count > size_t(slot.n_ctx) + 3 ||
+                offset > entry.size || count > (entry.size - offset) / sizeof(llama_token)) {
+            return {};
+        }
+        llama_tokens packed(count);
+        std::ifstream in(entry.path, std::ios::binary);
+        if (!in.seekg(offset) || !in.read(reinterpret_cast<char *>(packed.data()), count * sizeof(llama_token))) {
+            return {};
+        }
+        auto tokens = server_tokens::deserialize(packed, false);
+        if (tokens.size() > size_t(slot.n_ctx) || !tokens.validate(ctx_tgt)) {
+            return {};
+        }
+        return tokens;
+    }
+
+    void save_disk_prompt(const server_slot & slot) {
+        const auto boundary = slot.disk_cache_prompt_tokens;
+        if (boundary < 8 || slot.prompt.tokens.size() < boundary) { return; }
+        try {
+            const auto & tokens = slot.prompt.tokens;
+            for (const auto & entry : disk_prompt_cache->entries()) {
+                if (ctx_dft && !entry.matches_request_length(boundary)) { continue; }
+                const auto old = disk_entry_tokens(entry, slot);
+                if (old.size() == tokens.size() && old.get_common_prefix(tokens) == tokens.size()) {
+                    return;
+                }
+            }
+            const auto packed = tokens.serialize();
+            uintmax_t estimated = packed.size() + 3 * sizeof(uint32_t) +
+                    llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            if (ctx_dft) {
+                estimated += llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+            }
+            for (const auto & ckpt : slot.prompt.checkpoints) {
+                estimated += ckpt->size_tgt() + ckpt->size_dft() + ckpt->data_spec.size();
+            }
+            disk_prompt_cache->save(estimated, boundary, [&](const std::string & path) {
+                const auto result = write_slot_state(path, slot, packed);
+                if (result.error) { SLT_WRN(slot, "disk prompt cache save: %s\n", result.error); }
+                return result.error == nullptr;
+            });
+        } catch (const std::exception & err) {
+            SLT_WRN(slot, "disk prompt cache save: %s\n", err.what());
+        }
+    }
+
+    void restore_disk_prompt(server_slot & slot, const server_tokens & tokens) {
+        bool started = false;
+        try {
+            const auto entries = disk_prompt_cache->entries();
+            const server_prompt_disk::entry * best = nullptr;
+            size_t lcp = std::max<size_t>(7, slot.prompt.tokens.get_common_prefix(tokens));
+            for (const auto & entry : entries) {
+                try {
+                    if (ctx_dft && !entry.matches_request_length(tokens.size())) { continue; }
+                    const auto saved = disk_entry_tokens(entry, slot);
+                    const size_t shared = saved.get_common_prefix(tokens);
+                    // MTP suffix replay has not demonstrated cold-output equivalence.
+                    if (ctx_dft && shared != tokens.size()) {
+                        continue;
+                    }
+                    if (shared > lcp) {
+                        best = &entry;
+                        lcp = shared;
+                    }
+                } catch (const std::exception & err) {
+                    SLT_WRN(slot, "ignoring disk prompt cache entry: %s\n", err.what());
+                }
+            }
+            if (best) {
+                const auto path = best->path.string();
+                started = true;
+                slot.prompt_clear();
+                const size_t target = read_slot_target_state(path, slot);
+                const bool mtp = ctx_dft != nullptr;
+                const size_t checkpoints = load_slot_checkpoints(path, target, slot, mtp);
+                const size_t draft = mtp ? load_slot_draft(path, target + checkpoints, slot, true) : 0;
+                if ((mtp && draft == 0) || target + checkpoints + draft != best->size) {
+                    throw std::runtime_error("invalid disk prompt cache appendix");
+                }
+                SLT_INF(slot, "restored disk prompt cache (shared prefix: %zu tokens)\n", lcp);
+            }
+        } catch (const std::exception & err) {
+            if (started) { slot.prompt_clear(); }
+            SLT_WRN(slot, "disk prompt cache restore: %s\n", err.what());
+        }
     }
 
     // returns false to decline the task, it is offered again after the decode is done
@@ -3411,8 +3763,20 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    const bool allow_disk = disk_prompt_cache && task.type == SERVER_TASK_TYPE_COMPLETION &&
+                            task.params.cache_prompt && !task.is_stateless() && !task.is_parent();
+                    if (disk_prompt_cache && plan.update_cache) {
+                        save_disk_prompt(*slot);
+                    }
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
+                    }
+                    if (allow_disk) {
+                        restore_disk_prompt(*slot, task.tokens);
+                    }
+                    slot->disk_cache_prompt_tokens = allow_disk ? task.tokens.size() : 0;
+                    for (auto * child : child_slots) {
+                        child->disk_cache_prompt_tokens = 0;
                     }
 
                     if (task.is_parent()) {
@@ -3425,12 +3789,15 @@ private:
                         break; // drop the task
                     }
 
-                    if (params_base.cache_idle_slots) {
+                    if (params_base.cache_idle_slots && (prompt_cache || disk_prompt_cache)) {
                         for (auto & slot : slots) {
                             if (!slot.is_processing()) {
                                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
-                                if (slot.prompt_save(*prompt_cache)) {
+                                if (disk_prompt_cache) {
+                                    save_disk_prompt(slot);
+                                }
+                                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
                                     SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
                                     prompt_cache->update();
                                 }
@@ -3603,24 +3970,9 @@ private:
                         break;
                     }
 
-                    GGML_ASSERT(packed.size() % sizeof(llama_token) == 0);
-                    const size_t nwrite = llama_state_seq_save_file(
-                        ctx_tgt, filepath.c_str(), slot->id,
-                        reinterpret_cast<const llama_token *>(packed.data()), packed.size() / sizeof(llama_token));
-                    if (nwrite == 0) {
-                        send_error(task, "Unable to save slot", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_ckpt = 0;
-                    if (!save_slot_checkpoints(filepath, *slot, nwrite_ckpt)) {
-                        send_error(task, "Unable to save slot: incomplete context checkpoints", ERROR_TYPE_SERVER);
-                        break;
-                    }
-
-                    size_t nwrite_dft = 0;
-                    if (!save_slot_draft(filepath, *slot, nwrite_dft)) {
-                        send_error(task, "Unable to save slot: incomplete draft state", ERROR_TYPE_SERVER);
+                    const auto saved = write_slot_state(filepath, *slot, packed);
+                    if (saved.error != nullptr) {
+                        send_error(task, saved.error, ERROR_TYPE_SERVER);
                         break;
                     }
 
@@ -3633,7 +3985,7 @@ private:
                     res->filename = filename;
                     res->is_save  = true;
                     res->n_tokens = slot->prompt.tokens.size();
-                    res->n_bytes  = nwrite + nwrite_ckpt + nwrite_dft;
+                    res->n_bytes  = saved.size;
                     res->t_ms     = t_save_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -3659,36 +4011,15 @@ private:
 
                     size_t nread = 0;
                     try {
-                        size_t n_packed = 0;
-                        llama_tokens packed;
-                        nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
-                        if (nread != 0) {
-                            packed.resize(std::max<size_t>(1, n_packed));
-                            nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
-                        }
-                        if (nread == 0) {
-                            throw std::runtime_error("No available space in KV cache or invalid slot save file");
-                        }
-                        packed.resize(n_packed);
-
-                        server_tokens restored = server_tokens::deserialize(packed, mctx != nullptr);
-
-                        if (restored.size() > (size_t) slot->n_ctx) {
-                            throw std::runtime_error("Restored prompt does not fit in the slot context");
-                        }
-
-                        if (!restored.validate(ctx_tgt)) {
-                            throw std::runtime_error("Invalid tokens in slot save file");
-                        }
-
-                        slot->prompt.clear();
-                        slot->prompt.tokens = std::move(restored);
+                        nread = read_slot_target_state(filepath, *slot);
                     } catch (const std::exception & err) {
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
 
+                    // An explicit slot restore has no cache_prompt opt-in.
+                    slot->disk_cache_prompt_tokens = 0;
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
