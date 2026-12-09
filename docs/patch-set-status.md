@@ -2,6 +2,16 @@
 
 UmaLLama diverges from `upstream/master` by carrying third-party work. Re-evaluate this table when upstream merges or upstream PRs close — row status changes weekly.
 
+## 2026-12-09 sync candidate (`ggml-org/llama.cpp` `94c8dd337`)
+
+- **Upstream paths adopted:** Vulkan tiled concat (`ae4893a09`), GQA query-token folding (`2f94007cc`), K/V rows and scratch packing (`c17655bce`), FP32 scaling before FP16 narrowing, indexed Lightning Indexer K types, and current grouped-matmul pipelines. Qwen4Exp MTP conversion and loading use native upstream support.
+- **Fork paths retained:** Vulkan initialization/loader guards, stale-device handling, timeline-profiling flush, submission traffic limits, and the UMA Flash Attention scratch gate. The gate checks host RAM when the scratch buffer needs to grow. SSD checkpointing, atomic cancellation rollback, MoE residency, adaptive drafting, and Laguna DFlash were adapted to the new APIs.
+- **Not ported to the rewritten kernels:** Coopmat1 P-fragment hoist, query-major P storage and wave32 tuning; experimental tiled MMID scale epilogue, row-list and SiLU×MUL paths; optional coopmat Lightning Indexer variants and the old Q4/Q5 and F16 scratch kernels; CUDA/HIP native BF16 tile and HIP concat tuning. Their history is retained. CUDA/HIP still uses canonical upstream Flash Attention; independent fork RDNA3.5 MMQ/MMVQ tuning remains but was not hardware-tested here. Do not compare this candidate to prior performance numbers without a workload benchmark.
+- **Server reuse:** Checkpoints are immutable when shared with the host prompt cache. A deep prefix truncation clears the slot before launch. The old warm-slot fallback that could use a non-exact system-prompt prefix is not carried; cold SSD/system-prompt lookup remains.
+- **Checkpoint compatibility:** Upstream recurrent, KV and slot-file formats changed. Use a separate test SSD root before considering deployment. Reuse of existing production checkpoints has not been validated.
+
+The entries below describe older revisions and do not document the current controls.
+
 > **2026-10-13 audit pass:** a code-level audit of the table rows revealed drift in
 > several "Dormant / not wired" entries. The q4/q5 transpose pipelines ARE registered
 > (the upstream q8_0-only claim was wrong); `concat_transpose.comp` IS wired default-ON

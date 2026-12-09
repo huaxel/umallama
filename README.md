@@ -62,10 +62,9 @@ First-class multi-user tenancy: routes checkpoints to a `u/` namespace, enforces
 
 - **DeepSeek-V4 Lightning Indexer:** Custom fused op for compressed-KV attention; dequantizes K into shared memory once per block and iterates Q across heads (verified 108/108 on `test-backend-ops`).
 - **DeepSeek-V4 hyper-connection fusion (`DSV4_HC_*`):** Fuses softmax-scale-iterate passes for HC=4 (prefill +16.4%, decode +41.1% on Strix Halo).
-- **Quantized-KV FA dequant-once:** Integrated upstream (`dc72703fc`); dequantizes and transposes into contiguous f16 scratch once per layer to avoid redundant dequantizations on UMA memory.
-- **APU submit batching:** Defaults to 8 `nodes_per_submit` on UMA devices to avoid the 2s `amdgpu` kernel lockup timeout (100 on discrete GPUs).
-- **Subgroup pinning:** Pins 32-wide subgroups for coopmat1 FA where narrowing is free on RDNA3 wave64 hardware.
-- **Grouped-GEMM & concat transpose:** Fused-scale epilogue and probe controls for `mul_mat_id`; opt-in tiled dim-0 concat transpose (`GGML_VK_CONCAT_TRANSPOSE=1`).
+- **Vulkan Flash Attention:** Uses upstream's GQA query-token folding and K/V row packing, with an UmaLLama host-RAM check before growing scratch on UMA.
+- **APU submit batching:** Limits submissions to 64 nodes or about 8 GiB of estimated memory traffic by default.
+- **Grouped GEMM and concat transpose:** Uses the current upstream tiled matmul and concat dispatch. See [carry status](docs/patch-set-status.md) for older tuning that was not ported.
 
 ### CPU ISA detection & custom architectures
 
@@ -185,15 +184,12 @@ callers use `extra_body={"llama_user_id": "..."}`. Validated to
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `GGML_VK_NODES_PER_SUBMIT` | auto | Override automatic `nodes_per_submit` (APU defaults to 8 to avoid 2s amdgpu timeout; dGPU defaults to 100) |
-| `GGML_VK_DISABLE_LIGHTNING_INDEXER` | (unset) | Set to `1` to disable the DeepSeek-V4 Lightning Indexer fused op |
-| `GGML_VK_DISABLE_DSV4_HC[_COMB\|_PRE\|_POST]` | (unset) | Set to `1` to disable individual DSV4 hyper-connection fused ops |
-| `GGML_VK_CONCAT_TRANSPOSE` | (unset) | Set to `1` to enable the tiled concat_transpose shader for transposed dim-0 concat |
-| `GGML_VK_MMID_SCALE_EPILOGUE` | (unset) | Set to `1` to enable fused-scale epilogue in mul_mat_id tile shaders |
-| `GGML_VK_MMID_PROBE` | (unset) | Set to `1` to log diagnostic probe information for mul_mat_id tile execution and thread counts |
-
-> **Note on Quantized-KV Flash Attention:**
-> The quantized-KV FA dequant-once optimization is merged upstream (commit `dc72703fc` from [ggml-org/llama.cpp#25494](https://github.com/ggml-org/llama.cpp/pull/25494)) and enabled automatically for q8_0 KV prefill. Legacy manual scratch tuning flags (`GGML_VK_NO_FA_SCRATCH_TRANSPOSE`, `GGML_VK_FA_SCRATCH_SAFETY_MB`, `GGML_VK_FA_SCRATCH_FORCE`) are retired; see [docs/patch-set-status.md](docs/patch-set-status.md) for carry history.
+| `GGML_VK_NODES_PER_SUBMIT` | 64 | Submission node limit. Takes precedence over `GGML_VK_MAX_NODES_PER_SUBMIT`. |
+| `GGML_VK_MAX_MB_PER_SUBMIT` | 8192 | Estimated traffic limit in MiB per submission; `0` disables it. |
+| `GGML_VK_NO_FA_SCRATCH_TRANSPOSE` | unset | Set to disable Flash Attention scratch packing. |
+| `GGML_VK_FA_SCRATCH_SAFETY_MB` | 1024 | Available host memory to leave free when growing Flash Attention scratch on UMA. |
+| `GGML_VK_FA_SCRATCH_FORCE` | unset | Set to bypass the UMA host-RAM check, not the Vulkan allocation limits. |
+| `GGML_VK_FA_QTOK_FOLD_DISABLE` | unset | Set to disable upstream GQA query-token folding. |
 
 ### MoE expert residency / offload
 

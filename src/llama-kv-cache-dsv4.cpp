@@ -160,6 +160,7 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.token        =*/ data->token.empty() ? nullptr : data->token.data(),
         /*.embd         =*/ nullptr,
         /*.embd_state   =*/ nullptr,
+        /*.embd_row     =*/ nullptr,
         /*.pos          =*/ data->pos.data(),
         /*.n_seq_id     =*/ data->n_seq_id.data(),
         /*.seq_id       =*/ data->seq_id.data(),
@@ -167,7 +168,9 @@ static llama_ubatch dsv4_build_raw_write_ubatch(const llama_ubatch & ubatch) {
         /*.seq_idx      =*/ data->seq_idx.data(),
         /*.output       =*/ data->output.data(),
         /*.type         =*/ nullptr,
-        /*.decision_order =*/ nullptr,
+        /*.span         =*/ nullptr,
+        /*.span_type    =*/ nullptr,
+        /*.attn_scope   =*/ nullptr,
         /*.data         =*/ data,
     };
 
@@ -426,25 +429,6 @@ static void dsv4_state_read_k_cache(
         }
 
         dsv4_state_read_tensor_streams(io, kv->get_k_storage(il), kv_size, n_rows_ref, s0, ns);
-    }
-
-    if (n_rows_ref == 0) {
-        return;
-    }
-
-    // refill the mirrors from their sources; a mirror gets the same rows as its source, so a whole copy is exact
-    for (uint32_t il : kv->get_layer_ids()) {
-        const int32_t src = kv_src[il];
-        if (src == (int32_t) il) {
-            continue;
-        }
-        ggml_tensor * t_src = kv->get_k_storage(src);
-        ggml_tensor * t_dst = kv->get_k_storage(il);
-        if (t_src->type != t_dst->type || !ggml_are_same_shape(t_src, t_dst)) {
-            throw std::runtime_error("DSV4 K-cache mirror layout mismatch");
-        }
-
-        ggml_backend_tensor_copy(t_src, t_dst);
     }
 }
 
@@ -739,6 +723,11 @@ static llama_kv_cache_dsv4_context::comp_plan dsv4_build_comp_plan(
                         if (ubatch.pos[i_tok] >= 0 && (uint32_t) (ubatch.pos[i_tok]%state_size) == r) {
                             src = (int32_t) (scratch_off + i_tok);
                         }
+                    }
+
+                    if (n_seq_tokens == 0) {
+                        // no-op: copy the snapshot plane onto itself
+                        src = (int32_t) (dst_plane + stream_off + r);
                     }
 
                     plan.state_snapshot_src_idxs.push_back(src);
@@ -1401,13 +1390,11 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     LLAMA_LOG_INFO("%s: creating DSV4 lightning-indexer KV cache, size = %u cells\n",
             __func__, dsv4_comp_size(kv_size, ratio_csa));
 
-    // keep indexer keys f16 regardless of type_k: the fused indexer kernels read
-    // f16 only, and quantizing this small cache (128 dims) saves little while
-    // forcing the much slower decomposed indexer path
     kv_lid = std::make_unique<llama_kv_cache>(
-            model, no_alloc, hparams_lid, GGML_TYPE_F16, type_v,
+            model, no_alloc, hparams_lid, type_k, type_v,
             v_trans, offload, unified_compressed, GGML_PAD(dsv4_comp_size(kv_size, ratio_csa), 256u), n_seq_max,
             0, LLAMA_SWA_TYPE_NONE, nullptr, filter_lid, nullptr, nullptr);
+
     LLAMA_LOG_INFO("%s: creating DSV4 CSA compressor state\n", __func__);
 
     const uint32_t csa_state_size = is_v41 ? ratio_csa : 2*ratio_csa;
@@ -1604,31 +1591,6 @@ bool llama_kv_cache_dsv4::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1
             return false;
         }
 
-        // Truncation semantics: drop cells with positions in [p0, +inf) so
-        // callers can set a new "current boundary" without rolling back past
-        // positions. The compressor state tensors (csa_state, hca_state,
-        // lid_state) are intentionally NOT rolled back: the model recovers
-        // any bounded drift during prefill of the divergent tokens starting
-        // at p0, mirroring the seq_rm_positions_only pattern in
-        // llama_memory_recurrent.
-        //
-        // The previous safety gate `p0 < kv_raw->seq_pos_min(seq_id)` was
-        // broken on DSV4: llama_kv_cache_dsv4::seq_pos_min intentionally
-        // returns kv_raw->seq_pos_max (so server-context cannot roll back
-        // via checkpoint search), which made cur_min == seq_pos_max and
-        // every in-range p0 fail the check. That kept this truncation path
-        // unreachable, so llama_memory_seq_rm_attn_only's fall-through to
-        // mem->seq_rm for the dsv4 mem type was a no-op. After an SSD or
-        // in-memory checkpoint restore, the stale kv_raw positions stayed
-        // in place and llama_decode flipped into the 'Invalid input batch'
-        // failure mode (issue #8 on DeepSeek-V4 / DSV4 models). The seq_rm
-        // logic below is correct as-is: kv_raw, kv_csa, kv_hca, and kv_lid
-        // all drop cells past p0 and update their seq_pos tracking.
-        // llama_batch_init's "Y = X + 1" validation skips the check when
-        // seq_pos_max < 0, so leaving the cache empty after truncation is
-        // the intended outcome for a checkpoint-restore where the slot's
-        // logical position is past the loaded SWA window.
-
         const llama_pos pos_max = kv_raw->seq_pos_max(seq_id);
         if (p0 > pos_max) {
             bool res = true;
@@ -1818,6 +1780,9 @@ void llama_kv_cache_dsv4::state_read(llama_io_read_i & io, llama_seq_id seq_id, 
         dsv4_state_read_k_cache(io, kv_csa.get(), seq_id, flags, comp_il_src);
         dsv4_state_read_k_cache(io, kv_hca.get(), seq_id, flags, comp_il_src);
         dsv4_state_read_k_cache(io, kv_lid.get(), seq_id, flags, comp_il_src);
+
+        // the io can defer the tensor reads until it is destroyed, so the mirrors are refilled before the next graph
+        comp_mirrors_stale = true;
     }
 
     csa_state->state_read(io, seq_id, flags);
@@ -1899,6 +1864,30 @@ void llama_kv_cache_dsv4::update_rs_for_ubatches(const std::vector<llama_ubatch>
                 rs_idx[seq_id] = 0;
                 rs_max[seq_id] = std::min(n_seq_tokens[seq_id], n_rs_seq);
             }
+        }
+    }
+}
+
+void llama_kv_cache_dsv4::refill_comp_mirrors() {
+    if (!comp_mirrors_stale) {
+        return;
+    }
+
+    comp_mirrors_stale = false;
+
+    // a mirror gets the same rows as its source, so a whole copy is exact
+    for (const llama_kv_cache * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+        for (uint32_t il : kv->get_layer_ids()) {
+            const int32_t src = comp_il_src[il];
+            if (src == (int32_t) il) {
+                continue;
+            }
+
+            ggml_tensor * t_src = kv->get_k_storage(src);
+            ggml_tensor * t_dst = kv->get_k_storage(il);
+            GGML_ASSERT(t_src->type == t_dst->type && ggml_are_same_shape(t_src, t_dst));
+
+            ggml_backend_tensor_copy(t_src, t_dst);
         }
     }
 }
@@ -2104,8 +2093,8 @@ void llama_kv_cache_dsv4_raw_context::set_input_k_idxs(ggml_tensor * dst) const 
     kv_swa->set_input_k_idxs(dst, &ubatches_write[i_next], sinfos_write[i_next]);
 }
 
-void llama_kv_cache_dsv4_raw_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {
-    kv_swa->set_input_kq_mask(dst, ubatch, causal_attn);
+void llama_kv_cache_dsv4_raw_context::set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+    kv_swa->set_input_attn_mask(attn_mask, ubatch, causal_attn);
 }
 
 void llama_kv_cache_dsv4_raw_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
@@ -2301,6 +2290,8 @@ bool llama_kv_cache_dsv4_context::apply() {
         hca_state->apply_copies(sc_info_hca);
         lid_state->apply_copies(sc_info_lid);
     }
+
+    kv->refill_comp_mirrors();
 
     return res;
 }
