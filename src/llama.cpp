@@ -369,6 +369,15 @@ static std::pair<int, llama_model *> llama_model_load(struct gguf_context * meta
             return {-2, nullptr};
         }
 
+        for (const auto & file : ml.files) {
+            auto identity = file->identity();
+            if (identity.empty()) {
+                model->file_identities.clear();
+                break;
+            }
+            model->file_identities.push_back(std::move(identity));
+        }
+
         return {0, model_ptr.release()};
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading model: %s\n", __func__, err.what());

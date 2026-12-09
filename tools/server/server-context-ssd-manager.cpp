@@ -66,60 +66,6 @@ server_context_ssd_manager::~server_context_ssd_manager() {
     // Each unique_ptr in conv_caches_ handles its own kv_ssd_free
 }
 
-void server_context_ssd_manager::set_model_info(const struct llama_model* model,
-                                                   int cache_type_k, int cache_type_v) {
-    if (!model) return;
-
-    char desc_buf[2048];
-    int desc_len = llama_model_desc(model, desc_buf, sizeof(desc_buf));
-    if (desc_len < 0) {
-        LOG_WRN("SSD cache: llama_model_desc() failed, skipping compat_hash\n");
-        return;
-    }
-
-    uint64_t h = 14695981039346656037ULL;
-    for (int i = 0; i < desc_len; i++) {
-        h ^= (uint64_t)(unsigned char)desc_buf[i];
-        h *= 1099511628211ULL;
-    }
-    // Include build commit in compat_hash so checkpoints from different
-    uint32_t tk = (uint32_t)cache_type_k;
-    h ^= (uint64_t)(tk & 0xFF);         h *= 1099511628211ULL;
-    h ^= (uint64_t)((tk >> 8) & 0xFF);  h *= 1099511628211ULL;
-    h ^= (uint64_t)((tk >> 16) & 0xFF); h *= 1099511628211ULL;
-    h ^= (uint64_t)((tk >> 24) & 0xFF); h *= 1099511628211ULL;
-    uint32_t tv = (uint32_t)cache_type_v;
-    h ^= (uint64_t)(tv & 0xFF);         h *= 1099511628211ULL;
-    h ^= (uint64_t)((tv >> 8) & 0xFF);  h *= 1099511628211ULL;
-    h ^= (uint64_t)((tv >> 16) & 0xFF); h *= 1099511628211ULL;
-    h ^= (uint64_t)((tv >> 24) & 0xFF); h *= 1099511628211ULL;
-
-    model_compat_hash_ = h;
-
-    // Compute v4 metadata. model_identity is the same arch-dims-cache-types
-    // hash used for compat_hash; we keep them as separate fields so the
-    // v4 on-disk format can distinguish "this model is in a different
-    // family" (identity mismatch) from "this model is the same family
-    // but a different commit" (compat_hash mismatch). The header writes
-    // both; readers reject either mismatch as a clean miss.
-    //
-    // model_hash is the GGUF content hash. We don't have it here
-    // (computing it would require reading the full GGUF); leave 0.
-    // Setting it would require extending llama_model_loader to
-    // expose the content hash from the GGUF v3 metadata block.
-    config_.model_identity = h;
-    config_.model_hash     = 0;  // not yet wired upstream
-    config_.model_size_bytes = llama_model_size(model);
-
-    // Set compat_hash on any already-created cache instances
-    for (auto& [conv, wrapper] : conv_wrappers_) {
-        wrapper->set_compat_hash(h);
-    }
-
-    LOG_INF("SSD cache: model compat_hash %016lx (arch dims + type_k=%d type_v=%d)\n",
-            (unsigned long)h, cache_type_k, cache_type_v);
-}
-
 server_ssd_cache* server_context_ssd_manager::get_or_create_cache(uint64_t conv_hash) {
     if (conv_hash == 0) return nullptr;
 
@@ -178,8 +124,8 @@ server_ssd_cache* server_context_ssd_manager::get_or_create_cache(uint64_t conv_
     auto wrapper = std::make_unique<server_ssd_cache>(raw);
 
     // Apply model compat_hash if already set
-    if (model_compat_hash_ != 0) {
-        wrapper->set_compat_hash(model_compat_hash_);
+    if (config_.model_identity != 0) {
+        wrapper->set_compat_hash(config_.model_identity);
     }
 
     server_ssd_cache* result = wrapper.get();
@@ -440,7 +386,7 @@ bool server_context_ssd_manager::find_matching_checkpoint(
         uint64_t continuation = kv_ssd_find_continuation(
             ssd_base_path_.c_str(),
             (const uint32_t*)tokens, tokens_size,
-            0.90f, model_compat_hash_);
+            0.90f, config_.model_identity);
         if (continuation != 0) {
             effective_conv = continuation;
             LOG_INF("SSD cache: reusing conversation %016lx (90%%+ prefix match)\n",
@@ -549,7 +495,7 @@ bool server_context_ssd_manager::find_and_load_checkpoint(
         uint64_t continuation = kv_ssd_find_continuation(
             ssd_base_path_.c_str(),
             (const uint32_t*)tokens, tokens_size,
-            0.90f, model_compat_hash_, &overlap);
+            0.90f, config_.model_identity, &overlap);
         if (continuation != 0) {
             effective_conv = continuation;
             is_continuation = true;
@@ -712,8 +658,8 @@ server_ssd_cache* server_context_ssd_manager::get_or_create_user_cache(const std
     auto cache_ptr = std::unique_ptr<kv_ssd_cache>(raw);
     auto wrapper = std::make_unique<server_ssd_cache>(raw);
 
-    if (model_compat_hash_ != 0) {
-        wrapper->set_compat_hash(model_compat_hash_);
+    if (config_.model_identity != 0) {
+        wrapper->set_compat_hash(config_.model_identity);
     }
 
     server_ssd_cache* result = wrapper.get();

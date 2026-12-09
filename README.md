@@ -31,8 +31,8 @@ restores from disk on cold start:
 Tiers promote and demote automatically based on turn activity. Per-conversation
 ring buffers prevent unbounded disk growth. Kernel readahead
 (`posix_fadvise` on Linux, `readahead` on macOS) overlaps SSD I/O with CPU work.
-Conversation-hash and model-compatibility-hash checks prevent mismatched
-checkpoint restoration.
+Checkpoint directories are scoped to loaded model files, build and cache settings.
+See [server cache routing](tools/server/README.md#kv-cache-routing) for restart and upgrade behavior.
 
 **System prompt cache.** Global cross-conversation cache keyed on the prompt prefix tokens. The first evaluation writes the state; subsequent requests skip prompt eval. Recurrent states are preserved for hybrid MoE/SSM models with `n_past` capped to boundary (default: 8 entries per model, 30-day expiry).
 

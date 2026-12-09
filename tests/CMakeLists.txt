@@ -388,6 +388,16 @@ add_test(NAME test-download-model COMMAND ${CMAKE_COMMAND}
 )
 set_tests_properties(test-download-model PROPERTIES FIXTURES_SETUP test-download-model)
 
+if (LLAMA_BUILD_TOOLS AND LLAMA_BUILD_SERVER AND NOT EMSCRIPTEN AND NOT WIN32)
+    llama_test_cmd(python3
+        NAME test-ssd-cache-identity
+        LABEL "behavior model"
+        ARGS ${CMAKE_CURRENT_SOURCE_DIR}/test-ssd-cache-identity.py
+            $<TARGET_FILE:llama-server> $<TARGET_FILE:llama-gguf-split> ${MODEL_DEST}
+    )
+    set_tests_properties(test-ssd-cache-identity PROPERTIES FIXTURES_REQUIRED test-download-model TIMEOUT 90)
+endif()
+
 # the context state cases against a real model, the sweep above uses the generated dummy ones
 llama_test(test-llama-context  NAME test-llama-context-model  LABEL "model behavior backend"  ARGS -m "${MODEL_DEST}")
 set_tests_properties(test-llama-context-model PROPERTIES FIXTURES_REQUIRED test-download-model)

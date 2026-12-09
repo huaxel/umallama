@@ -815,6 +815,7 @@ struct llama_rope_params {
 };
 
 struct llama_model {
+    std::vector<std::string> file_identities;
     llm_type type = LLM_TYPE_UNKNOWN;
     llm_arch arch = LLM_ARCH_UNKNOWN;
 

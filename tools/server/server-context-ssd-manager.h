@@ -166,11 +166,6 @@ public:
     // Get the maximum turn_id across all checkpoints (for seeding turn counter on restart)
     uint32_t get_max_turn_id() const;
 
-    // Set model compatibility info after model init.
-    // Computes compat_hash from model description + cache types.
-    // Called once after llama_model is loaded.
-    void set_model_info(const struct llama_model* model,
-                        int cache_type_k, int cache_type_v);
     // Configure SSD checkpoint writes: when true, skip fsync for lower write latency.
     void set_no_fsync(bool no_fsync);
 
@@ -219,7 +214,6 @@ private:
     // Per-conversation caches (conv_hash -> cache instance)
     std::string ssd_base_path_;
     kv_ssd_config config_;
-    uint64_t model_compat_hash_ = 0;
     std::unordered_map<uint64_t, std::unique_ptr<kv_ssd_cache>> conv_caches_;
     std::unordered_map<uint64_t, std::unique_ptr<server_ssd_cache>> conv_wrappers_;
 

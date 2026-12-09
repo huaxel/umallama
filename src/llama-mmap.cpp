@@ -669,6 +669,40 @@ int llama_file::file_id() const {
 #endif
 }
 
+std::string llama_file::identity() const {
+#if defined(_WIN32)
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO times{};
+    if (!GetFileInformationByHandle(pimpl->fp_win32, &info) ||
+            !GetFileInformationByHandleEx(pimpl->fp_win32, FileBasicInfo, &times, sizeof(times)) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return {};
+    }
+    return format("win:%lu:%lu:%lu:%lu:%lu:%lld:%lld",
+            (unsigned long) info.dwVolumeSerialNumber,
+            (unsigned long) info.nFileIndexHigh, (unsigned long) info.nFileIndexLow,
+            (unsigned long) info.nFileSizeHigh, (unsigned long) info.nFileSizeLow,
+            (long long) times.LastWriteTime.QuadPart, (long long) times.ChangeTime.QuadPart);
+#elif defined(__unix__) || defined(__APPLE__)
+    struct stat info{};
+    if (fstat(file_id(), &info) != 0 || !S_ISREG(info.st_mode)) {
+        return {};
+    }
+#if defined(__APPLE__)
+    const auto & mtime = info.st_mtimespec;
+    const auto & ctime = info.st_ctimespec;
+#else
+    const auto & mtime = info.st_mtim;
+    const auto & ctime = info.st_ctim;
+#endif
+    return format("posix:%llu:%llu:%lld:%lld:%ld:%lld:%ld",
+            (unsigned long long) info.st_dev, (unsigned long long) info.st_ino, (long long) info.st_size,
+            (long long) mtime.tv_sec, (long) mtime.tv_nsec, (long long) ctime.tv_sec, (long) ctime.tv_nsec);
+#else
+    return {};
+#endif
+}
+
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }

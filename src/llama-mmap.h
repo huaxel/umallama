@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 #include <cstdio>
@@ -26,6 +27,7 @@ struct llama_file {
     size_t size() const;
 
     int file_id() const; // fileno overload
+    std::string identity() const; // metadata from the open handle, not the current path
 
     void seek(size_t offset, int whence) const;
 

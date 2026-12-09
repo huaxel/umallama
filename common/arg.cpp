@@ -1778,7 +1778,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_CACHE_SSD_MAX_CONVERSATIONS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--cache-ssd-cold-maxsize"}, "N",
-        string_format("global cap on total cold tier size across all conversations in MiB (default: %lld, 0=unlimited)",
+        string_format("cap on cold tier size for the current model identity in MiB (default: %lld, 0=unlimited)",
             (long long)params.cache_ssd_cold_max_size_mib),
         [](common_params & params, int value) {
             if (value < 0) {

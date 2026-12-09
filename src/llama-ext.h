@@ -109,6 +109,9 @@ struct llama_device_memory_data {
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
+// Identity metadata of every loaded GGUF shard, in load order. Empty if unavailable.
+LLAMA_API const std::vector<std::string> & llama_model_file_identities(const struct llama_model * model);
+
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 

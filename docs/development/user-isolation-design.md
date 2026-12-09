@@ -1,5 +1,10 @@
 # User Isolation and Scheduling Design
 
+> The runtime places the `u/`, anonymous conversation, and system-prompt directories
+> under `{SSD_PATH}/model-{identity}/`. See [server KV cache routing](../../tools/server/README.md#kv-cache-routing)
+> for the current format. The paths in this design history predate model identity
+> partitioning.
+
 ## Status
 
 Shipped. Implemented across the original five-commit series:

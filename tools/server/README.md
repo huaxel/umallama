@@ -462,25 +462,23 @@ cap). Invalid values are rejected with HTTP 400.
 
 ### KV cache routing
 
-When `user_id` is set, KV cache checkpoints land in
-`{SSD_PATH}/u/{fnv1a(user_id)}/`. The anonymous bucket remains
-keyed by the content-derived `conv_hash` at
-`{SSD_PATH}/{fnv1a(conv_hash)}/`. The two namespaces are isolated
-on disk and the global scanner (continuation matching) only walks
-the anonymous directory.
+Persistent state is scoped to `{SSD_PATH}/model-{identity}/`. The identity covers
+all loaded target and draft GGUF shards (file ID, size, and timestamps), the build
+commit, sequence-state version, and cache/context settings. This is a file identity,
+not a digest of every model byte. Keep model files immutable while the server is
+running. If file or build identity is unavailable, the server runs without SSD
+caching. Adapters, control vectors, and model metadata overrides also disable SSD
+caching until their state can be accounted for.
 
-This means:
+Within that directory, user checkpoints live under `u/`, keyed by a SHA-256-derived
+user key. Anonymous checkpoints use their content-derived conversation hash.
+Continuation matching for anonymous requests does not scan user directories. The
+optional cross-conversation system-prompt cache uses the same model identity and
+lives under `system/`.
 
-- Two requests with the same `user_id` always share a cache bucket,
-  even if their prompts differ.
-- A request with a `user_id` cannot accidentally land in another
-  user's cache. The lookup is restricted to the requesting user's
-  own directory.
-- A request without a `user_id` is unaffected - it still uses
-  `conv_hash` and content-derived continuation matching.
-
-Existing deployments are not migrated. The `u/` namespace is a
-new subdirectory; existing `conv_hash` directories are untouched.
+Old cache directories are not migrated, read, or removed automatically. A new
+identity starts cold. `--cache-ssd-cold-maxsize` applies within the current model
+identity; operators can separately retire unused directories when safe.
 
 ### Per-user concurrency cap
 

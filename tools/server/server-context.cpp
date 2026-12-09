@@ -20,6 +20,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "hash/hash.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
@@ -38,6 +39,8 @@
 #include <random>
 #include <utility>
 #include <fstream>
+#include <locale>
+#include <sstream>
 
 // fix problem with std::min and std::max
 #if defined(_WIN32)
@@ -49,6 +52,50 @@
 #endif
 
 constexpr int HTTP_POLLING_SECONDS = 1;
+
+// Disk state must not cross model, build, or context configurations.
+static std::string server_ssd_cache_identity(
+        const common_params & params, const llama_context * target, const llama_context * draft) {
+    const std::string commit = llama_commit();
+    if (commit.empty() || commit == "unknown") {
+        return {};
+    }
+
+    std::ostringstream key;
+    key.imbue(std::locale::classic());
+    key << "ssd-state-1:" << LLAMA_STATE_SEQ_VERSION << ':' << commit << '\n';
+    const auto append_context = [&](const llama_context * ctx, ggml_type type_k, ggml_type type_v) {
+        const auto & files = llama_model_file_identities(llama_get_model(ctx));
+        if (files.empty()) {
+            return false;
+        }
+        key << files.size() << '\n';
+        for (const auto & file : files) {
+            key << file << '\n';
+        }
+        key << llama_n_ctx(ctx) << ':' << llama_n_ctx_seq(ctx) << ':' << llama_n_batch(ctx) << ':'
+            << llama_n_ubatch(ctx) << ':' << llama_n_rs_seq(ctx) << ':' << type_k << ':' << type_v << '\n';
+        return true;
+    };
+    if (!append_context(target, params.cache_type_k, params.cache_type_v)) {
+        return {};
+    }
+    key << bool(draft) << '\n';
+    const auto & draft_params = params.speculative.draft;
+    if (draft && !append_context(draft, draft_params.cache_type_k, draft_params.cache_type_v)) {
+        return {};
+    }
+    for (const auto type : params.speculative.types) {
+        key << type << ':';
+    }
+    key << '\n' << params.n_parallel << ':' << params.kv_unified << ':' << params.swa_full << ':'
+        << params.kv_quant_threshold << ':' << params.flash_attn_type << ':' << params.rope_scaling_type << ':'
+        << params.yarn_orig_ctx << ':' << std::hexfloat << params.rope_freq_base << ':' << params.rope_freq_scale
+        << ':' << params.yarn_ext_factor << ':' << params.yarn_attn_factor << ':' << params.yarn_beta_fast
+        << ':' << params.yarn_beta_slow << '\n';
+    const auto data = key.str();
+    return hash_sha256_hex(data.data(), data.size());
+}
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
@@ -1694,9 +1741,30 @@ private:
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
 
-        // SSD-backed KV cache initialization
+        // Use a new directory for each identity, so older files are neither loaded nor overwritten.
+        ssd_page_manager.reset();
+        sys_cache.reset();
+        std::string ssd_root;
+        uint64_t ssd_compat_hash = 0;
         if (!params_base.cache_ssd_path.empty()) {
+            if (!params_base.lora_adapters.empty() || !params_base.control_vectors.empty() ||
+                    !params_base.kv_overrides.empty()) {
+                SRV_WRN("%s", "SSD cache disabled with adapters, control vectors, or model metadata overrides\n");
+            } else {
+                const auto identity = server_ssd_cache_identity(params_base, ctx_tgt, ctx_dft);
+                if (identity.empty()) {
+                    SRV_WRN("%s", "SSD cache disabled: could not identify the model files or server build\n");
+                } else {
+                    ssd_root = (std::filesystem::path(params_base.cache_ssd_path) / ("model-" + identity)).string();
+                    ssd_compat_hash = std::max<uint64_t>(1, std::stoull(identity.substr(0, 16), nullptr, 16));
+                }
+            }
+        }
+
+        if (!ssd_root.empty()) {
             kv_ssd_config cfg;
+            cfg.model_identity = ssd_compat_hash;
+            cfg.model_size_bytes = llama_model_size(model_tgt);
             cfg.hot_ram_bytes  = params_base.cache_ssd_hot_ram_mib > 0
                 ? (size_t)params_base.cache_ssd_hot_ram_mib * 1024 * 1024 : 6ULL * 1024 * 1024 * 1024;
             cfg.warm_ram_bytes = params_base.cache_ssd_warm_ram_mib > 0
@@ -1712,7 +1780,7 @@ private:
             cfg.warm_turns = 4;
 
             ssd_page_manager = std::make_unique<llama::server_context_ssd_manager>(
-                params_base.cache_ssd_path.c_str(), &cfg,
+                ssd_root.c_str(), &cfg,
                 (size_t)n_ctx, params_base.cache_ssd_max_checkpoints);
             ssd_page_manager->max_conversations = params_base.cache_ssd_max_conversations;
             // Global cap on cold tier bytes across all conversation directories.
@@ -1724,56 +1792,24 @@ private:
                     : 0;
             ssd_page_manager->set_no_fsync(params_base.cache_ssd_no_fsync);
 
-            // Set model info after page manager exists
-            ssd_page_manager->set_model_info(model_tgt,
-                params_base.cache_type_k, params_base.cache_type_v);
-
             // Seed turn counter from max on disk (persistent across restarts)
             ssd_turn_counter = ssd_page_manager->get_max_turn_id() + 1;
 
             SRV_INF("SSD cache enabled: path=%s, hot=%d MiB, warm=%d MiB\n",
-                    params_base.cache_ssd_path.c_str(),
+                    ssd_root.c_str(),
                     params_base.cache_ssd_hot_ram_mib,
                     params_base.cache_ssd_warm_ram_mib);
         }
 
         // Initialize global system prompt cache (cross-conversation reuse)
-        if (params_base.cache_ssd_system_prompts > 0 && !params_base.cache_ssd_path.empty()) {
-            // Compute model compat_hash (same FNV-1a as set_model_info)
-            char desc_buf[2048];
-            int desc_len = llama_model_desc(model_tgt, desc_buf, sizeof(desc_buf));
-            uint64_t compat_h = (desc_len > 0) ? 14695981039346656037ULL : 0;
-            if (desc_len > 0) {
-                for (int i = 0; i < desc_len; i++) {
-                    compat_h ^= (uint64_t)(unsigned char)desc_buf[i];
-                    compat_h *= 1099511628211ULL;
-                }
-                uint32_t tk = (uint32_t)params_base.cache_type_k;
-                compat_h ^= (uint64_t)(tk & 0xFF);         compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tk >> 8) & 0xFF);  compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tk >> 16) & 0xFF); compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tk >> 24) & 0xFF); compat_h *= 1099511628211ULL;
-                uint32_t tv = (uint32_t)params_base.cache_type_v;
-                compat_h ^= (uint64_t)(tv & 0xFF);         compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tv >> 8) & 0xFF);  compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tv >> 16) & 0xFF); compat_h *= 1099511628211ULL;
-                compat_h ^= (uint64_t)((tv >> 24) & 0xFF); compat_h *= 1099511628211ULL;
-            }
-
-            static auto hex64 = [](uint64_t h) {
-                char buf[17];
-                std::snprintf(buf, sizeof(buf), "%016lx", (unsigned long)h);
-                return std::string(buf);
-            };
-
-            std::string sys_dir = params_base.cache_ssd_path
-                + "/sys-" + hex64(compat_h);
+        if (params_base.cache_ssd_system_prompts > 0 && !ssd_root.empty()) {
+            const auto sys_dir = (std::filesystem::path(ssd_root) / "system").string();
 
             sys_cache = std::make_unique<kv_ssd_system_cache>();
             sys_cache->max_entries = (size_t)params_base.cache_ssd_system_prompts;
             sys_cache->max_unused_days = params_base.cache_ssd_system_max_days;
 
-            if (sys_cache->init(sys_dir, compat_h)) {
+            if (sys_cache->init(sys_dir, ssd_compat_hash)) {
                 SRV_INF("system prompt cache enabled: max_entries=%d, max_days=%d, path=%s\n",
                         params_base.cache_ssd_system_prompts,
                         params_base.cache_ssd_system_max_days,
