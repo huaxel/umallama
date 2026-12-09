@@ -1,6 +1,7 @@
 #include "llama-adapter.h"
 
 #include "llama-impl.h"
+#include "llama-ext.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 
@@ -164,6 +165,7 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
 
     // must come after gguf_init_from_file_ptr, the llama_file constructor moves the file position
     llama_file gguf_file(file);
+    adapter.file_identity = gguf_file.identity();
 
     // check metadata
     {
@@ -512,6 +514,10 @@ void llama_adapter_lora_free(llama_adapter_lora * adapter) {
     }
 
     delete adapter;
+}
+
+const std::string & llama_adapter_lora_file_identity(const llama_adapter_lora * adapter) {
+    return adapter->file_identity;
 }
 
 uint64_t llama_adapter_get_alora_n_invocation_tokens(const struct llama_adapter_lora * adapter) {

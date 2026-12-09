@@ -69,6 +69,7 @@ struct llama_adapter_lora {
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
+    std::string file_identity; // captured from the loaded GGUF handle
     float alpha;
 
     // gguf metadata

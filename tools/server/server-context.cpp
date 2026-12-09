@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cmath>
 #include <cinttypes>
 #include <deque>
 #include <exception>
@@ -93,6 +94,16 @@ static std::string server_ssd_cache_identity(
         << params.yarn_orig_ctx << ':' << std::hexfloat << params.rope_freq_base << ':' << params.rope_freq_scale
         << ':' << params.yarn_ext_factor << ':' << params.yarn_attn_factor << ':' << params.yarn_beta_fast
         << ':' << params.yarn_beta_slow << '\n';
+    for (const auto & adapter : params.lora_adapters) {
+        if (!adapter.ptr || !std::isfinite(adapter.scale) || llama_adapter_get_alora_n_invocation_tokens(adapter.ptr)) {
+            return {}; // activated adapters do not have a fixed effective scale
+        }
+        const auto & id = llama_adapter_lora_file_identity(adapter.ptr);
+        if (id.empty()) {
+            return {};
+        }
+        key << "lora:" << id << ':' << std::hexfloat << adapter.scale << '\n';
+    }
     const auto data = key.str();
     return hash_sha256_hex(data.data(), data.size());
 }
@@ -1747,13 +1758,14 @@ private:
         std::string ssd_root;
         uint64_t ssd_compat_hash = 0;
         if (!params_base.cache_ssd_path.empty()) {
-            if (!params_base.lora_adapters.empty() || !params_base.control_vectors.empty() ||
+            if ((!params_base.lora_adapters.empty() && (params_base.lora_init_without_apply || ctx_dft)) ||
+                    !params_base.control_vectors.empty() ||
                     !params_base.kv_overrides.empty()) {
-                SRV_WRN("%s", "SSD cache disabled with adapters, control vectors, or model metadata overrides\n");
+                SRV_WRN("%s", "SSD cache disabled with deferred or draft adapter configurations, control vectors, or model metadata overrides\n");
             } else {
                 const auto identity = server_ssd_cache_identity(params_base, ctx_tgt, ctx_dft);
                 if (identity.empty()) {
-                    SRV_WRN("%s", "SSD cache disabled: could not identify the model files or server build\n");
+                    SRV_WRN("%s", "SSD cache disabled: could not identify the static adapter configuration, model files or server build\n");
                 } else {
                     ssd_root = (std::filesystem::path(params_base.cache_ssd_path) / ("model-" + identity)).string();
                     ssd_compat_hash = std::max<uint64_t>(1, std::stoull(identity.substr(0, 16), nullptr, 16));
@@ -2107,6 +2119,10 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        if (ssd_page_manager && !params_base.lora_adapters.empty() && !task.params.lora.empty()) {
+            send_error(task, "per-request adapters are not supported with static LoRA SSD caching", ERROR_TYPE_NOT_SUPPORTED);
+            return false;
+        }
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -3890,6 +3906,10 @@ private:
                 } break;
             case SERVER_TASK_TYPE_SET_LORA:
                 {
+                    if (ssd_page_manager && !params_base.lora_adapters.empty()) {
+                        send_error(task.id, "restart with the desired adapter scales when using static LoRA SSD caching", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
                     auto new_loras = construct_lora_list(task.set_lora);
                     // logging
                     for (size_t i = 0; i < new_loras.size(); ++i) {

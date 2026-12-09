@@ -5,16 +5,18 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 
 @contextlib.contextmanager
-def start_server(binary, model, cache, log, ubatch):
+def start_server(binary, model, cache, log, ubatch, *extra):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -32,7 +34,7 @@ def start_server(binary, model, cache, log, ubatch):
         with subprocess.Popen([
             binary, "--model", str(model), "--offline", "--host", "127.0.0.1", "--port", str(port),
             "--parallel", "1", "-c", "128", "-t", "2", "-ngl", "0", "-ub", str(ubatch),
-            "--ctx-checkpoints", "4", "--cache-ssd", str(cache),
+            "--ctx-checkpoints", "4", "--cache-ssd", str(cache), *extra,
         ], env=env, stdout=output, stderr=output) as proc:
             try:
                 for _ in range(200):
@@ -58,6 +60,20 @@ def start_server(binary, model, cache, log, ubatch):
                     except subprocess.TimeoutExpired:
                         proc.kill()
                         proc.wait()
+
+
+def tiny_lora(weight):
+    """Minimal rank-one F32 adapter for the stories15M fixture's 288x288 Q projection."""
+    def string(value):
+        data = value.encode()
+        return struct.pack("=Q", len(data)) + data
+
+    header = b"GGUF" + struct.pack("=IQQ", 3, 2, 3)
+    for key, value in [("general.type", "adapter"), ("general.architecture", "llama"), ("adapter.type", "lora")]:
+        header += string(key) + struct.pack("=I", 8) + string(value)
+    for suffix, x, y, offset in [("a", 288, 1, 0), ("b", 1, 288, 288 * 4)]:
+        header += string("blk.0.attn_q.weight.lora_" + suffix) + struct.pack("=IQQIQ", 2, x, y, 0, offset)
+    return header + bytes(-len(header) % 32) + struct.pack("=f", weight) * 576
 
 
 def main(binary, splitter, fixture):
@@ -107,6 +123,35 @@ def main(binary, splitter, fixture):
         changed_context = complete("different-ubatch", ubatch=32)
         assert changed_context["timings"]["prompt_n"] == count, changed_context["timings"]
         assert len(list(cache.glob("model-*"))) == 3
+        adapter = root / "adapter.gguf"
+        adapter.write_bytes(tiny_lora(0.01))
+
+        def with_adapter(scale):
+            with start_server(binary, model, cache, root / "adapter.log", 128,
+                              "--lora-scaled", f"{adapter}:{scale}") as request:
+                payload = {"prompt": prompt, "temperature": 0, "cache_prompt": True,
+                           "n_predict": 4, "llama_user_id": "cache-user-a"}
+                result = request("/completion", payload)
+                override = [{"id": 0, "scale": 0.25}]
+                for path, body in [("/completion", dict(payload, lora=override)), ("/lora-adapters", override)]:
+                    try:
+                        request(path, body)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 501, error
+                    else:
+                        raise AssertionError(f"runtime adapter change accepted: {path}")
+                return result
+
+        seeded = with_adapter(1)
+        assert seeded["timings"]["prompt_n"] == count  # must not hit the adapter-free entry
+        reused = with_adapter(1)
+        assert reused["timings"]["prompt_n"] <= 2 and reused["content"] == seeded["content"]
+        assert with_adapter(0.5)["timings"]["prompt_n"] == count
+        replacement_adapter = root / "new-adapter.gguf"
+        replacement_adapter.write_bytes(tiny_lora(0.02))
+        shutil.copystat(adapter, replacement_adapter)
+        os.replace(replacement_adapter, adapter)  # same path, size, and mtime, different weights and inode
+        assert with_adapter(1)["timings"]["prompt_n"] == count
         print(f"cold={count}, same identity={warm['timings']['prompt_n']}, other user/context/file={count}")
 
 

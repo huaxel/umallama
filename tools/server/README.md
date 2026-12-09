@@ -465,10 +465,16 @@ cap). Invalid values are rejected with HTTP 400.
 Persistent state is scoped to `{SSD_PATH}/model-{identity}/`. The identity covers
 all loaded target and draft GGUF shards (file ID, size, and timestamps), the build
 commit, sequence-state version, and cache/context settings. This is a file identity,
-not a digest of every model byte. Keep model files immutable while the server is
-running. If file or build identity is unavailable, the server runs without SSD
-caching. Adapters, control vectors, and model metadata overrides also disable SSD
-caching until their state can be accounted for.
+not a digest of every model byte. For static startup LoRAs the identity also includes
+each loaded adapter's file ID, size, timestamps and scale, in startup order.
+Keep model and adapter files immutable while the server is running. Changing an
+adapter or its scale at startup selects a separate cache. When static LoRA SSD
+caching is active, per-request adapter overrides and `POST /lora-adapters` return
+HTTP 501; omit `--cache-ssd` if you need runtime adapter switching.
+
+Unavailable identities, activated LoRA, deferred adapter application, and LoRA with
+a draft context disable SSD caching. Control vectors and model metadata overrides
+also continue to disable it.
 
 Within that directory, user checkpoints live under `u/`, keyed by a SHA-256-derived
 user key. Anonymous checkpoints use their content-derived conversation hash.
