@@ -434,6 +434,7 @@ static constexpr uint32_t FA_FLAG_MULTI_ROW    = 256;   // host only: build the 
 static constexpr uint32_t FA_FLAG_MR_LAZY      = 512;   // multi-row: skip identity O rescales
 static constexpr uint32_t FA_FLAG_MR_NOEB      = 1024;   // multi-row: no loop-end barrier
 static constexpr uint32_t FA_FLAG_MR_VPOST     = 2048;  // multi-row: V^T loads before the softmax barrier
+static constexpr uint32_t FA_FLAG_INDEXED_BIAS = 4096;  // add the indexed relative-position bias where the mask is loaded
 
 struct vk_fa_pipeline_state {
     uint32_t HSK, HSV;
@@ -920,6 +921,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_multi_add[MAX_FUSED_ADDS];
     vk_pipeline pipeline_multi_add_f16in[MAX_FUSED_ADDS];   // f16 sources, f32 sum and store (MoE combine of f16 expert outputs)
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
+    vk_pipeline pipeline_multi_add_w[MAX_FUSED_ADDS];       // MULTI_ADD_W: each f32 source times a per-row weight
 
     vk_pipeline pipeline_add_id_f32;
 
@@ -1011,6 +1013,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_reglu[2];
     vk_pipeline pipeline_swiglu[2];
     vk_pipeline pipeline_swiglu_oai[2];
+    vk_pipeline pipeline_loop_ctrl_f32;   // LOOP_CTRL: Inkling 2's loop controller mix
+    vk_pipeline pipeline_situ_f32[2];   // [with the per-channel signs MUL]
     vk_pipeline pipeline_swiglu_clamp[2];
     vk_pipeline pipeline_geglu_erf[2];
     vk_pipeline pipeline_geglu_quick[2];
@@ -1517,6 +1521,9 @@ struct ggml_backend_vk_context {
     bool fused_mmid_cpy16 {};   // MUL_MAT_ID(+MUL)+CPY(f16): the expert GEMM stores f16 into the cast destination
     bool fused_mmid_glu {};     // MUL_MAT_ID+CPY(f16)+SWIGLU: the gate GEMM stores silu(gate) * up as f16
     bool fused_mmid_pair_glu {};   // MUL_MAT_ID+CPY(f16) x 2 + SWIGLU: gate, up and the SwiGLU in one weight-streaming launch
+    bool fused_mix_sum {};             // MULTI_ADD_W: k weighted MULs + their ADD chain as one multi_add_w pass
+    bool fused_loop_ctrl {};           // LOOP_CTRL: TANH, MUL, TANH, MUL, SUB, ADD as one loop_ctrl pass
+    bool fused_situ {};                // SITU(_SIGNS): the SITU expert activation chain as one situ.comp pass
     bool fused_mmid_pair_glu_f32 {};   // ... its f32 chain: MUL_MAT_ID x 2 + an f32 SWIGLU
     bool fused_hc_post_norm_inj {};  // HC_POST_NORM_GATE_CPY + RESHAPE + MUL_MAT: the norm kernel also computes the inject
     int fused_hc_moe_epi {};   // HC_MOE_EPI: number of ADD nodes (routed slot adds + the shared-expert add) in front of the HC post norm chain

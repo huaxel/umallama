@@ -385,6 +385,7 @@ struct vk_op_glu_push_constants {
     uint32_t ne2_012mp; uint32_t ne2_012L;
     uint32_t ne2_01mp;  uint32_t ne2_01L;
     uint32_t ne2_0mp;   uint32_t ne2_0L;
+    float su1; float su2; float zero; // situ.comp only: the up scales and the scales' bias
 };
 
 static_assert(sizeof(vk_op_glu_push_constants) <= 128, "sizeof(vk_op_glu_push_constants) must be <= 128");
@@ -559,6 +560,10 @@ struct vk_op_multi_add_push_constants {
     uint32_t nb[MAX_PARAMETER_COUNT][4];
 
     uint32_t rms_partials;
+
+    // multi_add_w: the offset of each source's weight (8 bits, four per uint) and the weight's row stride, in floats
+    uint32_t w_offs[3];
+    uint32_t w_stride;
 };
 
 static_assert(MAX_PARAMETER_COUNT == 12);
