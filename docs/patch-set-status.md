@@ -2,6 +2,47 @@
 
 UmaLLama diverges from `upstream/master` by carrying third-party work. Re-evaluate this table when upstream merges or upstream PRs close — row status changes weekly.
 
+## HaloBox Vulkan workgroup experiments
+
+Compared [HaloBox `972903edb`](https://github.com/halo-box/strix-llama.cpp/tree/972903edb) with our canonical llama.cpp base `759d43c1e`. Two changes reuse existing shaders without changing GGUF, the model graph, the server, or the public API:
+
+- **Short F32 gathers** ([HaloBox idea](https://github.com/halo-box/strix-llama.cpp/commit/6a9f19f614695b8944fcb0a69cb7982abaa4a77c)): a position-bias lookup with 24 columns leaves 488 lanes idle in the stock 512-wide workgroup. Rather than import the donor's flattened index path, specialize the existing X/Y loops to 32 columns by 4 rows. Only F32-to-F32 gathers of at most 32 columns with at least 4 indices per batch are eligible; quantized tables keep upstream dispatch.
+- **Wide F32 argmax** ([HaloBox idea](https://github.com/halo-box/strix-llama.cpp/commit/67a762b7bb164fc44a75030ab30a28371d44d153)): use more than one subgroup to scan each vocabulary row. The existing reduction runs with up to 1,024 lanes, rounded down to a power of two within device limits. This targets 1–4 rows of at least 32,768 logits. It does nothing for CPU sampling. As allowed by `ggml_argmax`, the winning index on a tie can differ.
+
+Both are off by default. The runtime changes and both focused tests also applied, built and passed unchanged on a clean [ggml-org/llama.cpp `3a4d30417`](https://github.com/ggml-org/llama.cpp/commit/3a4d30417d94d6856b60ea3fcf9d4817dd512c58) checkout. Adaptive drafting and hidden router presets already exist here; neither needs a second implementation. HaloBox-specific weight formats and approximate prompt prefill are not part of this carry.
+
+**Operator timings, not serving throughput.** Radeon 8060S (RADV, Mesa 26.3.1), Release build, automatic clocks. Medians in microseconds per operation from three interleaved runs per setting:
+
+| F32 shape | Stock dispatch | Opt-in |
+| --- | ---: | ---: |
+| Get 4,096 rows of 24 columns | 12.57 | 2.40 |
+| Get 65,536 rows of 24 columns | 184.65 | 18.02 |
+| Argmax over 201,024 logits, 1 row | 506.28 | 34.36 |
+| Argmax over 201,024 logits, 3 rows | 505.96 | 34.81 |
+
+**Where the work appears in inference.** On the same GPU, two warmed prompts per model produced the following Vulkan timestamp profiles. Each comparison used the same GGUF, one server slot and one switch. A diagnostic build labeled the stock timestamps by tensor type and shape after the GPU wait; it changed no dispatch or shaders. The share is eligible node time divided by total timed GPU node time in that phase, pooled across both prompts.
+
+| Model and phase | Eligible nodes per setting | Mean time per eligible node, stock → opt-in | Share of timed GPU work, stock → opt-in |
+| --- | ---: | ---: | ---: |
+| Qwen3.5-2B Q6_K, GPU greedy decode, 32 steps per prompt | 64 argmax, 248,320 logits each | 695 → 50 µs | 6.19% → 0.46% |
+| Inkling-2-Mini UD-Q4_K_XL, 1,024-token prefill, flash attention off | 288 gathers, 24 columns each | 1,300 → 238 µs | 6.82% → 1.36% |
+
+Qwen with CPU sampling had **zero** eligible GPU argmax nodes. Inkling with flash attention on had **zero** eligible gathers: the fused attention path consumes the indexed bias directly. Do not disable flash attention just to use this switch. The unprofiled stock and opt-in servers returned identical token IDs per prompt (192 generated for Qwen, eight for Inkling) with each attention/sampling setting held fixed.
+
+**No demonstrated serving speedup.** Both inactive controls appeared about 17% faster in one-pass trials with mismatched GPU clocks. None of the four repeated comparisons met the predeclared host-load limit (one-minute load at most 0.50 per logical CPU). The GPU logger inserts synchronization between nodes, so its timing shares are not tokens/second or a prediction of server gain. Keep both switches opt-in.
+
+Reproduce the operator checks on a Vulkan build with tests enabled. Run each perf command again with its variable **unset** for the control.
+
+```sh
+ctest --test-dir build -R '^test-vulkan-(get-rows-short|argmax-wide)$' --output-on-failure
+env GGML_VK_GET_ROWS_SHORT=1 ./build/bin/test-backend-ops perf -b Vulkan0 -o GET_ROWS -p 'n=24,m=32,'
+env GGML_VK_ARGMAX_WIDE=1 ./build/bin/test-backend-ops perf -b Vulkan0 -o ARGMAX -p '201024'
+```
+
+To check a server workload on a driver with pipeline statistics, enable only the switch under test. Use `GGML_VK_PIPELINE_STATS=argmax` with greedy `--backend-sampling --samplers temperature --temp 0`, or `GGML_VK_PIPELINE_STATS=get_rows` with an indexed-bias model. Look for `argmax_wide_f32` or `get_rows_short_f32` during a request. To compare throughput, use fresh processes, warm the same graph, disable prompt reuse and speculation, and compare the same input and output token IDs. Do not enable `GGML_VK_PERF_LOGGER` for throughput runs.
+
+Retire either specialization independently when upstream provides equivalent dispatch. Before enabling one by default, verify that a real workload improves at matched clocks without changing output beyond the documented tie policy.
+
 ## 2026-12-09 sync candidate (`ggml-org/llama.cpp` `94c8dd337`)
 
 - **Upstream paths adopted:** Vulkan tiled concat (`ae4893a09`), GQA query-token folding (`2f94007cc`), K/V rows and scratch packing (`c17655bce`), FP32 scaling before FP16 narrowing, indexed Lightning Indexer K types, and current grouped-matmul pipelines. Qwen4Exp MTP conversion and loading use native upstream support.

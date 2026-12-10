@@ -3895,6 +3895,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_MXFP4],   "get_rows_mxfp4_f32",   get_rows_mxfp4_f32_len,   get_rows_mxfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_NVFP4],   "get_rows_nvfp4_f32",   get_rows_nvfp4_f32_len,   get_rows_nvfp4_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_F8_E4M3],   "get_rows_f8_e4m3_f32",   get_rows_f8_e4m3_f32_len,   get_rows_f8_e4m3_f32_data,   "main", 3, sizeof(vk_op_binary_push_constants), { 512, 1, 1}, {}, 1);
+    static const bool get_rows_short = getenv("GGML_VK_GET_ROWS_SHORT") != nullptr;
+    if (get_rows_short) {
+        // For short attention-bias rows, gather several rows per workgroup instead of leaving most lanes idle.
+        constexpr uint32_t cols = 32, rows = 4;
+        ggml_vk_create_pipeline(device, device->pipeline_get_rows_short_f32, "get_rows_short_f32", get_rows_f32_f32_len, get_rows_f32_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {cols, rows, 1}, {0, cols, rows}, 1);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_back_f32, "get_rows_back_f32", get_rows_back_f32_len, get_rows_back_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {256, 1, 1}, {}, 1, true);
 
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
@@ -4342,6 +4348,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    static const bool argmax_wide = getenv("GGML_VK_ARGMAX_WIDE") != nullptr;
+    if (argmax_wide) {
+        // argmax.comp halves the workgroup at each reduction step.
+        const auto & limits = device->properties.limits;
+        uint32_t lanes = 1024;
+        while (lanes > limits.maxComputeWorkGroupInvocations || lanes > limits.maxComputeWorkGroupSize[0]) {
+            lanes /= 2;
+        }
+        if (lanes > device->subgroup_size) {
+            ggml_vk_create_pipeline(device, device->pipeline_argmax_wide_f32, "argmax_wide_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, {lanes}, 1);
+        }
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_short_f32, "sum_rows_short_f32", sum_rows_short_f32_len, sum_rows_short_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {256, 1, 1}, { 256 }, 1, true);
@@ -10721,6 +10739,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             return ctx->device->pipeline_get_rows[src0->type];
         }
         if (dst->type == GGML_TYPE_F32) {
+            const auto & p = ctx->device->pipeline_get_rows_short_f32;
+            if (p && src0->type == GGML_TYPE_F32 && src0->ne[0] <= p->wg_denoms[0] && src1->ne[0] >= p->wg_denoms[1]) {
+                return p;
+            }
             return ctx->device->pipeline_get_rows_f32[src0->type];
         }
         return nullptr;
@@ -11082,6 +11104,10 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_ARGMAX:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
+            // Greedy sampling and short draft verification scan just a few vocabulary-wide rows.
+            if (ctx->device->pipeline_argmax_wide_f32 && src0->ne[0] >= 32768 && src0->ne[1] <= 4) {
+                return ctx->device->pipeline_argmax_wide_f32;
+            }
             return ctx->device->pipeline_argmax_f32;
         }
         return nullptr;

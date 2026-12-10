@@ -454,6 +454,17 @@ llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
+if (GGML_VULKAN AND GGML_CPU)
+    llama_test(test-backend-ops NAME test-vulkan-get-rows-short LABEL "main backend"
+        ARGS test -b Vulkan0 -o GET_ROWS -p "n=(24|32|33),m=32,")
+    llama_test(test-backend-ops NAME test-vulkan-argmax-wide LABEL "main backend"
+        ARGS test -b Vulkan0 -o ARGMAX -p "32767|32768|201025")
+    set_tests_properties(test-vulkan-get-rows-short PROPERTIES ENVIRONMENT "GGML_VK_GET_ROWS_SHORT=1")
+    set_tests_properties(test-vulkan-argmax-wide PROPERTIES ENVIRONMENT "GGML_VK_ARGMAX_WIDE=1")
+    set_tests_properties(test-vulkan-get-rows-short test-vulkan-argmax-wide PROPERTIES
+        SKIP_REGULAR_EXPRESSION "no device named 'Vulkan0'")
+endif()
+
 if (BUILD_SHARED_LIBS)
     llama_build_and_test(test-llama-mmap.cpp ${PROJECT_SOURCE_DIR}/src/llama-impl.cpp ${PROJECT_SOURCE_DIR}/src/llama-mmap.cpp LABEL behavior)
     target_compile_definitions(test-llama-mmap PRIVATE LLAMA_BUILD)

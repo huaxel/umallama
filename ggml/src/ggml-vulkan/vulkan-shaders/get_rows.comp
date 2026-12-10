@@ -3,7 +3,8 @@
 #include "types.glsl"
 #include "generic_binary_head.glsl"
 
-layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+// SpecId 0 is reserved for norepeat in generic_binary_head.glsl.
+layout(local_size_x = 512, local_size_x_id = 1, local_size_y = 1, local_size_y_id = 2, local_size_z = 1) in;
 
 void main() {
     const uint i00 = gl_GlobalInvocationID.x;

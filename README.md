@@ -190,6 +190,10 @@ callers use `extra_body={"llama_user_id": "..."}`. Validated to
 | `GGML_VK_FA_SCRATCH_SAFETY_MB` | 1024 | Available host memory to leave free when growing Flash Attention scratch on UMA. |
 | `GGML_VK_FA_SCRATCH_FORCE` | unset | Set to bypass the UMA host-RAM check, not the Vulkan allocation limits. |
 | `GGML_VK_FA_QTOK_FOLD_DISABLE` | unset | Set to disable upstream GQA query-token folding. |
+| `GGML_VK_GET_ROWS_SHORT` | unset | Opt in to packing short F32 gathers (up to 32 columns, at least 4 row indices) into one workgroup per tile. |
+| `GGML_VK_ARGMAX_WIDE` | unset | Opt in to a larger workgroup for GPU argmax over 1–4 rows of at least 32,768 logits. Tied maxima can select a different token. |
+
+These two opt-ins are independent. Unset the variable and restart the process to use the stock dispatch; `=0` still enables it. See [measurements and reproduction](docs/patch-set-status.md#halobox-vulkan-workgroup-experiments).
 
 ### MoE expert residency / offload
 

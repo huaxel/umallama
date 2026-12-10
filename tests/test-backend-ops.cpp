@@ -13064,6 +13064,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
 
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 8, 2, 1, 1, false));
+    // Attention-bias lookups: partial tiles in strided views and more rows than a single Vulkan Y grid.
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 32, 19, 3, 2, true, true, 1));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 32, 65539, 1, 1));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 32, 32, 3, 1, 1));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 32, 32, 4, 1, 1));
+    test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 33, 32, 5, 1, 1));
     // many short rows: one work-group per row pushes the launch range above INT_MAX work-items;
     // keep rows minimal (2 cols for float, one block for quants) so dst stays small
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32,  2, 64, 8500000, 1, 1, false));
@@ -13671,6 +13677,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1,     1, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {512,   4, 1, 1}, true));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}, true));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32767, 1, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768, 4, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768, 5, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {201025, 3, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {201025, 3, 1, 1}, true));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -16690,6 +16701,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {42, 512, 1, 1}));
     test_cases.emplace_back(new test_roll(4, 0, 0, 0, false, {380, 512, 1, 1}));
 
+    // Relative-position bias: short rows selected from a small bucket table.
+    for (int r : {1, 4096, 65536}) {
+        test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 24, 32, r, 1, 1));
+    }
+
     // embedding lookups: one token (decode) and one batch of 2048 tokens (prefill)
     for (int r : {16, 32768}) {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F8_E4M3, 160, 2000000, r, 1, 1, false)); // Qwen4-Exp n-gram table, 16 rows per token
@@ -16981,6 +16997,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32000, 512, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {32768, 4, 1, 1}));
+    for (int rows : {1, 3}) {
+        test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {201024, rows, 1, 1}));
+    }
 
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {512, 34, 2, 1}));
     test_cases.emplace_back(new test_pad_reflect_1d(GGML_TYPE_F32, {3000, 80, 1, 1}));
