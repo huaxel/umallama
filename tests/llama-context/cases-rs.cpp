@@ -253,7 +253,9 @@ struct case_rollback : ctx_test {
         // Save the rolled-back state and restore it into a fresh context.
         common_prompt_checkpoint ckpt;
         ckpt.update_tgt(ctx_src.get(), 0, 0);
-        ckpt.load_tgt(ctx_dst.get(), 0, 0);
+        CTX_REQUIRE(!ckpt.data_tgt.empty(), "rollback checkpoint has no target state");
+        CTX_REQUIRE(ckpt.load_tgt(ctx_dst.get(), 0, 0),
+                    "could not restore the rollback checkpoint into a fresh context");
 
         // the restore is bit-exact on the CPU backend, and the replay of the same tokens in the
         //   same configuration reproduces the source logits exactly there
@@ -285,7 +287,8 @@ struct case_rollback : ctx_test {
 
             const logits_diff diff = compare_logits(logits_src, logits_dst, n_vocab);
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "replay logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                        string_format("replay logits mismatch at position %d: nmse %.6e, max diff %.6e", pos,
+                                      diff.nmse(), diff.diff_max));
         }
 
         // the replay ran in single-token ubatches, which hold no snapshot that deep
@@ -317,7 +320,8 @@ struct case_rollback : ctx_test {
             return case_result::fail();
         }
 
-        ckpt.load_tgt(ctx_dirty.get(), 0, 0);
+        CTX_REQUIRE(ckpt.load_tgt(ctx_dirty.get(), 0, 0),
+                    "could not restore the rollback checkpoint into a dirty context");
 
         for (uint32_t i = 0; i < n_rollback; ++i) {
             const llama_pos pos = rollback_pos + i;
@@ -334,7 +338,8 @@ struct case_rollback : ctx_test {
 
             const logits_diff diff = compare_logits(logits_src_replay[i].data(), logits_dirty, n_vocab);
             CTX_REQUIRE(diff.nmse() <= nmse_eps,
-                    "dirty-ctx logits mismatch at position " + std::to_string(pos) + ", nmse " + std::to_string(diff.nmse()));
+                        string_format("dirty-ctx logits mismatch at position %d: nmse %.6e, max diff %.6e", pos,
+                                      diff.nmse(), diff.diff_max));
         }
 
         TLOG_INF("%s: recurrent rollback checkpoint restored successfully\n", __func__);
