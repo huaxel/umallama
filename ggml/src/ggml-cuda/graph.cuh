@@ -64,7 +64,10 @@ struct ggml_cuda_graph {
 
     bool is_enabled() const {
         static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || ggml_cuda_pool_debug_enabled());
+        // GGML_CUDA_PROFILE records events around every launch, which a capture cannot hold
+        static const bool disable_cuda_graphs_due_to_prof = (getenv("GGML_CUDA_PROFILE") != nullptr);
+        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || disable_cuda_graphs_due_to_prof ||
+                 ggml_cuda_pool_debug_enabled());
     }
 #endif
 };

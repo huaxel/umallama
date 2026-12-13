@@ -3302,8 +3302,148 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// Diagnostic: per-dispatch GPU time and traffic, keyed by op plus name pattern plus shape.
+// GGML_CUDA_PROFILE=1 enables it. The Vulkan side has a bytes-only equivalent (GGML_VK_BYTES)
+// because its perf logger charges queue latency to small ops; here two stream-ordered events
+// around each launch give the GPU time directly, which is the number this backend never had.
+// Events do not change the GPU timeline. Graph capture is disabled while profiling, since
+// events cannot be captured, and the graph is synced once to resolve them.
+struct cuda_prof_stats {
+    uint64_t calls    = 0;
+    double   gpu_ms   = 0.0;
+    double   read_mb  = 0.0;
+    double   w_mb     = 0.0;
+    double   write_mb = 0.0;
+};
+
+struct cuda_prof_pending {
+    std::string key;
+    cudaEvent_t a;
+    cudaEvent_t b;
+};
+
+static std::unordered_map<std::string, cuda_prof_stats> g_cuda_prof;
+static const char * const g_cuda_prof_env = getenv("GGML_CUDA_PROFILE");
+static const bool g_cuda_prof_on = g_cuda_prof_env != nullptr;
+// mode 1 times every dispatch, which costs host time of its own; "total" brackets the whole
+// node loop with one pair, so its wall/GPU split is not contaminated by the instrumentation
+static const bool g_cuda_prof_per_node = g_cuda_prof_on && strcmp(g_cuda_prof_env, "total") != 0;
+
+// Wall time of the whole graph, so the dump can separate GPU busy from host time.
+// The sum of per-dispatch event pairs excludes everything between dispatches.
+static double g_cuda_prof_wall_ms = 0.0;
+static double g_cuda_prof_total_gpu_ms = -1.0;
+
+// packed size: ggml_nbytes() reports the spanned range for a strided view
+static double cuda_prof_packed_mb(const ggml_tensor * t) {
+    if (t == nullptr || ggml_is_empty(t)) {
+        return 0.0;
+    }
+    return (double) ggml_row_size(t->type, t->ne[0]) * t->ne[1] * t->ne[2] * t->ne[3] / (1024.0 * 1024.0);
+}
+
+// a weight is a leaf, or a view chain that ends at one
+static bool cuda_prof_is_weight(const ggml_tensor * t) {
+    while (t != nullptr) {
+        if (t->op == GGML_OP_NONE) {
+            return true;
+        }
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_PERMUTE) {
+            t = t->src[0];
+            continue;
+        }
+        return false;
+    }
+    return false;
+}
+
+static std::string cuda_prof_key(const ggml_tensor * node) {
+    const char * nm = ggml_get_name(node);
+    std::string pat(nm[0] ? nm : "-");
+    while (!pat.empty() && pat.back() >= '0' && pat.back() <= '9') {
+        pat.pop_back();
+    }
+    if (!pat.empty() && pat.back() == '-') {
+        pat.pop_back();
+    }
+    char kb[220];
+    snprintf(kb, sizeof(kb), "%-14s %s[%lld,%lld,%lld]", ggml_op_name(node->op), pat.c_str(),
+            (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2]);
+    return std::string(kb);
+}
+
+static void cuda_prof_tensor(const ggml_tensor * t, cuda_prof_stats & st) {
+    const double mb = cuda_prof_packed_mb(t);
+    if (cuda_prof_is_weight(t)) {
+        st.w_mb += mb;
+    } else {
+        st.read_mb += mb;
+    }
+}
+
+// a fused dispatch runs the kernels of the nodes it consumes, so their operands count too
+static void cuda_prof_add(const ggml_cgraph * cgraph, int i, int nodes_to_skip) {
+    const ggml_tensor * node = cgraph->nodes[i];
+    cuda_prof_stats & st = g_cuda_prof[cuda_prof_key(node)];
+    st.calls += 1;
+    for (int s = 0; s < GGML_MAX_SRC && node->src[s] != nullptr; ++s) {
+        cuda_prof_tensor(node->src[s], st);
+    }
+    st.write_mb += cuda_prof_packed_mb(node);
+    for (int j = 1; j <= nodes_to_skip; ++j) {
+        const ggml_tensor * fused = cgraph->nodes[i + j];
+        if (fused == nullptr) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC && fused->src[s] != nullptr; ++s) {
+            cuda_prof_tensor(fused->src[s], st);
+        }
+        st.write_mb += cuda_prof_packed_mb(fused);
+    }
+}
+
+static void cuda_prof_dump() {
+    if (!g_cuda_prof_on) {
+        return;
+    }
+
+    double total_mb  = 0.0;
+    double total_gpu = 0.0;
+    std::vector<std::pair<double, std::string>> rows;
+    rows.reserve(g_cuda_prof.size());
+    for (const auto & kv : g_cuda_prof) {
+        const double mb = kv.second.read_mb + kv.second.w_mb + kv.second.write_mb;
+        total_mb  += mb;
+        total_gpu += kv.second.gpu_ms;
+        char label[220];
+        snprintf(label, sizeof(label), "%-52s calls=%4llu gpu=%8.2f ms read=%7.1f w=%7.1f write=%7.1f",
+                kv.first.c_str(), (unsigned long long) kv.second.calls, kv.second.gpu_ms,
+                kv.second.read_mb, kv.second.w_mb, kv.second.write_mb);
+        rows.emplace_back(kv.second.gpu_ms, label);
+    }
+    std::sort(rows.begin(), rows.end(),
+            [](const std::pair<double, std::string> & a, const std::pair<double, std::string> & b) {
+                return a.first > b.first;
+            });
+
+    fprintf(stderr, "[cuda-prof] executed total=%.0f MB gpu=%.2f ms wall=%.2f ms host=%.2f ms (%.0f%% host)\n",
+            total_mb, total_gpu, g_cuda_prof_wall_ms, g_cuda_prof_wall_ms - total_gpu,
+            g_cuda_prof_wall_ms > 0.0 ? 100.0 * (g_cuda_prof_wall_ms - total_gpu) / g_cuda_prof_wall_ms : 0.0);
+    if (g_cuda_prof_total_gpu_ms >= 0.0) {
+        g_cuda_prof_total_gpu_ms = -1.0;
+    }
+    for (size_t i = 0; i < rows.size() && i < 24; ++i) {
+        fprintf(stderr, "[cuda-prof] %6.1f%% of gpu  %s\n",
+                total_gpu > 0.0 ? 100.0 * rows[i].first / total_gpu : 0.0, rows[i].second.c_str());
+    }
+    g_cuda_prof.clear();
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+
+    const int64_t prof_t0 = g_cuda_prof_on ? ggml_time_us() : 0;
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -3319,6 +3459,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
+
+    // GGML_CUDA_PROFILE: one event pair per dispatch, resolved after the graph
+    std::vector<cuda_prof_pending> prof_pending;
+    cudaEvent_t prof_a0 = nullptr;
+    cudaEvent_t prof_b0 = nullptr;
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
         if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
@@ -3407,6 +3552,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            // the aggregate pair adds no per-node host work, so a wall/GPU split measured
+            // with it is not contaminated by the instrumentation itself
+            if (g_cuda_prof_on) {
+                CUDA_CHECK(cudaEventCreate(&prof_a0));
+                CUDA_CHECK(cudaEventRecord(prof_a0, cuda_ctx->stream()));
+            }
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3458,7 +3610,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
+                cudaEvent_t prof_a = nullptr;
+                if (g_cuda_prof_per_node) {
+                    CUDA_CHECK(cudaEventCreate(&prof_a));
+                    CUDA_CHECK(cudaEventRecord(prof_a, cuda_ctx->stream()));
+                }
+
+                // a fused node runs its kernels inside try_fuse, so this brackets both paths
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+
+                if (g_cuda_prof_per_node) {
+                    cudaEvent_t prof_b = nullptr;
+                    CUDA_CHECK(cudaEventCreate(&prof_b));
+                    CUDA_CHECK(cudaEventRecord(prof_b, cuda_ctx->stream()));
+                    cuda_prof_add(cgraph, i, nodes_to_skip);
+                    prof_pending.push_back({ cuda_prof_key(cgraph->nodes[i]), prof_a, prof_b });
+                }
 
                 if (nodes_to_skip != 0) {
 #ifdef GGML_CUDA_DEBUG
@@ -3528,6 +3695,34 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         GGML_UNUSED(graph_key);
         graph_evaluated_or_captured = true;
 #endif  // USE_CUDA_GRAPH
+    }
+
+    if (g_cuda_prof_on && prof_a0 != nullptr) {
+        CUDA_CHECK(cudaEventCreate(&prof_b0));
+        CUDA_CHECK(cudaEventRecord(prof_b0, cuda_ctx->stream()));
+    }
+
+    if (g_cuda_prof_on) {
+        // the events are stream-ordered, so one sync resolves them all
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+        if (prof_b0 != nullptr) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, prof_a0, prof_b0));
+            fprintf(stderr, "[cuda-prof] aggregate stream span=%.2f ms (not busy time: idle gaps are included)\n", ms);
+            CUDA_CHECK(cudaEventDestroy(prof_a0));
+            CUDA_CHECK(cudaEventDestroy(prof_b0));
+            g_cuda_prof_total_gpu_ms = ms;
+        }
+        for (auto & p : prof_pending) {
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, p.a, p.b));
+            g_cuda_prof[p.key].gpu_ms += ms;
+            CUDA_CHECK(cudaEventDestroy(p.a));
+            CUDA_CHECK(cudaEventDestroy(p.b));
+        }
+        prof_pending.clear();
+        g_cuda_prof_wall_ms = (ggml_time_us() - prof_t0) / 1000.0;
+        cuda_prof_dump();
     }
 }
 
