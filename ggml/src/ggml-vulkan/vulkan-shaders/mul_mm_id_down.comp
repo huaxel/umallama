@@ -1,0 +1,294 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+
+// Routed MoE down projection, MUL_MAT_ID (+ MUL by the router weights), q5_K (A_Q5_K) or q6_K (A_Q6_K) experts.
+// OUT_F32: f32 output; otherwise f16 output. Weight-streaming design (after halo-box mul_mm_id_down.comp):
+// weights stream from global memory straight into registers one 64-K stage ahead, never touching shared memory.
+//
+// Workgroup = one tile of the count_experts list (expert, up to 64 routed rows) x 256 output features, 8 wave32 subgroups.
+// Wave w owns features 32 w .. 32 w + 31, one row per lane; lanes 0..15 hold the first 16, lanes 16..31 the second 16, and one
+// xor-16 shuffle per f16 pair gives every lane both fragments in the gfx11 layout. B (the routed rows' activations) is gathered
+// by row id into double-buffered shared memory, 64 K per stage. Token sub-tiles past the tile's row count skip their WMMA.
+//
+// Fragment layout (RDNA3 + RADV, wave32; the host requires ggml_vk_check_coopmat_rdna3_layout):
+//   A: lane L holds row L % 16, element i = k i;  B: lane L holds column L % 16, element i = k i;
+//   f32 accumulator: lane L holds column L % 16, element e = row L / 16 + 2 e.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint M;              // output features per expert (n_embd), multiple of 256
+    uint K;              // n_ff, multiple of 256 (q5_K) or 512 (q6_K)
+    uint a_offset;       // weights, uvec4 units (uint with A_Q6_K)
+    uint stride_e;       // uvec4 per expert (uint per expert with A_Q6_K)
+    uint b_offset;       // B, in uvec4 units
+    uint b_s1;           // B stride per slot (ne11 > 1), uvec4 units
+    uint b_s2;           // B stride per token, uvec4 units
+    uint ne11;
+    uint d_offset;       // D, in vec4 units (OUT_F32) or f16vec4 units
+    uint n_used;
+    uint row_ids_offset;
+    uint s_offset;       // router weights [1, n_used, n_tokens], floats
+    uint scaled;         // 0: no MUL in the chain (the scale binding is not read)
+} p;
+
+#if defined(A_Q6_K)
+layout(binding = 0) readonly buffer A  { uint data_a[]; };
+#else
+layout(binding = 0) readonly buffer A  { uvec4 data_a[]; };
+#endif
+layout(binding = 1) readonly buffer B  { uvec4 data_b[]; };
+#if defined(OUT_F32)
+layout(binding = 2) writeonly buffer D { vec4 data_d[]; };
+#define D_VEC4 vec4
+#else
+layout(binding = 2) writeonly buffer D { f16vec4 data_d[]; };
+#define D_VEC4 f16vec4
+#endif
+layout(binding = 3) readonly buffer E  { uint data_e[]; };   // count_experts: [0] tiles, (expert, rows) per tile, row ids
+layout(binding = 4) readonly buffer S  { float data_s[]; };
+
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define ACC  coopmat<float,     gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+#define BN 64            // tokens per tile (the count_experts row tile)
+#define KC 64            // K per stage
+#define SB 36            // shared row stride in uints (32 data + 4 pad, 16-byte aligned rows)
+
+shared uint buf_b[2][BN * SB];
+shared uint s_rid[BN];
+
+#if defined(A_Q6_K)
+// 16 K values of this lane's q6_K row -> 8 packed f16 pairs
+void q6k_frag(const uvec4 ql, const uint ql_sh, const uvec4 qh, const uint qh_sh, const float ds, out uint o[8]) {
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+        const uint nb = ((ql[w] >> ql_sh) & 0x0F0F0F0Fu) | (((qh[w] >> qh_sh) & 0x03030303u) << 4);
+        const vec4 v = vec4(
+            float(int(nb & 0xFFu) - 32),
+            float(int((nb >> 8) & 0xFFu) - 32),
+            float(int((nb >> 16) & 0xFFu) - 32),
+            float(int(nb >> 24) - 32));
+        o[2 * w]     = packFloat2x16(f16vec2(ds * v.x, ds * v.y));
+        o[2 * w + 1] = packFloat2x16(f16vec2(ds * v.z, ds * v.w));
+    }
+}
+#else
+// q5_K (get_scale_min_k4): 6-bit scale and min of sub-block j from the 12 scale bytes
+uvec2 q4k_scale_min(const uvec4 hdr, const uint j) {
+    uint sc, mn;
+    if (j < 4) {
+        sc = (hdr.y >> (8 * j)) & 63u;
+        mn = (hdr.z >> (8 * j)) & 63u;
+    } else {
+        const uint jj = j - 4;
+        const uint q8  = (hdr.w >> (8 * jj)) & 0xFFu;
+        const uint qlo = (hdr.y >> (8 * jj)) & 0xFFu;
+        const uint qmd = (hdr.z >> (8 * jj)) & 0xFFu;
+        sc = (q8 & 0xFu) | ((qlo >> 6) << 4);
+        mn = (q8 >> 4)   | ((qmd >> 6) << 4);
+    }
+    return uvec2(sc, mn);
+}
+
+void q5k_frag(const uvec4 q, const uint sh, const uvec4 qh, const uint hb, const float d, const float m, out uint o[8]) {
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+        const uint nb = ((q[w] >> sh) & 0x0F0F0F0Fu) | (((qh[w] >> hb) & 0x01010101u) << 4);
+        const vec4 v = vec4(float(nb & 0xFFu), float((nb >> 8) & 0xFFu), float((nb >> 16) & 0xFFu), float(nb >> 24));
+        o[2 * w]     = packFloat2x16(f16vec2(fma(d, v.x, m), fma(d, v.y, m)));
+        o[2 * w + 1] = packFloat2x16(f16vec2(fma(d, v.z, m), fma(d, v.w, m)));
+    }
+}
+#endif
+
+void main() {
+    const uint tile = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile >= data_e[0]) {
+        return;
+    }
+    const uint expert = data_e[1 + 2 * tile];
+    const uint nrows  = data_e[2 + 2 * tile];
+    const uint nt     = (nrows + 15) / 16;              // live 16-token sub-tiles (uniform)
+
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint wave = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const bool lo   = lane < 16;
+
+    if (tid < BN) {
+        // rows past nrows reuse row 0, so the B gather stays in bounds; their results are not stored
+        s_rid[tid] = data_e[p.row_ids_offset + tile * BN + (tid < nrows ? tid : 0)];
+    }
+    barrier();
+
+    // B gather: thread tid fills token tid / 4, K quarter tid % 4 (16 values) of each stage
+    const uint b_tok = tid / 4;
+    const uint b_q   = tid % 4;
+    uint b_base;
+    {
+        const uint rid = s_rid[b_tok];
+        b_base = p.b_offset + (rid >> 16) * p.b_s2 + ((rid & 0xFFFFu) % p.ne11) * p.b_s1;
+    }
+    const uint b_lds = b_tok * SB + b_q * 8;
+#if defined(B_F32)
+    // 16 floats = 4 uvec4 per thread and stage
+#define B_PER_STAGE (KC / 4)
+#define LOAD_B(st, r0, r1, r2, r3) { const uint bi = b_base + (st) * B_PER_STAGE + b_q * 4; \
+        r0 = data_b[bi]; r1 = data_b[bi + 1]; r2 = data_b[bi + 2]; r3 = data_b[bi + 3]; }
+#define STORE_B(buf, r0, r1, r2, r3) { \
+        buf_b[buf][b_lds + 0] = packFloat2x16(f16vec2(uintBitsToFloat(r0.xy))); buf_b[buf][b_lds + 1] = packFloat2x16(f16vec2(uintBitsToFloat(r0.zw))); \
+        buf_b[buf][b_lds + 2] = packFloat2x16(f16vec2(uintBitsToFloat(r1.xy))); buf_b[buf][b_lds + 3] = packFloat2x16(f16vec2(uintBitsToFloat(r1.zw))); \
+        buf_b[buf][b_lds + 4] = packFloat2x16(f16vec2(uintBitsToFloat(r2.xy))); buf_b[buf][b_lds + 5] = packFloat2x16(f16vec2(uintBitsToFloat(r2.zw))); \
+        buf_b[buf][b_lds + 6] = packFloat2x16(f16vec2(uintBitsToFloat(r3.xy))); buf_b[buf][b_lds + 7] = packFloat2x16(f16vec2(uintBitsToFloat(r3.zw))); }
+    uvec4 br0, br1, br2, br3;
+#else
+    // 16 halves = 2 uvec4 per thread and stage
+#define B_PER_STAGE (KC / 8)
+#define LOAD_B(st, r0, r1, r2, r3) { const uint bi = b_base + (st) * B_PER_STAGE + b_q * 2; r0 = data_b[bi]; r1 = data_b[bi + 1]; }
+#define STORE_B(buf, r0, r1, r2, r3) { \
+        buf_b[buf][b_lds + 0] = r0.x; buf_b[buf][b_lds + 1] = r0.y; buf_b[buf][b_lds + 2] = r0.z; buf_b[buf][b_lds + 3] = r0.w; \
+        buf_b[buf][b_lds + 4] = r1.x; buf_b[buf][b_lds + 5] = r1.y; buf_b[buf][b_lds + 6] = r1.z; buf_b[buf][b_lds + 7] = r1.w; }
+    uvec4 br0, br1, br2 = uvec4(0), br3 = uvec4(0);
+#endif
+
+    const uint feat0 = gl_WorkGroupID.x * 256 + wave * 32;
+#if defined(A_Q6_K)
+    // 2 superblocks = 420 bytes = 105 uint per 512 K
+    const uint a_row = p.a_offset + expert * p.stride_e + (feat0 + lane) * (p.K / 512) * 105;
+#define W32(i, mis) ((mis) ? ((data_a[i] >> 16) | (data_a[(i) + 1] << 16)) : data_a[i])
+#define LOAD_U4(base, mis) uvec4(W32(base, mis), W32((base) + 1, mis), W32((base) + 2, mis), W32((base) + 3, mis))
+#define LOAD_A(st, h, q0, q1, q2, q3, h0, h1) { \
+        const uint sb = (st) / 4, g = (st) % 4, ip = g / 2, s0 = sb * 210; \
+        const bool mis = (s0 & 2u) != 0; \
+        const uint qlb = a_row + (s0 + 64 * ip) / 4; \
+        const uint qhb = a_row + (s0 + 128 + 32 * ip) / 4; \
+        const uint scb = a_row + (s0 + 192 + 4 * g) / 4; \
+        const uint db  = a_row + (s0 + 208) / 4; \
+        q0 = LOAD_U4(qlb, mis); q1 = LOAD_U4(qlb + 4, mis); q2 = LOAD_U4(qlb + 8, mis); q3 = LOAD_U4(qlb + 12, mis); \
+        h0 = LOAD_U4(qhb, mis); h1 = LOAD_U4(qhb + 4, mis); \
+        h = uvec4(W32(scb, mis), (data_a[db] >> ((s0 & 2u) * 8)) & 0xFFFFu, 0u, 0u); }
+#else
+    // q5_K: 11 uvec4 per 256-K superblock
+#define BU 11
+    const uint a_row = p.a_offset + expert * p.stride_e + (feat0 + lane) * (p.K / 256) * BU;
+#define LOAD_A(st, h, q0, q1, q2, q3, h0, h1) { \
+        const uint sb = (st) / 4, g = (st) % 4, ai = a_row + sb * BU; \
+        h = data_a[ai]; h0 = data_a[ai + 1]; h1 = data_a[ai + 2]; \
+        q0 = data_a[ai + 3 + 2 * g]; q1 = data_a[ai + 4 + 2 * g]; q2 = uvec4(0); q3 = uvec4(0); }
+#endif
+
+    ACC acc0[4];   // features feat0 .. feat0 + 15
+    ACC acc1[4];   // features feat0 + 16 .. feat0 + 31
+    [[unroll]] for (uint t = 0; t < 4; t++) {
+        acc0[t] = ACC(0.0);
+        acc1[t] = ACC(0.0);
+    }
+
+    const uint n_stages = p.K / KC;
+    uvec4 ah, aq0, aq1, aq2, aq3, aqh0, aqh1;
+    LOAD_A(0, ah, aq0, aq1, aq2, aq3, aqh0, aqh1);
+    LOAD_B(0, br0, br1, br2, br3);
+    STORE_B(0, br0, br1, br2, br3);
+    barrier();
+
+    for (uint st = 0; st < n_stages; st++) {
+        const uint cur = st & 1;
+        const bool more = st + 1 < n_stages;
+        uvec4 nh, nq0, nq1, nq2, nq3, nqh0, nqh1;
+        if (more) {
+            LOAD_A(st + 1, nh, nq0, nq1, nq2, nq3, nqh0, nqh1);
+            LOAD_B(st + 1, br0, br1, br2, br3);
+        }
+
+#if defined(A_Q6_K)
+        const float dd = unpackHalf2x16(ah.y).x;
+        const uint half_idx = st & 1u;
+        const uint ql_sh = half_idx * 4u;
+        [[unroll]] for (uint ks = 0; ks < 4; ks++) {
+            const float ds = dd * float(bitfieldExtract(int(ah.x), int(8 * ks), 8));
+            const uint qh_sh = half_idx * 4u + (ks >= 2 ? 2u : 0u);
+            const uvec4 ql = ks == 0 ? aq0 : (ks == 1 ? aq1 : (ks == 2 ? aq2 : aq3));
+            const uvec4 qh = (ks & 1u) == 0u ? aqh0 : aqh1;
+            uint own[8];
+            q6k_frag(ql, ql_sh, qh, qh_sh, ds, own);
+#else
+        const uint g = st % 4;
+        const vec2 dm = unpackHalf2x16(ah.x);
+        const uvec2 sm0 = q4k_scale_min(ah, 2 * g);
+        const uvec2 sm1 = q4k_scale_min(ah, 2 * g + 1);
+        const float d0 = dm.x * float(sm0.x), m0 = -dm.y * float(sm0.y);
+        const float d1 = dm.x * float(sm1.x), m1 = -dm.y * float(sm1.y);
+        [[unroll]] for (uint ks = 0; ks < 4; ks++) {
+            uint own[8];
+            if (ks == 0) {
+                q5k_frag(aq0, 0u, aqh0, 2 * g, d0, m0, own);
+            } else if (ks == 1) {
+                q5k_frag(aq1, 0u, aqh1, 2 * g, d0, m0, own);
+            } else if (ks == 2) {
+                q5k_frag(aq0, 4u, aqh0, 2 * g + 1, d1, m1, own);
+            } else {
+                q5k_frag(aq1, 4u, aqh1, 2 * g + 1, d1, m1, own);
+            }
+#endif
+            MATA f0, f1;
+            [[unroll]] for (uint j = 0; j < 8; j++) {
+                const uint oth = subgroupShuffleXor(own[j], 16);
+                const f16vec2 v0 = unpackFloat2x16(lo ? own[j] : oth);
+                const f16vec2 v1 = unpackFloat2x16(lo ? oth : own[j]);
+                f0[2 * j] = v0.x; f0[2 * j + 1] = v0.y;
+                f1[2 * j] = v1.x; f1[2 * j + 1] = v1.y;
+            }
+            [[unroll]] for (uint t = 0; t < 4; t++) {
+                if (t < nt) {
+                    MATB bf;
+                    const uint bb = (t * 16 + lane % 16) * SB + ks * 8;
+                    [[unroll]] for (uint j = 0; j < 8; j++) {
+                        const f16vec2 v = unpackFloat2x16(buf_b[cur][bb + j]);
+                        bf[2 * j] = v.x; bf[2 * j + 1] = v.y;
+                    }
+                    acc0[t] = coopMatMulAdd(f0, bf, acc0[t]);
+                    acc1[t] = coopMatMulAdd(f1, bf, acc1[t]);
+                }
+            }
+        }
+
+        if (more) {
+            STORE_B(cur ^ 1, br0, br1, br2, br3);
+            ah = nh; aq0 = nq0; aq1 = nq1; aq2 = nq2; aq3 = nq3; aqh0 = nqh0; aqh1 = nqh1;
+        }
+        barrier();
+    }
+
+    // epilogue: times the router weight (if scaled), then store vec4 / f16vec4
+    [[unroll]] for (uint t = 0; t < 4; t++) {
+        if (t < nt) {
+            const uint row = t * 16 + lane % 16;
+            const uint rid = s_rid[row];
+            const uint slot = ((rid >> 16) * p.n_used + (rid & 0xFFFFu));
+            const float w = p.scaled != 0 ? data_s[p.s_offset + slot] : 1.0f;
+            const uint dst_row = slot * (p.M / 4);
+            [[unroll]] for (uint f = 0; f < 2; f++) {
+                [[unroll]] for (uint e = 0; e < 8; e += 4) {
+                    const float c0 = (f == 0 ? acc0[t][e]     : acc1[t][e])     * w;
+                    const float c1 = (f == 0 ? acc0[t][e + 1] : acc1[t][e + 1]) * w;
+                    const float c2 = (f == 0 ? acc0[t][e + 2] : acc1[t][e + 2]) * w;
+                    const float c3 = (f == 0 ? acc0[t][e + 3] : acc1[t][e + 3]) * w;
+                    const float r0 = subgroupShuffleXor(lo ? c2 : c0, 16);
+                    const float r1 = subgroupShuffleXor(lo ? c3 : c1, 16);
+                    const vec4 v = lo ? vec4(c0, r0, c1, r1) : vec4(r0, c2, r1, c3);
+                    const uint fe = feat0 + 16 * f + 2 * e + (lo ? 0u : 4u);
+                    if (row < nrows) {
+                        data_d[p.d_offset + dst_row + fe / 4] = D_VEC4(v);
+                    }
+                }
+            }
+        }
+    }
+}
