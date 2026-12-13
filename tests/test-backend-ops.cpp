@@ -14755,6 +14755,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // CUDA few-row MMQ for MUL_MAT_ID: strided experts, more than 32 experts
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32,  16, 4, true,  72, 13, 2048, 80));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 8, false, 72, 16, 2048));
+    // The Qwen4-35B-A3B expert layer as the graph builds it: 256 experts with 8 routed per token, 512-row expert FFN with
+    // K = 2048, skipped (-1) slots, and a full prefill row (1024 tokens) where each expert's row list spans several
+    // column tiles and ends on a partial one
+    for (int64_t n : {16, 1024}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false, 512, n, 2048, 0, false, true));
+    }
     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
     for (int64_t n : {7, 8, 9, 21, 24}) {
