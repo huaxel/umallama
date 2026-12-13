@@ -4495,6 +4495,49 @@ struct test_add_rms_norm : public test_case {
     }
 };
 
+// A chain of single-row ADD -> RMS_NORM pairs in one graph, as in a decode step (a residual add before every norm).
+// Every pair that takes the fused path needs its own slice of the backend's partials buffer.
+struct test_add_rms_norm_chain : public test_case {
+    const int64_t n;
+    const int n_pairs;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_RMS_NORM_CHAIN";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(n, n_pairs);
+    }
+
+    // a case holds at most 128 tensors: n_pairs <= 62
+    test_add_rms_norm_chain(int64_t n = 2304, int n_pairs = 60)
+        : n(n), n_pairs(n_pairs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * d = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(d, "d");
+
+        for (int i = 0; i < n_pairs; ++i) {
+            x = ggml_add(ctx, x, d);
+            x = ggml_rms_norm(ctx, x, 1e-6f);
+        }
+        ggml_set_name(x, "out");
+
+        return x;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_RMS_NORM + GGML_OP_MUL (fused operation)
 struct test_add_rms_norm_mul : public test_case {
     const std::array<int64_t, 4> ne;
@@ -14196,6 +14239,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
     }
+    // single-row ADD -> RMS_NORM pairs in one graph: a few, then more than a 1 KiB partials buffer holds
+    test_cases.emplace_back(new test_add_rms_norm_chain(64, 4));
+    test_cases.emplace_back(new test_add_rms_norm_chain(2304, 60));
+    test_cases.emplace_back(new test_add_rms_norm_chain(8192, 32));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 1025, 2, 3, 2 }, 1e-5f, false, true));
     test_cases.emplace_back(new test_norm_mul_add(GGML_TYPE_F32, { 8192, 1, 1, 1 }, 1e-5f, false, true));
     for (uint32_t n : { 768, 1024, 1280 }) {
