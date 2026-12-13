@@ -805,6 +805,25 @@ void process_shaders() {
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
 
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // RDNA3 fragment layout probe (ggml_vk_check_coopmat_rdna3_layout)
+    string_to_spv("coopmat_layout_check", "coopmat_layout_check.comp", {});
+    // MUL_MAT_ID_PAIR_SWIGLU: q4_K / q5_K gate + up + SwiGLU, register-direct weights (RDNA3 fragment layout, wave32)
+    string_to_spv("mul_mm_id_glu_q4_k_f16", "mul_mm_id_glu.comp", {});
+    string_to_spv("mul_mm_id_glu_q4_k_f32", "mul_mm_id_glu.comp", {{"B_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_q4_k_f16_o32", "mul_mm_id_glu.comp", {{"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_q4_k_f32_o32", "mul_mm_id_glu.comp", {{"B_F32", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_q5_k_f16", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}});
+    string_to_spv("mul_mm_id_glu_q5_k_f32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"B_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_q5_k_f16_o32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_q5_k_f32_o32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"B_F32", "1"}, {"OUT_F32", "1"}});
+    // streaming q5_K / q6_K MUL_MAT_ID(+MUL) down, register-direct weights (RDNA3 fragment layout, wave32)
+    string_to_spv("mul_mm_id_down_q5_k_f16_o32", "mul_mm_id_down.comp", {{"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_down_q5_k_f32_o32", "mul_mm_id_down.comp", {{"B_F32", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_down_q6_k_f16_o32", "mul_mm_id_down.comp", {{"A_Q6_K", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_down_q6_k_f32_o32", "mul_mm_id_down.comp", {{"A_Q6_K", "1"}, {"B_F32", "1"}, {"OUT_F32", "1"}});
+#endif
+
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {
             std::string bda_str = bda ? "_bda" : "";

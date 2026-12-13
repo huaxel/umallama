@@ -845,6 +845,7 @@ struct vk_device_struct {
     bool coopmat_support_16x8x16_f16acc {};
     bool coopmat_support_16x16x16_f32acc {};
     bool coopmat1_fa_support {};
+    bool coopmat_rdna3_layout {};
     uint32_t coopmat_m;
     uint32_t coopmat_n;
     uint32_t coopmat_k;
@@ -1129,6 +1130,9 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_coopmat_layout_check[2];
+    vk_pipeline pipeline_mmid_glu[2][2][2];   // MUL_MAT_ID_PAIR_SWIGLU (mul_mm_id_glu.comp): [q4_K, q5_K][f32 output][f32 B]
+    vk_pipeline pipeline_mmid_down[2][2];     // streaming MUL_MAT_ID(+MUL) down (mul_mm_id_down.comp): [q5_K, q6_K][f32 B]
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1480,6 +1484,9 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_mmid_pair_glu {};      // MUL_MAT_ID+CPY(f16) x 2 + SWIGLU: gate, up and SwiGLU in one weight-streaming launch
+    bool fused_mmid_pair_glu_f32 {};  // ... its f32 chain: MUL_MAT_ID x 2 + an f32 SWIGLU
+    bool fused_mmid_down_stream {};   // streaming MUL_MAT_ID + MUL(router weights) down projection
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

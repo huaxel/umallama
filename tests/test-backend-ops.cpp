@@ -7888,6 +7888,95 @@ struct test_mul_mat_id_shared : public test_case {
     }
 };
 
+struct test_moe_glu_pair : public test_case {
+    const ggml_type type_w;
+    const ggml_type type_x;
+    const int64_t n_embd, n_ff;
+    const int n_expert, n_used;
+    const int64_t n_tokens;
+    const bool up_first;
+    const bool chain32;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_GLU_PAIR"; }
+    std::string vars() override { return VARS_TO_STR9(type_w, type_x, n_embd, n_ff, n_expert, n_used, n_tokens, up_first, chain32); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+    uint64_t op_flops(ggml_tensor * t) override { GGML_UNUSED(t); return (uint64_t) 2 * 2 * n_embd * n_ff * n_used * n_tokens; }
+
+    test_moe_glu_pair(ggml_type type_w, ggml_type type_x, int64_t n_embd, int64_t n_ff, int n_expert, int n_used, int64_t n_tokens,
+                      bool up_first = false, bool chain32 = true)
+        : type_w(type_w), type_x(type_x), n_embd(n_embd), n_ff(n_ff), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens),
+          up_first(up_first), chain32(chain32) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+        ggml_tensor * x  = ggml_new_tensor_3d(ctx, type_x, n_embd, 1, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * uw = ggml_new_tensor_3d(ctx, type_w, n_embd, n_ff, n_expert);
+        ggml_tensor * gw = ggml_new_tensor_3d(ctx, type_w, n_embd, n_ff, n_expert);
+        ggml_set_name(uw, "up_exps");
+        ggml_set_name(gw, "gate_exps");
+        ggml_tensor * up = ggml_mul_mat_id(ctx, uw, x, ids);
+        if (!chain32) {
+            up = ggml_cast(ctx, up, GGML_TYPE_F16);
+        }
+        if (up_first && gf) {
+            ggml_build_forward_expand(gf, up);
+        }
+        ggml_tensor * gate = ggml_mul_mat_id(ctx, gw, x, ids);
+        if (!chain32) {
+            gate = ggml_cast(ctx, gate, GGML_TYPE_F16);
+        }
+        ggml_tensor * out = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_expert);
+    }
+};
+
+struct test_moe_down_mul : public test_case {
+    const ggml_type type_w;
+    const int64_t n_ff, n_embd;
+    const int n_expert, n_used;
+    const int64_t n_tokens;
+    const bool scaled;
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "MOE_DOWN_MUL"; }
+    std::string vars() override { return VARS_TO_STR7(type_w, n_ff, n_embd, n_expert, n_used, n_tokens, scaled); }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 5e-4; }
+
+    test_moe_down_mul(ggml_type type_w, int64_t n_ff, int64_t n_embd, int n_expert, int n_used, int64_t n_tokens, bool scaled)
+        : type_w(type_w), n_ff(n_ff), n_embd(n_embd), n_expert(n_expert), n_used(n_used), n_tokens(n_tokens), scaled(scaled) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_expert, n_tokens);
+        ggml_set_name(ids, "ids");
+        ids = ggml_view_2d(ctx, ids, n_used, n_tokens, ids->nb[1], 0);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_ff, n_used, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w = ggml_new_tensor_3d(ctx, type_w, n_ff, n_embd, n_expert);
+        ggml_set_name(w, "down_exps");
+        ggml_tensor * out = ggml_mul_mat_id(ctx, w, x, ids);
+        if (scaled) {
+            ggml_tensor * rw = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n_tokens);
+            ggml_set_name(rw, "rw");
+            out = ggml_mul(ctx, out, rw);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_expert);
+    }
+};
+
 // GGML_OP_OUT_PROD
 struct test_out_prod : public test_case {
     const ggml_type type_a;
@@ -15369,6 +15458,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int64_t n : {1, 16}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
+    }
+
+    for (ggml_type type_w : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
+        for (ggml_type type_x : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            for (bool chain32 : { true, false }) {
+                test_cases.emplace_back(new test_moe_glu_pair(type_w, type_x, 512, 128, 16, 4, 17, false, chain32));
+                test_cases.emplace_back(new test_moe_glu_pair(type_w, type_x, 512, 256, 16, 4, 65, true,  chain32));
+            }
+        }
+        test_cases.emplace_back(new test_moe_glu_pair(type_w, GGML_TYPE_F32, 2048, 512, 64, 8, 65, true, true));
+    }
+
+    for (ggml_type type_w : { GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) {
+        for (bool scaled : { false, true }) {
+            test_cases.emplace_back(new test_moe_down_mul(type_w, 512,  256, 16, 4, 17, scaled));
+            test_cases.emplace_back(new test_moe_down_mul(type_w, 512,  512, 16, 4, 65, scaled));
+            test_cases.emplace_back(new test_moe_down_mul(type_w, 512, 2048, 64, 8, 65, scaled));
+        }
     }
 
 #if 0
