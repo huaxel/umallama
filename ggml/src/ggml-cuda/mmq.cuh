@@ -940,14 +940,14 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 // even for the tail tile). RDNA3.5 with tile_C<16,16>, ntx=1, tile_C::ne=8
 // needs ceil(J/16)*8 entries; the worst case across known MMA configs
 // (non-AMD tile<16,8> with ntx=2, tile_C::ne=4) needs ceil(J/8)*8.
-template <ggml_type type, int J, bool fallback>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
 // __device__ only: ggml_cuda_mmq_get_nthreads() / ggml_cuda_mmq_get_I() are
 // constexpr in their __device__ overloads, and nvcc rejects calling those from
 // a __host__ __device__ function. The only caller is device code.
 static constexpr __device__ int mmq_get_sum_size() {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
-    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+    constexpr int I         = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
 
     constexpr int sum_dp4a = ((J + nwarps - 1) / nwarps)
                             * ((I + warp_size - 1) / warp_size);
@@ -998,7 +998,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     // (see mmq_get_sum_size); the original `J*I/(nwarps*warp_size)` under-sized
     // the MMA path on RDNA3.5 (gfx1151), which was the root cause of
     // fewtarius/llama-ai#8 mul_mat_q HSA memory faults for Q4_0 J=40.
-    float sum[mmq_get_sum_size<type, J, fallback>()] = {0.0f};
+    float sum[mmq_get_sum_size<type, J, fallback, prec_src1>()] = {0.0f};
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
