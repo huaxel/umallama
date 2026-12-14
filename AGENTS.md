@@ -297,6 +297,14 @@ models: add Laguna-S-2.1 support (decoder_arch = "laguna")
 # 8 threads, op-offload off: pp512 18 t/s baseline vs 850 t/s with
 # -march=native; tg64 11 vs 39. Reconfigure with -DGGML_NATIVE=ON (or the
 # explicit -DGGML_AVX512=ON etc.) before trusting any CPU-side measurement.
+# stdenv also exports NIX_ENFORCE_NO_NATIVE=1, which makes the nix cc wrapper
+# silently drop -march=native ("Skipping impure flag"), so GGML_NATIVE=ON alone
+# still yields a baseline build. The flake dev shells unset both variables;
+# build dirs configured before that need `cmake -DGGML_NATIVE=ON` and a rebuild
+# of ggml-cpu from inside the current shell. Check with
+# `gcc -march=native -dM -E -x c /dev/null | grep __AVX512F__` in the shell.
+# After the fix (Qwen3.5-2B Q8_0, -dev none -nopo 1 -t 8): pp512 91 -> 429 t/s,
+# tg64 27 -> 31 t/s; GPU inference unchanged.
 
 # On gfx1151, ROCm `--load-mode auto` resolves to `none` because ggml-cuda
 # reports the APU as an IGPU (upstream #26081), so the 10.99 GiB
