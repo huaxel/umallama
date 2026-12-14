@@ -2285,7 +2285,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
-    if (ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
+    // On RDNA 3.5, thin-M / huge-K Q8_0 matrices (e.g. M=260, K=8192, N=1024) under-utilize MMQ's M-tiles
+    // while dequantizing the small weight for hipBLAS split-K is cheap.
+    const bool rdna35_thin_q8_cublas = GGML_CUDA_CC_IS_RDNA3_5(cc) && src0->type == GGML_TYPE_Q8_0 &&
+        ne01 <= 512 && ne00 >= 4096 && ne11 >= 512 && !scale_fold;
+    if (!rdna35_thin_q8_cublas && ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0)) {
         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst, scale_fold ? &fusion : nullptr);
         return scale_fold;
     }
