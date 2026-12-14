@@ -298,6 +298,15 @@ models: add Laguna-S-2.1 support (decoder_arch = "laguna")
 # -march=native; tg64 11 vs 39. Reconfigure with -DGGML_NATIVE=ON (or the
 # explicit -DGGML_AVX512=ON etc.) before trusting any CPU-side measurement.
 
+# On gfx1151, ROCm `--load-mode auto` resolves to `none` because ggml-cuda
+# reports the APU as an IGPU (upstream #26081), so the 10.99 GiB
+# per_layer_token_embd table is copied into process RSS and all tensors are
+# staged through small buffers. On Qwen4-35B-A3B (ROCm, warm page cache),
+# explicit `--load-mode mmap --lazy-mode on` cut startup from 6.5-10.9 s to
+# 2.8-4.9 s, dropped resident RSS from 11.8 GB to 0.8 GB, and kept greedy
+# output and decode speed (about 38 t/s) identical. Keep it opt-in: the
+# upstream default avoids mmap on iGPUs for a reason.
+
 # CLI
 ./build/bin/llama-cli -m model.gguf
 
