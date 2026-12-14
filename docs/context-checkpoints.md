@@ -5,7 +5,7 @@ The server maintains a per-slot ring buffer of in-memory KV cache snapshots ("co
 ## 1. Two producer paths feeding one `std::list<common_prompt_checkpoint>`
 
 - **`create_checkpoint()`** — mid-prompt snapshots fired during prefill when a batch starts a user message (or `--checkpoint-near-end` is set and we're near the prompt end). Uses the live KV cache's `pos_min` / `pos_max` from `llama_memory_seq_pos_*`, skipping if checkpoints are too close (`checkpoint_min_step`, default 8192).
-- **`deferred_create_final_checkpoint()`** — after the first generation token lands, captures a full prompt snapshot at `pos_min = 0`, `pos_max = prompt_n_tokens - 1`. Runs asynchronously so the SSD write doesn't block decode.
+- **`deferred_create_final_checkpoint()`** — after the first generation token lands, captures a full prompt snapshot at `pos_min = 0`, `pos_max = prompt_n_tokens - 1`. It runs synchronously on the inference thread: the whole live sequence is copied out, stripped to the strict prefix, saved (and written to SSD plus fsync when `--cache-ssd` is set), then copied back, so the cost lands between the first and second streamed token. Two guards keep that round trip off the hot path: dense memory whose live cache already ends at `strip_p0` skips the copy and strip (only the post-condition runs), and recurrent/hybrid memory calls `llama_memory_seq_can_rm()` first, skipping the checkpoint outright when the strip would be refused (a rollback needs a snapshot from the last ubatch, at most `n_rs_seq + 1` tokens; a normal prefill ubatch has none).
 
 Both add with `emplace_back`, so list position equals insertion order.
 
