@@ -5683,6 +5683,83 @@ struct test_dsv4_hc_chain : public test_case {
     }
 };
 
+// Qwen4-Exp hyper-connection site with the low-rank down/up path: fused RMS norm
+// -> merged down+inject matmul -> view -> silu -> up matmul -> gated pre, then a
+// block matmul and the post combine. Native quantization like the model, so a
+// backend that folds epilogues into either GEMM is checked against the unfused path.
+struct test_qwen4_hc_site : public test_case {
+    const ggml_type wtype;
+    const int64_t   n_embd;
+    const int64_t   n_hc;
+    const int64_t   n_lr;
+    const int64_t   n_tokens;
+
+    test_qwen4_hc_site(ggml_type wtype    = GGML_TYPE_Q4_0,
+                       int64_t   n_embd   = 96,
+                       int64_t   n_lr     = 32,
+                       int64_t   n_tokens = 1,
+                       int64_t   n_hc     = 4) :
+        wtype(wtype),
+        n_embd(n_embd),
+        n_hc(n_hc),
+        n_lr(n_lr),
+        n_tokens(n_tokens) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "QWEN4_HC_SITE";
+    }
+
+    std::string vars() override { return VARS_TO_STR5(wtype, n_embd, n_hc, n_lr, n_tokens); }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err(ggml_backend_t backend) override { return is_htp_backend(backend) ? 5e-3 : 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t hc_dim = n_hc * n_embd;
+
+        ggml_tensor * res_hc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_hc, n_tokens);
+        ggml_set_name(res_hc, "res_hc");
+
+        for (int l = 0; l < 2; ++l) {
+            ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_hc);
+            ggml_tensor * xn     = ggml_mul(ctx, ggml_rms_norm(ctx, res_hc, 1e-5f), w_norm);
+            xn                   = ggml_scale(ctx, xn, 1.0f / (float) n_hc);
+            xn                   = ggml_reshape_2d(ctx, xn, hc_dim, n_tokens);
+
+            ggml_tensor * w_down_inject = ggml_new_tensor_2d(ctx, wtype, hc_dim, n_lr + n_hc);
+            ggml_tensor * lo_inject     = ggml_mul_mat(ctx, w_down_inject, xn);
+            ggml_tensor * lo            = ggml_view_2d(ctx, lo_inject, n_lr, n_tokens, lo_inject->nb[1], 0);
+            ggml_tensor * inject =
+                ggml_view_2d(ctx, lo_inject, n_hc, n_tokens, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lr));
+            lo = ggml_silu(ctx, lo);
+
+            ggml_tensor * w_up  = ggml_new_tensor_2d(ctx, wtype, n_lr, hc_dim);
+            ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, lo);
+            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, n_hc, n_tokens),
+                                                         ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f);
+
+            ggml_tensor * w_blk   = ggml_new_tensor_2d(ctx, wtype, n_embd, n_embd);
+            ggml_tensor * blk_out = ggml_mul_mat(ctx, w_blk, mixed);
+
+            ggml_tensor * post_w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
+            res_hc               = ggml_dsv4_hc_post(ctx, blk_out, res_hc, post_w, nullptr);
+        }
+
+        ggml_set_name(res_hc, "out");
+        return res_hc;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) {
+                continue;
+            }
+            init_tensor_uniform(t, -0.1f, 0.1f);
+        }
+    }
+};
 
 // GGML_OP_SSM_CONV
 struct test_ssm_conv : public test_case {
@@ -13122,6 +13199,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
     }
+    for (int64_t n_tokens : { 1, 64 }) {
+        test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 96, 32, n_tokens));
+    }
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 2048, 256, 1));  // Qwen4-35B-A3B decode
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

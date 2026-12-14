@@ -880,8 +880,10 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     GGML_ASSERT(eps >= 0.0f);
 
     // an optional trailing SCALE node multiplies the normed-and-weighted rows
-    GGML_ASSERT(scale_tensor == nullptr || scale_tensor->type == GGML_TYPE_F32);
+    GGML_ASSERT(scale_tensor == nullptr || scale_tensor->type == mul_tensor->type);
     const float scale_out = scale_tensor ? ggml_get_op_params_f32(scale_tensor, 0) : 1.0f;
+    // the result is consumed from the last node in the fused chain
+    ggml_tensor * out_tensor = scale_tensor ? scale_tensor : mul_tensor;
 
     const int64_t ne00 = rms_norm_src->ne[0];
     const int64_t ne01 = rms_norm_src->ne[1];
@@ -905,7 +907,7 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
 
-    rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+    rms_norm_launch_typed(out_tensor, [&](auto * dst_d) {
         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
                               ne00, ne01, ne02, ne03,
                               /*s00*/ s01, s02, s03,
