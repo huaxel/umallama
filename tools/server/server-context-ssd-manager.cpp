@@ -539,7 +539,8 @@ bool server_context_ssd_manager::find_and_load_checkpoint(
         // overlap is 1.0 by construction: we matched the cache for THIS
         // conv_hash, and the LCP shows how much of the stored prefix aligned.
         // Case 2 in server-context.cpp still requires ssd_lcp >= PREFIX_MAX,
-        // so a short LCP safely falls through to the partial-coverage branch.
+        // so a short LCP never claims full coverage: recurrent models reject
+        // the restore, dense models cap n_past to the LCP.
         if (out_overlap && !is_continuation) *out_overlap = 1.0f;
         if (out_partial) *out_partial = match_partial;
     } else {

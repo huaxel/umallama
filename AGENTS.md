@@ -349,6 +349,8 @@ Run the model with `--moe-residency-debug` (Linux only). The per-decode log line
 
 Check that the effective `--cache-ssd` path contains a `model-<identity>` directory, with the expected anonymous conversation hash or SHA-256-derived `u/` key beneath it. Never expect a raw `user_id` in a path. In router mode, a router-level path is first namespaced as `<path>/<model name>`; a model preset may specify its own base path. `test-ssd-cache-identity` exercises a same-identity restart and rejects a different user, changed context, and replaced GGUF shard. Check atomic writes only in a disposable cache root.
 
+On a recurrent (hybrid) model, a restore is used only when the checkpoint covers the whole stored sequence. A request that diverges inside a checkpoint gets `cold-start: rejecting SSD checkpoint for hybrid model (lcp=... ssd_n_tokens=... overlap=... partial=...)` and re-prefills from scratch, because the restored R/S tensors summarise the checkpoint's sequence and cannot be rewound to the common prefix. The decision lives in `kv_ssd_decide_restore()` (`common/kv-ssd-cache.h`) and is pinned by `test-ssd-restore-decision`, which needs no model. The rejection is the correct outcome, not a cache failure: it costs one full prefill on an edited conversation, while accepting it silently changes the answer. A diverging request after an earlier turn boundary still restores, because `kv_ssd_find_match()` prefers a full hash match over a higher-LCP partial one, so the last exact-prefix boundary checkpoint is chosen.
+
 ### Independently disabling optimizations
 
 Each UmaLLama-specific optimization can be disabled in isolation so a regression can be bisected to a single cause. The flags:

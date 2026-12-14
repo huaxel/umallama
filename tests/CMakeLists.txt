@@ -414,6 +414,9 @@ llama_build_and_test(test-ssd-cache-format.cpp)
 # not just the bounded 4096-token prefix. Normalize overlap by token_count.
 llama_build_and_test(test-ssd-cache-continuation.cpp)
 llama_build_and_test(test-ssd-cache-prefix-match.cpp)
+# Restore acceptance: a recurrent model may only restore a checkpoint that
+# covers the whole stored sequence, because R/S state cannot be rewound.
+llama_build_and_test(test-ssd-restore-decision.cpp)
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-moe-residency.cpp)
     target_include_directories(test-moe-residency PRIVATE ${CMAKE_SOURCE_DIR}/src)

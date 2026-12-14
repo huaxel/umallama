@@ -289,4 +289,33 @@ void kv_ssd_prefetch(kv_ssd_cache* cache, uint64_t checkpoint_id);
 // Useful for pre-warming the page cache before a slot is processed.
 void kv_ssd_prefetch_slot(kv_ssd_cache* cache, uint32_t slot_id);
 
+// =============================================================================
+// Restore decision
+// =============================================================================
+
+// What the caller may do with a matched checkpoint before prefill starts.
+enum kv_ssd_restore_action {
+    KV_SSD_RESTORE_ACCEPT  = 0,  // stored state describes the tokens being pushed
+    KV_SSD_RESTORE_CAP_LCP = 1,  // dense: trim attention KV past the LCP, n_past = lcp
+    KV_SSD_RESTORE_REJECT  = 2,  // clear the restored state and re-prefill
+};
+
+// Result of a checkpoint match, as reported by find_and_load_checkpoint().
+struct kv_ssd_match {
+    bool     recurrent;  // target memory keeps recurrent state (seq_rm_attn_only != seq_rm)
+    bool     partial;    // the stored token hash did not match the whole sequence
+    int32_t  lcp;        // common prefix length, capped at KV_SSD_TOKEN_PREFIX_MAX
+    uint64_t n_tokens;   // length of the stored sequence
+    float    overlap;    // fraction of the stored verifiable prefix that matched
+};
+
+// Decide how much of a matched checkpoint is usable.
+//
+// Recurrent state (R/S tensors) summarises the whole stored sequence and cannot
+// be rewound, so it is only trustworthy when the checkpoint covers everything
+// the request is about to push. Capping n_past to the LCP on such a model keeps
+// the foreign recurrent summary and silently changes the answer. Dense models
+// have no recurrent layer, so trimming attention KV to the LCP is valid.
+kv_ssd_restore_action kv_ssd_decide_restore(const kv_ssd_match & match);
+
 #endif // KV_SSD_CACHE_H

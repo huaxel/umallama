@@ -1445,3 +1445,43 @@ void kv_ssd_prefetch_slot(kv_ssd_cache* cache, uint32_t slot_id) {
         }
     }
 }
+
+kv_ssd_restore_action kv_ssd_decide_restore(const kv_ssd_match & match) {
+    if (match.n_tokens == 0) {
+        // Nothing was loaded, so there is nothing to reject or trim.
+        return KV_SSD_RESTORE_ACCEPT;
+    }
+
+    // Full coverage: the stored state describes exactly the tokens the request
+    // is about to push, so every memory type can use it as-is.
+    //
+    // The LCP is capped at KV_SSD_TOKEN_PREFIX_MAX, so a same-conversation
+    // checkpoint longer than the cap never reports lcp >= n_tokens; it is
+    // recognised by a full verifiable prefix (lcp at the cap) plus an overlap
+    // of 1.0. A partial hash match is never full coverage: the tokens past the
+    // LCP belong to a different sequence.
+    const bool exact_prefix  = match.lcp >= (int32_t) match.n_tokens;
+    const bool capped_prefix = match.lcp >= (int32_t) KV_SSD_TOKEN_PREFIX_MAX && match.overlap >= 0.99f;
+    if (!match.partial && (exact_prefix || capped_prefix)) {
+        return KV_SSD_RESTORE_ACCEPT;
+    }
+
+    // Recurrent state cannot be rewound. The R/S tensors summarise the entire
+    // stored sequence, so trimming attention KV to the LCP would leave the
+    // recurrent summary of a different conversation in place while presenting
+    // only the shared prefix. Measured on a 7097-token checkpoint restored at
+    // lcp=4096: first-token argmax became "[" (-1.26) where a cold run gives
+    // "2" (-2.18), with a bit-identical full-restore control ruling out
+    // serialization error. Re-prefill instead.
+    if (match.recurrent) {
+        return KV_SSD_RESTORE_REJECT;
+    }
+
+    // Dense: attention KV past the LCP is stale and everything before it is
+    // valid, so the shared prefix is recoverable.
+    if (match.lcp > 0 && (uint64_t) match.lcp < match.n_tokens) {
+        return KV_SSD_RESTORE_CAP_LCP;
+    }
+
+    return KV_SSD_RESTORE_ACCEPT;
+}

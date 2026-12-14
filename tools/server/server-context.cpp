@@ -4628,63 +4628,31 @@ private:
                                         ssd_n_tokens = 0;
                                     }
 
-                                    // Hybrid model LCP validation. Recurrent state is
-                                    // content-dependent - if the LCP is much smaller than
-                                    // the checkpoint's n_tokens, the recurrent state beyond
-                                    // the LCP is from a different conversation and will
-                                    // produce garbage logits (all -inf, sampler crash).
-                                    //
-                                    // Three cases:
-                                    //   1. lcp >= n_tokens: full coverage, recurrent state valid
-                                    //   2. lcp >= PREFIX_MAX (4096) AND overlap >= 99%:
-                                    //      same-conversation checkpoint with full prefix match
-                                    //   3. lcp < PREFIX_MAX: partial coverage, cap n_past to LCP
-                                    //
-                                    // For dense models the recurrent layer is replaced by full
-                                    // attention, so this gate is a no-op for them.
-                                    if (ssd_n_tokens > 0 && ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS
-                                            && ssd_lcp > 0 && ssd_n_tokens > 0) {
-                                        const uint64_t validated_tokens = std::min(
-                                            ssd_n_tokens, (uint64_t)KV_SSD_TOKEN_PREFIX_MAX);
-                                        const float MIN_LCP_RATIO = 0.80f;
-                                        float lcp_ratio = (float)ssd_lcp / (float)validated_tokens;
-                                        // A partial LCP match (hash didn't match the full sequence)
-                                        // is never "full coverage" — the state beyond the LCP is
-                                        // from a different token sequence.
-                                        bool full_coverage = !ssd_partial && (
-                                            ssd_lcp >= (int32_t)ssd_n_tokens ||
-                                            (ssd_lcp >= (int32_t)KV_SSD_TOKEN_PREFIX_MAX
-                                             && ssd_overlap >= 0.99f));
-                                        if (!full_coverage && lcp_ratio < MIN_LCP_RATIO) {
-                                            SLT_WRN(slot, "cold-start: rejecting SSD checkpoint for hybrid model "
-                                                    "(lcp=%d < 80%% of validated=%lu/n_tokens=%lu, ratio=%.1f%%, overlap=%.1f%%)\n",
-                                                    ssd_lcp, (unsigned long)validated_tokens, (unsigned long)ssd_n_tokens,
-                                                    lcp_ratio * 100.0f, ssd_overlap * 100.0f);
-                                            // Clear the loaded state and reset
-                                            llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
-                                            n_past = 0;
-                                            slot.prompt.tokens.clear();
-                                            ssd_n_tokens = 0;
-                                        } else if (!full_coverage) {
-                                            // Partial coverage: cap n_past to LCP so only
-                                            // validated recurrent state is used.
-                                            SLT_INF(slot, "SSD hybrid model partial-coverage: "
-                                                    "lcp=%d ssd_n_tokens=%lu cap to LCP\n",
-                                                    ssd_lcp, (unsigned long)ssd_n_tokens);
-                                            llama_memory_seq_rm_attn_only(
-                                                llama_get_memory(ctx_tgt), slot.id, ssd_lcp, -1);
-                                            // Attention state is only valid up to LCP for hybrid models
-                                            n_past = ssd_lcp;
-                                        }
-                                    }
+                                    // Decide how much of the restored state is usable.
+                                    // Recurrent state summarises the whole stored sequence
+                                    // and cannot be rewound, so a checkpoint that does not
+                                    // cover the request is rejected rather than trimmed to
+                                    // its common prefix. Dense models can be trimmed.
+                                    // See kv_ssd_decide_restore() for the exact rule.
+                                    const kv_ssd_restore_action ssd_restore = kv_ssd_decide_restore({
+                                        ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS,
+                                        ssd_partial, ssd_lcp, ssd_n_tokens, ssd_overlap });
 
-                                    // Partial LCP match (dense or hybrid): the restored state
-                                    // is only valid up to the LCP position. Strip stale
-                                    // attention KV beyond ssd_lcp and cap n_past.
-                                    // The hybrid model block above already does this for
-                                    // recurrent models; dense (non-SWA) models fall through
-                                    // here because seq_rm_attn_only == seq_rm for them.
-                                    if (ssd_partial && ssd_lcp > 0 && (uint64_t)ssd_lcp < ssd_n_tokens) {
+                                    if (ssd_restore == KV_SSD_RESTORE_REJECT) {
+                                        SLT_WRN(slot, "cold-start: rejecting SSD checkpoint for hybrid model "
+                                                "(lcp=%d ssd_n_tokens=%lu overlap=%.1f%% partial=%d)\n",
+                                                ssd_lcp, (unsigned long)ssd_n_tokens,
+                                                ssd_overlap * 100.0f, (int)ssd_partial);
+                                        // Clear the loaded state and reset. The checkpoint
+                                        // carried draft state too, so drop it as well.
+                                        llama_memory_seq_rm(llama_get_memory(ctx_tgt), slot.id, -1, -1);
+                                        if (ctx_dft) {
+                                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
+                                        }
+                                        n_past = 0;
+                                        slot.prompt.tokens.clear();
+                                        ssd_n_tokens = 0;
+                                    } else if (ssd_restore == KV_SSD_RESTORE_CAP_LCP) {
                                         SLT_INF(slot, "SSD cache partial-LCP restore: "
                                                 "lcp=%d ssd_n_tokens=%lu stripping post-LCP attention KV\n",
                                                 ssd_lcp, (unsigned long)ssd_n_tokens);
