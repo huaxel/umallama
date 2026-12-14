@@ -354,7 +354,7 @@ Check that the effective `--cache-ssd` path contains a `model-<identity>` direct
 Each UmaLLama-specific optimization can be disabled in isolation so a regression can be bisected to a single cause. The flags:
 
 - `--no-moe-expert-residency` — disables the MoE expert madvise layer. Tracking remains on; the R+F cache and the touch path are skipped.
-- `--cache-ssd` / `--no-cache-ssd` — enables or disables the SSD checkpoint cache. The default is "auto" (enabled when the model is large enough to benefit).
+- `--cache-ssd PATH` — enables the SSD checkpoint cache at `PATH`. It is opt-in: the default is empty (disabled), and there is no "auto" mode and no `--no-cache-ssd` flag; omit the flag to disable it. A server started without it re-prefills every prompt, which is why a `llama-bench` or vanilla `llama-server` prefill time is not comparable with a cache-enabled turn.
 - `--no-mmap` — implicit: requires `--no-moe-expert-residency` because the madvise layer operates on the mmap'd model file.
 - `LLAMA_ARG_NO_FSYNC=1` — skips the fsync on checkpoint writes for lower write latency at the cost of losing the last checkpoint on crash. Use only for benchmarking, not production.
 - `GGML_VK_NODES_PER_SUBMIT=N` limits Vulkan submission size (default 64 nodes); `GGML_VK_MAX_MB_PER_SUBMIT=N` caps estimated traffic (default 8192 MiB; 0 disables the cap).
