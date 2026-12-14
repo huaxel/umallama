@@ -4371,6 +4371,64 @@ struct test_rms_norm_mul_add : public test_case {
     }
 };
 
+// GGML_OP_RMS_NORM + GGML_OP_MUL + GGML_OP_SCALE, as used by qwen4exp hyper-connections.
+// The fused kernel must write the trailing SCALE output, not the MUL output.
+struct test_rms_norm_mul_scale : public test_case {
+    const ggml_type              type;
+    const std::array<int64_t, 4> ne;
+    const float                  eps;
+    const float                  scale;
+    const float                  bias;
+    const int                    weight_broadcast;
+
+    test_rms_norm_mul_scale(ggml_type              type             = GGML_TYPE_F32,
+                            std::array<int64_t, 4> ne               = { 64, 5, 4, 3 },
+                            float                  eps              = 1e-6f,
+                            float                  scale            = 0.25f,
+                            float                  bias             = 0.0f,
+                            int                    weight_broadcast = 0) :
+        type(type),
+        ne(ne),
+        eps(eps),
+        scale(scale),
+        bias(bias),
+        weight_broadcast(weight_broadcast) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_SCALE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override { return VARS_TO_STR6(type, ne, eps, scale, bias, weight_broadcast); }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, type, 4, ne.data());
+        ggml_tensor * w = weight_broadcast > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], weight_broadcast) :
+                                                 ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+
+        ggml_tensor * out = ggml_mul(ctx, ggml_rms_norm(ctx, a, eps), w);
+        out               = ggml_scale_bias(ctx, out, scale, bias);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+
+    double max_nmse_err() override {
+        // fused ops round to BF16 once, the CPU rounds after each op
+        if (type == GGML_TYPE_BF16) {
+            return 1e-4;
+        }
+        return test_case::max_nmse_err();
+    }
+};
+
 // GGML_OP_ADD + GGML_OP_ADD (fused residual chain)
 struct test_add_add : public test_case {
     const ggml_type type;
@@ -13198,6 +13256,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
+    }
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        test_cases.emplace_back(new test_rms_norm_mul_scale(type, { 256, 4, 2, 1 }, 1e-6f, 0.25f));
+        test_cases.emplace_back(new test_rms_norm_mul_scale(type, { 4096, 1, 1, 1 }, 1e-6f, 0.25f));
+        test_cases.emplace_back(new test_rms_norm_mul_scale(type, { 256, 4, 2, 1 }, 1e-6f, 0.25f, 0.0f, 4));
+        test_cases.emplace_back(new test_rms_norm_mul_scale(type, { 256, 4, 2, 1 }, 1e-6f, 0.25f, 0.5f));
     }
     for (int64_t n_tokens : { 1, 64 }) {
         test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 96, 32, n_tokens));
