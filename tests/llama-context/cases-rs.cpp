@@ -393,14 +393,31 @@ struct case_rollback_bound : ctx_test {
                         decode_gen(ctx.get(), n_vocab, 0, n_prefix, pos_end),
                     "the prefix / ubatch decode failed");
 
+            // llama_memory_seq_can_rm must predict each answer without changing it; the DSV4 cache
+            // keeps its rollback state outside the recurrent memory, so there it may only over-approve
+            const auto can_rm = [&](uint32_t r, bool expect) {
+                const bool can = llama_memory_seq_can_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r, -1);
+                return from_ubatch_start ? (can || !expect) : can == expect;
+            };
+
             for (uint32_t r = n_rs_seq + 1; r > r_max; --r) {
+                CTX_REQUIRE(can_rm(r, false),
+                        "can_rm mispredicted refused rollback " + std::to_string(r) + " after a " + std::to_string(n) + "-token ubatch");
                 CTX_REQUIRE(!llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r, -1),
                         "rollback " + std::to_string(r) + " after a " + std::to_string(n) + "-token ubatch was accepted");
             }
 
             if (r_max > 0) {
+                CTX_REQUIRE(can_rm(r_max, true),
+                        "can_rm mispredicted accepted rollback " + std::to_string(r_max) + " after a " + std::to_string(n) + "-token ubatch");
                 CTX_REQUIRE(llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r_max, -1),
                         "rollback " + std::to_string(r_max) + " after a " + std::to_string(n) + "-token ubatch was refused");
+                // the accepted rollback is single-use: one more token past the new end is refused
+                CTX_REQUIRE(can_rm(r_max + 1, false),
+                        "can_rm approved a second rollback after a " + std::to_string(n) + "-token ubatch");
+                CTX_REQUIRE(from_ubatch_start ||
+                            !llama_memory_seq_rm(llama_get_memory(ctx.get()), 0, pos_end - (llama_pos) r_max - 1, -1),
+                        "a second rollback after a " + std::to_string(n) + "-token ubatch was accepted");
             }
         }
 

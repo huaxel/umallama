@@ -810,6 +810,16 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Returns false if llama_memory_seq_rm with the same arguments would refuse the removal,
+    // e.g. a recurrent rollback past the snapshots of the last ubatch. Does not modify the memory.
+    // Only recurrent state is checked: a true result does not guarantee that llama_memory_seq_rm
+    // succeeds, so callers must still check its result.
+    LLAMA_API bool llama_memory_seq_can_rm(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p0,
+                 llama_pos p1);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)

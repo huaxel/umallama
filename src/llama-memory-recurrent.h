@@ -51,6 +51,8 @@ public:
     // touching cell.pos / tail / rs_idx. avoids the n_rs_seq rollback
     // path in seq_rm. see llama-memory-recurrent.cpp for details.
     bool seq_rm_positions_only(llama_seq_id seq_id, llama_pos p0, llama_pos p1);
+    // false when seq_rm(seq_id, p0, p1) would refuse; never modifies the memory
+    bool can_seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;

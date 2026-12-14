@@ -5328,6 +5328,28 @@ bool llama_memory_seq_rm_attn_only(
     return mem->seq_rm(seq_id, p0, p1);
 }
 
+bool llama_memory_seq_can_rm(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+             llama_pos p1) {
+    if (!mem) {
+        return true;
+    }
+
+    // hybrid memories try the recurrent part first and refuse only through it
+    const llama_memory_recurrent * mem_recr = dynamic_cast<llama_memory_recurrent *>(mem);
+    if (!mem_recr) {
+        if (auto * mem_hybrid = dynamic_cast<llama_memory_hybrid *>(mem)) {
+            mem_recr = mem_hybrid->get_mem_recr();
+        } else if (auto * mem_hybrid_iswa = dynamic_cast<llama_memory_hybrid_iswa *>(mem)) {
+            mem_recr = mem_hybrid_iswa->get_mem_recr();
+        }
+    }
+
+    return mem_recr ? mem_recr->can_seq_rm(seq_id, p0, p1) : true;
+}
+
 void llama_memory_seq_cp(
         llama_memory_t mem,
           llama_seq_id seq_id_src,

@@ -3005,6 +3005,15 @@ private:
             const bool needs_strip = mem_tgt &&
                 llama_memory_seq_pos_max(mem_tgt, slot.id) >= strip_p0;
 
+            // Recurrent state can only roll back within the snapshots of the
+            // last ubatch (n_rs_seq + 1 tokens). A prompt finished by a larger
+            // ubatch cannot be stripped, so the store would abort after the
+            // whole-KV copy; ask first and skip the copies.
+            if (needs_strip && !llama_memory_seq_can_rm(mem_tgt, slot.id, strip_p0, -1)) {
+                SLT_DBG(slot, "skipping final checkpoint: cannot strip to %d without re-decoding\n", (int) strip_p0);
+                return;
+            }
+
             std::vector<uint8_t> full_state;
             if (needs_strip) {
                 size_t full_size = llama_state_seq_get_size_ext(
