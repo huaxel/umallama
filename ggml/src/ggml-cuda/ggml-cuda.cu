@@ -3616,18 +3616,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     CUDA_CHECK(cudaEventRecord(prof_a, cuda_ctx->stream()));
                 }
 
-                // a fused node runs its kernels inside try_fuse, so this brackets both paths
+                // a fused node runs its kernels inside try_fuse; unfused ops run in compute_forward below
                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
-                if (g_cuda_prof_per_node) {
-                    cudaEvent_t prof_b = nullptr;
-                    CUDA_CHECK(cudaEventCreate(&prof_b));
-                    CUDA_CHECK(cudaEventRecord(prof_b, cuda_ctx->stream()));
-                    cuda_prof_add(cgraph, i, nodes_to_skip);
-                    prof_pending.push_back({ cuda_prof_key(cgraph->nodes[i]), prof_a, prof_b });
-                }
-
                 if (nodes_to_skip != 0) {
+                    if (g_cuda_prof_per_node) {
+                        cudaEvent_t prof_b = nullptr;
+                        CUDA_CHECK(cudaEventCreate(&prof_b));
+                        CUDA_CHECK(cudaEventRecord(prof_b, cuda_ctx->stream()));
+                        cuda_prof_add(cgraph, i, nodes_to_skip);
+                        prof_pending.push_back({ cuda_prof_key(cgraph->nodes[i]), prof_a, prof_b });
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3659,6 +3658,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                if (g_cuda_prof_per_node) {
+                    cudaEvent_t prof_b = nullptr;
+                    CUDA_CHECK(cudaEventCreate(&prof_b));
+                    CUDA_CHECK(cudaEventRecord(prof_b, cuda_ctx->stream()));
+                    cuda_prof_add(cgraph, i, 0);
+                    prof_pending.push_back({ cuda_prof_key(cgraph->nodes[i]), prof_a, prof_b });
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
