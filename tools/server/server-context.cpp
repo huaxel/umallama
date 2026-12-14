@@ -2993,20 +2993,33 @@ private:
             // --- ctx_tgt (main model KV cache) ---
             // Full (not partial) round-trip: plain seq_rm also strips
             // attention KV, which must be restored for live generation.
-            size_t full_size = llama_state_seq_get_size_ext(
-                ctx_tgt, slot.id, 0);
+            //
+            // Skip the round-trip when nothing at or past strip_p0 is live.
+            // Dense memory sets strip_p0 to the prompt end and the live cache
+            // already ends there one token after sampling starts, so the strip
+            // removes nothing and the copies would save and rewrite identical
+            // state. That is a whole-KV copy out and back on the request
+            // thread between the first and second streamed token (347 MiB at
+            // 14.4k tokens on a 35B MoE).
+            auto * mem_tgt = llama_get_memory(ctx_tgt);
+            const bool needs_strip = mem_tgt &&
+                llama_memory_seq_pos_max(mem_tgt, slot.id) >= strip_p0;
+
             std::vector<uint8_t> full_state;
-            if (full_size > 0) {
-                full_state.resize(full_size);
-                llama_state_seq_get_data_ext(ctx_tgt, full_state.data(),
-                    full_size, slot.id, 0);
+            if (needs_strip) {
+                size_t full_size = llama_state_seq_get_size_ext(
+                    ctx_tgt, slot.id, 0);
+                if (full_size > 0) {
+                    full_state.resize(full_size);
+                    llama_state_seq_get_data_ext(ctx_tgt, full_state.data(),
+                        full_size, slot.id, 0);
+                }
             }
 
             bool strip_ok = false;
-            auto * mem_tgt = llama_get_memory(ctx_tgt);
             if (mem_tgt) {
-                strip_ok = llama_memory_seq_rm(
-                    mem_tgt, slot.id, strip_p0, -1);
+                strip_ok = needs_strip ?
+                    llama_memory_seq_rm(mem_tgt, slot.id, strip_p0, -1) : true;
             }
             // Post-condition: live coverage must end exactly at strip_p0 - 1.
             // Anything else (failed snapshot, wiped state) aborts the store;
