@@ -2,6 +2,7 @@
 #include "mma.cuh"
 
 #include <climits>
+#include <cstdlib>
 #include <mutex>
 
 namespace ggml_cuda_gated_delta_net_mma {
@@ -443,7 +444,19 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
-        if (a.n_tokens < 2048) {
+        // Measured on gfx1151 (Qwen4 GDN shapes, head_count 16, head_size 128, n_seqs 1):
+        // the sequential kernel wins up to n_tokens*v_repeat ~= 12k (2.3x at v_repeat 1, ~1.2x at
+        // v_repeat 3 for n_tokens 4096) and the MMA schedule only pulls ahead once the whole
+        // value-side row count passes ~16k (1.3x at n_tokens 8192, v_repeat 2). The previous
+        // fixed cutoff of 2048 picked the slice64 schedule where it was still the slower one.
+        static const int force_mma = [] {
+            const char * e = getenv("GGML_GDN_MMA");
+            return e != nullptr ? atoi(e) : -1;
+        }();
+        if (force_mma == 0) {
+            return gdn_path::ar;
+        }
+        if (force_mma < 0 && a.n_tokens * (a.H / a.H_k) < 16384) {
             return gdn_path::ar;
         }
         return init<16, 64>(device) ? gdn_path::slice64 : gdn_path::ar;
