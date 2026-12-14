@@ -309,7 +309,7 @@ set_tests_properties(test-seq-rm-attn-only PROPERTIES
     FIXTURES_REQUIRED generate-models
 )
 
-if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+if (LLAMA_BUILD_SERVER AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     # Cold-tier cap must also be enforced when checkpoints demote to cold
     # during on_turn_complete, not only after checkpoint stores
     llama_build(test-ssd-manager-cold-cap.cpp)
