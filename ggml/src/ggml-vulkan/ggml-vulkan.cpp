@@ -3148,6 +3148,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q5_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_0_q8_1",   matmul_q5_0_q8_1_cm1_len,   matmul_q5_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_1, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_1_q8_1",   matmul_q5_1_q8_1_cm1_len,   matmul_q5_1_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q8_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q8_0_q8_1",   matmul_q8_0_q8_1_cm1_len,   matmul_q8_0_q8_1_cm1_data,   sizeof(vk_mat_mat_push_constants), 3);
+            // HC_UP_MIX: the same int8 MMQ GEMM with the gated hc pre in its epilogue. It reuses the
+            // wave32 interleaved accumulator mapping of the RDNA3 tile, so RDNA4 (blocked rows) is out;
+            // device->subgroup_size is the device maximum (64 on RDNA), not a wave size, and the tile
+            // pins WARP itself, so it is not part of this guard.
+            if (!rdna4) {
+                cm1_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false, false, true}, tc_mmq_cm1_int, "matmul_q8_0_q8_1_hc", matmul_q8_0_q8_1_hc_cm1_len, matmul_q8_0_q8_1_hc_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
+            }
             cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", matmul_iq4_nl_q8_1_cm1_len, matmul_iq4_nl_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_xs_q8_1", matmul_iq4_xs_q8_1_cm1_len, matmul_iq4_xs_q8_1_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             cm1_create_mmq({GGML_TYPE_MXFP4,  GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_mxfp4_q8_1",  matmul_mxfp4_q8_1_cm1_len,  matmul_mxfp4_q8_1_cm1_data,  sizeof(vk_mat_mat_push_constants), 3);
@@ -7280,13 +7287,26 @@ static uint32_t ggml_vk_guess_stream_k_groups(
     return stream_k_groups;
 }
 
+// HC_UP_MIX: what the hc epilogue reads on top of a plain matmul. The GEMM writes the mixed
+// stream from its accumulator, so x (the hc norm output) replaces the stream-k scratch binding.
+struct vk_hcmix_args {
+    vk_subbuffer x;
+    uint32_t n_embd;
+    uint32_t x_offset;
+    uint32_t x_s1;
+    uint32_t x_s2;
+    uint32_t d_offset;
+    uint32_t d_s1;
+    float    scale;
+};
+
 void ggml_vk_matmul(
         ggml_backend_vk_context * ctx, vk_context& subctx, vk_pipeline& pipeline,
         vk_subbuffer&& a, vk_subbuffer&& b, vk_subbuffer&& d, vk_subbuffer&& split_k_buffer,
         uint32_t m, uint32_t n, uint32_t k, uint32_t stride_a, uint32_t stride_b, uint32_t stride_d,
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t split_k, uint32_t stream_k_groups, uint32_t batch, uint32_t ne02, uint32_t ne12, uint32_t broadcast2, uint32_t broadcast3,
-        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes) {
+        uint32_t padded_n, uint64_t b_col_bytes, uint64_t d_col_bytes, const vk_hcmix_args * hc) {
         VK_LOG_DEBUG("ggml_vk_matmul(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), split_k: (" << (split_k_buffer.buffer != nullptr ? split_k_buffer.buffer->buffer : VK_NULL_HANDLE) << ", " << split_k_buffer.offset << ", " << split_k_buffer.size << "), m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", split_k: " << split_k << ", batch: " << batch << ", ne02: " << ne02 << ", ne12: " << ne12 << ", broadcast2: " << broadcast2 << ", broadcast3: " << broadcast3 << ", padded_n: " << padded_n << ")");
     if (stream_k_groups != 0) {
         GGML_ASSERT(batch_stride_d == m * n);
@@ -7354,7 +7374,18 @@ void ggml_vk_matmul(
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
                 };
                 init_pushconst_fastdiv(pc);
-                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, d_chunk }, pc, { m, n_chunk, groups_z });
+                if (hc != nullptr) {
+                    // The dense int8 path leaves these seven trailing slots at zero; the hc epilogue
+                    // takes them for the mix, so the shared push-constant struct does not grow.
+                    pc.padded_N               = hc->n_embd;
+                    pc.k_units_per_tile       = hc->x_offset;
+                    pc.work_units_per_group   = hc->x_s1;
+                    pc.groups_with_extra_unit = hc->x_s2;
+                    pc.k_units_mp             = hc->d_offset;
+                    pc.blocks_m_mp            = hc->d_s1;
+                    memcpy(&pc.blocks_n_mp, &hc->scale, sizeof(float));
+                }
+                ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b_chunk, d_chunk, hc != nullptr ? hc->x : d_chunk }, pc, { m, n_chunk, groups_z });
                 base_work_group_z += groups_z;
             }
         }
@@ -7439,9 +7470,9 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
 
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false) {
+        bool mul_mat_id = false, bool stream_k = false, bool hc_epi = false) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, hc_epi};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -7765,7 +7796,7 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
-static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, ggml_tensor * hc_mix = nullptr) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -7872,6 +7903,23 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false, aligned_k_tail);
+
+    if (hc_mix != nullptr) {
+        // HC_UP_MIX: the epilogue folds the gated hc pre into the store, so only that variant applies. It
+        // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
+        // hc pre while never writing the mixed stream.
+        const std::vector<vk_matmul_pipeline_pair> * hc_map =
+            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, true);
+        GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
+        if (hc_map != nullptr) {
+            // Same tile selection as the stock path. Picking [0] unconditionally changes the k-loop grouping
+            // at large m, which is one avoidable source of drift; it is not the only one, because the epilogue
+            // applies the gate and the reduction in registers where the graph stores the gate and reduces it
+            // in a second kernel (measured 0.25-2.6 nat first-token deltas on Qwen4, i.e. this model turns
+            // bit-level differences into different greedy text - the fusion stays opt-in for that reason).
+            pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *hc_map, ne01, ne11, aligned, false, aligned_k_tail);
+        }
+    }
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
     const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
@@ -8052,6 +8100,30 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         : (uint64_t)src1->nb[1];
 
     // compute
+    if (hc_mix != nullptr) {
+        // the epilogue reads the hc norm output [n_embd, hc, N] and writes the mixed stream
+        // [n_embd, N]: both strides are element counts, laid out by the graph
+        const ggml_tensor * hc_x = hc_mix->src[0];
+        const vk_hcmix_args hc_args = {
+            ggml_vk_tensor_subbuffer(ctx, hc_x),
+            (uint32_t) hc_x->ne[0],
+            0,
+            (uint32_t) (hc_x->nb[1] / sizeof(float)),
+            (uint32_t) (hc_x->nb[2] / sizeof(float)),
+            0,
+            (uint32_t) hc_mix->ne[0],
+            ggml_get_op_params_f32(hc_mix, 0),
+        };
+        ggml_vk_matmul(
+            ctx, subctx, pipeline,
+            { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+            ggml_vk_tensor_subbuffer(ctx, hc_mix), { ctx->prealloc_split_k, 0, split_k_size },
+            ne01, ne11, ne10,
+            ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+            split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
+            b_col_bytes, (uint64_t)dst->nb[1], &hc_args
+        );  // NOLINT
+    } else {
     ggml_vk_matmul(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
@@ -8061,6 +8133,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
         b_col_bytes, (uint64_t)dst->nb[1]
     );  // NOLINT
+    }
 
     if (x_non_contig || qx_needs_dequant) {
         ctx->prealloc_x_need_sync = true;
@@ -8899,6 +8972,130 @@ static bool ggml_vk_mmv_wide(ggml_backend_vk_context * ctx, const ggml_tensor * 
     }
 }
 
+// Mirrors the quantize_y condition in ggml_vk_mul_mat_q_f16 (the one with integer_dot_signed): the HC_UP_MIX
+// epilogue only exists for the int8 B variant, so the matcher has to require the choice the dispatch will
+// make. At one token on AMD that is false for q8_0 with small k, and the fusion must not apply there.
+static bool ggml_vk_matmul_quantizes_y(ggml_backend_vk_context * ctx, const ggml_tensor * src0,
+                                       const ggml_tensor * src1, const ggml_tensor * dst) {
+    return ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
+           ggml_vk_dim01_contiguous(src1) && (src1->ne[1] * src0->ne[0]) % 4 == 0 &&
+           ggml_vk_src1_prec_allows_q8(dst) &&
+           ggml_vk_should_use_mmvq(ctx->device, src0->ne[1], src1->ne[1], src0->ne[0], src0->type);
+}
+
+// HC_UP_MIX: MUL_MAT(q8_0) -> RESHAPE -> DSV4_HC_PRE(gated). The up GEMM's epilogue applies the sigmoid
+// gate and the mean over the hc streams, so the 4*n_embd-wide gate never reaches memory.
+//
+// The graph emits a reshape for x as well as for the gate, and which one lands first depends on C++
+// argument evaluation order, so the chain is located rather than assumed. An unrelated live node (the GDN
+// conv-history gather) also sits inside the window, so this is a cross-node fusion: the GEMM stores the
+// mixed stream and the hc pre is dropped when the node loop reaches it, with every node in between
+// dispatched in its own slot. Identity mixing only (no comb tensor).
+//
+// true when the cross-node window is safe. The fused GEMM never stores the gate, so the gate may be read
+// only by its own reshape; and nothing between the GEMM and the hc pre may write into the mixed stream,
+// whose liveness the allocator starts at the pre node.
+static bool ggml_vk_hc_up_mix_window_ok(const struct ggml_cgraph * cgraph, int node_idx, int k,
+                                        const ggml_tensor * rs, const ggml_tensor * pre) {
+    const ggml_tensor * gate = cgraph->nodes[node_idx];
+    if (pre->buffer == nullptr) {
+        return false;
+    }
+    for (int t = node_idx + 1; t < node_idx + k; ++t) {
+        const ggml_tensor * mid = cgraph->nodes[t];
+        if (!ggml_op_is_empty(mid->op)) {
+            if (mid->buffer == nullptr || ggml_vk_tensors_overlap(mid, pre, false)) {
+                return false;
+            }
+        }
+        for (int si = 0; si < GGML_MAX_SRC; ++si) {
+            const ggml_tensor * src = mid->src[si];
+            if (src == nullptr || (src != gate && src->view_src != gate)) {
+                continue;
+            }
+            if (mid != rs) {
+                return false;
+            }
+        }
+    }
+    // nothing elsewhere may read the gate either: the fused GEMM writes the mixed stream instead
+    for (int t = 0; t < cgraph->n_nodes; ++t) {
+        const ggml_tensor * other = cgraph->nodes[t];
+        if (other == rs || other == pre || other == gate) {
+            continue;
+        }
+        for (int si = 0; si < GGML_MAX_SRC; ++si) {
+            const ggml_tensor * src = other->src[si];
+            if (src != nullptr && (src == gate || src->view_src == gate)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// number of nodes to the hc pre (0 = no match)
+static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    // OFF BY DEFAULT: it works and is verified, but the fold changes the numerics (the gate is reduced in
+    // registers here and in a second kernel in the graph) and until the epilogue is coalesced the gain does
+    // not pay for that. Enable with GGML_VK_HC_UP_MIX=1.
+    static const bool hc_up_mix_enabled = getenv("GGML_VK_HC_UP_MIX") != nullptr;
+    if (!hc_up_mix_enabled) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[node_idx];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[0]->ne[0] % 32 != 0 ||
+        mm->ne[2] != 1 || mm->ne[3] != 1 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    for (int k = 2; k <= 8; ++k) {
+        if (node_idx + k >= cgraph->n_nodes) {
+            break;
+        }
+        const ggml_tensor * pre = cgraph->nodes[node_idx + k];
+        if (pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || pre->src[3] != nullptr) {
+            continue;
+        }
+        // the gate reshape is the one reading the GEMM
+        const ggml_tensor * rs = pre->src[1];
+        if (rs == nullptr || rs->op != GGML_OP_RESHAPE || rs->src[0] != mm) {
+            continue;
+        }
+        const ggml_tensor * x = pre->src[0];
+        if (x == nullptr || x->type != GGML_TYPE_F32 || x->ne[1] != 4 || x->ne[3] != 1 ||
+            x->nb[0] != sizeof(float) || !ggml_is_contiguous(x)) {
+            continue;
+        }
+        const int64_t n_embd = x->ne[0];
+        const int64_t nt     = x->ne[2];
+        if (mm->ne[0] != 4 * n_embd || mm->ne[1] != nt) {
+            continue;
+        }
+        if (pre->type != GGML_TYPE_F32 || pre->ne[0] != n_embd || pre->ne[1] != nt ||
+            pre->nb[0] != sizeof(float) || !ggml_is_contiguous(pre)) {
+            continue;
+        }
+        // the epilogue reads x and writes the mixed stream as vec4, which needs four-element alignment
+        // along the element axis (both are contiguous f32, so nb[1] == n_embd * sizeof(float))
+        if (n_embd % 4 != 0) {
+            continue;
+        }
+        if (!ggml_vk_hc_up_mix_window_ok(cgraph, node_idx, k, rs, pre)) {
+            continue;
+        }
+        // the variant exists only for the wave32 int8 tile whose lane mapping the epilogue assumes, and
+        // only when the dispatch really takes that path
+        if (!ggml_vk_matmul_quantizes_y(ctx, mm->src[0], mm->src[1], mm) ||
+            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mm->src[0]->type, GGML_TYPE_Q8_1,
+                                                 ggml_prec_get_acc(mm), false, false, true) == nullptr) {
+            continue;
+        }
+        return k;
+    }
+    return 0;
+}
+
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -8934,6 +9131,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
 
             m_offset += cur_M_size;
         }
+    } else if (ggml_vk_can_fuse_hc_up_mix(ctx, cgraph, node_idx) != 0) {
+        ggml_vk_mul_mat_q_f16(ctx, subctx, src0, src1, dst, true,
+                              cgraph->nodes[node_idx + ggml_vk_can_fuse_hc_up_mix(ctx, cgraph, node_idx)]);
     } else if (ggml_vk_can_use_fwht(ctx, src1, dst)) {
         ggml_vk_fwht(ctx, subctx, src1, dst);
     } else if (src0->type == GGML_TYPE_F16 && src1->type == GGML_TYPE_F32 && ggml_is_permuted(src0) && ggml_is_permuted(src1) && dst->ne[1] == 1 &&
@@ -17297,7 +17497,16 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         submit_count++;
     };
 
+    ctx->fused_hc_up_mix_skip = nullptr;
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
+        if (ctx->fused_hc_up_mix_skip == cgraph->nodes[i]) {
+            // HC_UP_MIX: the fused up GEMM already stored this node's output. Drop only this node; the
+            // nodes between the GEMM and it ran in their own slots, in the order ggml-alloc assumes.
+            ctx->fused_hc_up_mix_skip = nullptr;
+            continue;
+        }
+
         if (first_node_in_batch) {
             submit_node_idx = i;
         }
@@ -17428,6 +17637,25 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = hc_post_sigmoid_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_SIGMOID_GATE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (int hc_skip = ggml_vk_can_fuse_hc_up_mix(ctx, cgraph, i)) {
+                // The gate GEMM's epilogue stores the mixed stream, so the trailing hc pre must not run.
+                // It is not skipped as part of a fused range: an unrelated live node (the GDN conv-history
+                // gather) sits inside the window, and running it ahead of the GEMM would write outside the
+                // order ggml-alloc assigns buffers in. Every node up to the pre is dispatched in its own
+                // slot instead - the views are no-ops - and only the pre is dropped when the loop reaches it.
+                ctx->num_additional_fused_ops = 0;
+                ctx->fused_hc_up_mix_skip = cgraph->nodes[i + hc_skip];
+                fusion_string = "HC_UP_MIX";
+                static const bool hc_log = getenv("GGML_VK_HC_UP_MIX") != nullptr;
+                if (hc_log) {
+                    static int n_hc = 0;
+                    if (n_hc++ < 2) {
+                        GGML_LOG_WARN("HC_UP_MIX engaged: M=%lld K=%lld n=%lld skip=%d\n",
+                                      (long long) cgraph->nodes[i]->ne[1], (long long) cgraph->nodes[i]->src[0]->ne[0],
+                                      (long long) cgraph->nodes[i]->ne[0], hc_skip);
+                    }
+                }
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, rms_norm_mul_add_mul_pattern)) {
                 ctx->num_additional_fused_ops = 3;
