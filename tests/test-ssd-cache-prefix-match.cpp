@@ -76,11 +76,14 @@ static bool test_exact_checkpoint_beats_partial_match() {
     partial_tokens[KV_SSD_TOKEN_PREFIX_MAX] = 9999;
     const std::array<uint8_t, 1> state = { 0 };
 
+    // the exact checkpoint is longer than the stored token prefix, as for a
+    // turn-boundary checkpoint in a long conversation
     const uint64_t exact_id = kv_ssd_store(
-        cache, 0, state.data(), state.size(), 0, KV_SSD_TOKEN_PREFIX_MAX - 1,
-        KV_SSD_TOKEN_PREFIX_MAX, 1, query_tokens.data(), KV_SSD_TOKEN_PREFIX_MAX);
+        cache, 0, state.data(), state.size(), 0, checkpoint_tokens - 1, checkpoint_tokens, 1,
+        query_tokens.data(), query_tokens.size());
     assert(exact_id != 0);
 
+    // the newer checkpoint matches every stored prefix token and diverges only past it
     const uint64_t partial_id = kv_ssd_store(
         cache, 0, state.data(), state.size(), 0, checkpoint_tokens - 1, checkpoint_tokens, 2,
         partial_tokens.data(), partial_tokens.size());
