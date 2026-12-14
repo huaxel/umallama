@@ -3414,12 +3414,14 @@ static void cuda_prof_dump() {
 
     double total_mb  = 0.0;
     double total_gpu = 0.0;
+    unsigned long long total_calls = 0;
     std::vector<std::pair<double, std::string>> rows;
     rows.reserve(g_cuda_prof.size());
     for (const auto & kv : g_cuda_prof) {
         const double mb = kv.second.read_mb + kv.second.w_mb + kv.second.write_mb;
         total_mb  += mb;
         total_gpu += kv.second.gpu_ms;
+        total_calls += kv.second.calls;
         char label[220];
         snprintf(label, sizeof(label), "%-52s calls=%4llu gpu=%8.2f ms read=%7.1f w=%7.1f write=%7.1f",
                 kv.first.c_str(), (unsigned long long) kv.second.calls, kv.second.gpu_ms,
@@ -3431,9 +3433,10 @@ static void cuda_prof_dump() {
                 return a.first > b.first;
             });
 
-    fprintf(stderr, "[cuda-prof] executed total=%.0f MB gpu=%.2f ms wall=%.2f ms host=%.2f ms (%.0f%% host)\n",
+    fprintf(stderr, "[cuda-prof] executed total=%.0f MB gpu=%.2f ms wall=%.2f ms host=%.2f ms (%.0f%% host) dispatches=%llu ops=%zu\n",
             total_mb, total_gpu, g_cuda_prof_wall_ms, g_cuda_prof_wall_ms - total_gpu,
-            g_cuda_prof_wall_ms > 0.0 ? 100.0 * (g_cuda_prof_wall_ms - total_gpu) / g_cuda_prof_wall_ms : 0.0);
+            g_cuda_prof_wall_ms > 0.0 ? 100.0 * (g_cuda_prof_wall_ms - total_gpu) / g_cuda_prof_wall_ms : 0.0,
+            total_calls, g_cuda_prof.size());
     if (g_cuda_prof_total_gpu_ms >= 0.0) {
         g_cuda_prof_total_gpu_ms = -1.0;
     }
