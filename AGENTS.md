@@ -289,6 +289,15 @@ models: add Laguna-S-2.1 support (decoder_arch = "laguna")
 # quality workflows; not part of the lean default build
 # cmake -B build -DLLAMA_BUILD_EXTRA_TOOLS=ON
 
+# If the configure step runs inside a shell that exports SOURCE_DATE_EPOCH
+# (nix develop/mkShell, distro packaging), ggml/CMakeLists.txt sets
+# GGML_NATIVE_DEFAULT=OFF and every x86 SIMD flag stays OFF: ggml-cpu is then
+# baseline x86-64 (SSE2 only), and the cached values persist in that build dir
+# even after the variable is unset. Measured on gfx1151 with Qwen3.5-2B Q6_K,
+# 8 threads, op-offload off: pp512 18 t/s baseline vs 850 t/s with
+# -march=native; tg64 11 vs 39. Reconfigure with -DGGML_NATIVE=ON (or the
+# explicit -DGGML_AVX512=ON etc.) before trusting any CPU-side measurement.
+
 # CLI
 ./build/bin/llama-cli -m model.gguf
 
