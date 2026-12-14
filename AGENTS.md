@@ -335,6 +335,7 @@ grep -rn "pattern" src/ common/ include/
 | `GGML_VK_DISABLE_*` | Opt-out flags for individual Vulkan features |
 | `LLAMA_ARG_*` | CLI flag equivalents for MoE residency offload |
 | `LLAMA_SSD_*` | SSD cache configuration (defaults, not overrides) |
+| `GGML_CUDA_SCHED` | ROCm host wait scheduling: `auto`, `blocking` (default), `yield`, `spin` |
 
 User overrides (that win over the solver in `llama-run.sh` in the parent project) use `*_OVERRIDE` suffix or are passed via CLI flags.
 
