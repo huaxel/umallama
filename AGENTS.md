@@ -384,6 +384,7 @@ grep -rn "pattern" src/ common/ include/
 | `LLAMA_ARG_*` | CLI flag equivalents for MoE residency offload |
 | `LLAMA_SSD_*` | SSD cache configuration (defaults, not overrides) |
 | `GGML_CUDA_SCHED` | ROCm host wait scheduling: `auto`, `blocking` (default), `yield`, `spin` |
+| `GGML_VK_NO_FA_SCRATCH_TRANSPOSE` | Opt out of the quantized-KV FA dequant-once scratch; the fallback gathers K/V per query group, which costs 12.6% prefill at depth 8K, 31% at 32K and 39% at 98K (Qwen4-35B-A3B, `-ub 1024`, q8_0 KV). Never set it to save memory: the measured peak GTT is equal to the fast path |
 
 User overrides (that win over the solver in `llama-run.sh` in the parent project) use `*_OVERRIDE` suffix or are passed via CLI flags.
 
