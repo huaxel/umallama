@@ -443,8 +443,11 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
     const int block_size = 256;
+    // the v4 kernel has no affine variant: when the weights chain is fused into hc_pre, the raw
+    // weights have to be transformed with scale_in, base, scale_out and bias_out, which only the
+    // scalar kernel below does
     const bool aligned_v4 =
-        n_embd % 4 == 0 && n_tokens <= 65535 &&
+        !affine && n_embd % 4 == 0 && n_tokens <= 65535 &&
         nbx0 == sizeof(float) && nbd0 == sizeof(float) &&
         ((uintptr_t) x->data % 16) == 0 && ((uintptr_t) dst->data % 16) == 0 &&
         (nbx1 % 16) == 0 && (nbx2 % 16) == 0 && (nbd1 % 16) == 0 &&
