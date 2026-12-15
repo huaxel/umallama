@@ -17563,6 +17563,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // In-cache depth and the depth the model actually runs (its profile row is kv=10496, nb=1024).
     for (int64_t kv : { 1024, 10496 }) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+        // f16 KV twin, to price what the q8_0 KV cache costs at the same shape.
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     }
 
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 4096, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
