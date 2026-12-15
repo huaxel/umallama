@@ -3,8 +3,11 @@
 #include "types.glsl"
 #include "generic_unary_head.glsl"
 
-// workgroup does 32x32 tile, but uses 32x8 threads
-#define TILE_DIM 32
+// workgroup does a 64x64 tile, but uses 32x8 threads: each thread moves 16 elements per
+// phase, which is what keeps enough loads in flight. The 32x32 tile moved 4 and measured
+// 65-71 GB/s on this APU against 195 GB/s for a plain copy of the same size.
+#define TILE_DIM 64
+#define TILE_HALF (TILE_DIM / 2)
 layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
 
 // SH_TYPE is uint to move raw bits, or float for a converting copy.
@@ -26,24 +29,30 @@ void iter(uvec3 wg_id) {
     // src coords to make memory accesses contiguous, dst has tid.x in i0,
     // src has tid.x in i01
 
-    [[unroll]] for (uint y = 0; y < 4; ++y) {
-        const uint i00 = tile_col * TILE_DIM + tid_row + 8 * y;
-        const uint i01 = tile_row * TILE_DIM + tid_col;
-        if (i00 < p.ne00 && i01 < p.ne01 && i02 < p.ne02 && i03 < p.ne03) {
-            const uint src_idx = i00 * p.nb00 + i01 * p.nb01 + i02 * p.nb02 + i03 * p.nb03;
-            sh[tid_row + 8 * y][tid_col] = SH_TYPE(data_a[get_aoffset() + src_idx]);
+    [[unroll]] for (uint x = 0; x < 2; ++x) {
+        const uint i01 = tile_row * TILE_DIM + x * TILE_HALF + tid_col;
+        const bool ok_col = i01 < p.ne01 && i02 < p.ne02 && i03 < p.ne03;
+        [[unroll]] for (uint y = 0; y < 8; ++y) {
+            const uint i00 = tile_col * TILE_DIM + tid_row + 8 * y;
+            if (i00 < p.ne00 && ok_col) {
+                const uint src_idx = i00 * p.nb00 + i01 * p.nb01 + i02 * p.nb02 + i03 * p.nb03;
+                sh[tid_row + 8 * y][x * TILE_HALF + tid_col] = SH_TYPE(data_a[get_aoffset() + src_idx]);
+            }
         }
     }
 
     barrier();
 
-    [[unroll]] for (uint y = 0; y < 4; ++y) {
-        const uint i0 = tile_col * TILE_DIM + tid_col;
-        const uint i1 = tile_row * TILE_DIM + tid_row + 8 * y;
-        if (i0 < p.ne10 && i1 < p.ne11 && i2 < p.ne12 && i3 < p.ne13) {
-            const uint dst_idx = i0 * p.nb10 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
-            // load transposed
-            data_d[get_doffset() + dst_idx] = D_TYPE(sh[tid_col][tid_row + 8 * y]);
+    [[unroll]] for (uint x = 0; x < 2; ++x) {
+        const uint i0 = tile_col * TILE_DIM + x * TILE_HALF + tid_col;
+        const bool ok_0 = i0 < p.ne10 && i2 < p.ne12 && i3 < p.ne13;
+        [[unroll]] for (uint y = 0; y < 8; ++y) {
+            const uint i1 = tile_row * TILE_DIM + tid_row + 8 * y;
+            if (ok_0 && i1 < p.ne11) {
+                const uint dst_idx = i0 * p.nb10 + i1 * p.nb11 + i2 * p.nb12 + i3 * p.nb13;
+                // load transposed
+                data_d[get_doffset() + dst_idx] = D_TYPE(sh[x * TILE_HALF + tid_col][tid_row + 8 * y]);
+            }
         }
     }
 }
@@ -51,8 +60,6 @@ void iter(uvec3 wg_id) {
 #define CEIL_DIV(a, b) (((a) + (b) - 1) / (b))
 
 void main() {
-    uint z = gl_WorkGroupID.z;
-    uint y = gl_WorkGroupID.y;
     bool need_barrier = false;
     for (uint z = gl_WorkGroupID.z; z < p.ne12 * p.ne13; z += gl_NumWorkGroups.z) {
         for (uint y = gl_WorkGroupID.y; y < CEIL_DIV(p.ne11, TILE_DIM); y += gl_NumWorkGroups.y) {

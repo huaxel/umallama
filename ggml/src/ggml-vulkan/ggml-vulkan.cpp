@@ -12983,9 +12983,9 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
                 elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
             } else if (pipeline == ctx->device->pipeline_cpy_transpose_32 ||
                 pipeline == ctx->device->pipeline_cpy_transpose_16) {
-                // 32x32 tiles
-                elements[0] = (uint32_t)CEIL_DIV(dst->ne[0], 32);
-                elements[1] = (uint32_t)CEIL_DIV(dst->ne[1], 32);
+                // 64x64 tiles, 16 elements per thread (see copy_transpose.comp)
+                elements[0] = (uint32_t)CEIL_DIV(dst->ne[0], 64);
+                elements[1] = (uint32_t)CEIL_DIV(dst->ne[1], 64);
                 elements[2] = (uint32_t)(dst->ne[2]*dst->ne[3]);
                 elements[0] = std::min(elements[0], ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
                 elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
@@ -13092,8 +13092,8 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             init_pushconst_fastdiv(cp);
             // The transpose loops over tiles beyond the grid limit.
             const auto & max_groups = ctx->device->properties.limits.maxComputeWorkGroupCount;
-            const std::array<uint32_t, 3> cpy_elements = { std::min(CEIL_DIV(OC, 32u), max_groups[0]),
-                                                           std::min(CEIL_DIV(rows, 32u), max_groups[1]), 1 };
+            const std::array<uint32_t, 3> cpy_elements = { std::min(CEIL_DIV(OC, 64u), max_groups[0]),
+                                                           std::min(CEIL_DIV(rows, 64u), max_groups[1]), 1 };
             vk_subbuffer knl = { ctx->prealloc_x, 0, size };
             ggml_vk_dispatch_pipeline(ctx, subctx, cpy, { src0_buf, knl }, cp, cpy_elements);
             ggml_vk_sync_buffers(ctx, subctx);
