@@ -142,7 +142,8 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
         int64_t              channels,
         int                  il,
         ggml_tensor *        hist_rows,
-        int64_t              blk) {
+        int64_t              blk,
+        bool                 strided) {
     const auto * mctx_cur = inp->mctx;
 
     const auto kv_head = mctx_cur->get_head();
@@ -180,7 +181,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     // (built channels first, a transposed concat is much slower than a concat and a transpose)
     ggml_tensor * cols = ggml_concat(ctx0, ggml_get_rows(ctx0, hist, win_cols), x, 1);
 
-    ggml_tensor * conv_input = ggml_cont(ctx0, ggml_transpose(ctx0, cols));
+    // the conv can read the channels-first window through its transposed view ("strided"), which saves a
+    // full transpose pass per conv layer; a consumer that reshapes the window needs the materialised copy
+    ggml_tensor * conv_input = strided ? ggml_transpose(ctx0, cols)
+                                       : ggml_cont(ctx0, ggml_transpose(ctx0, cols));
     cb(conv_input, "conv_input", il);
 
     // keep: the new tokens stay pending behind the committed window, else commit the last n_conv columns

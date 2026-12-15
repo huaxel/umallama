@@ -94,7 +94,8 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              channels,
             int                  il,
             ggml_tensor *        hist_rows = nullptr,
-            int64_t              blk       = 0);
+            int64_t              blk       = 0,
+            bool                 strided   = false);
 
     ggml_tensor * build_recurrent_attn_replay(
             llm_graph_input_rs * inp,
@@ -3278,7 +3279,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * x,
                         int64_t   state_cols,
                         int64_t   channels,
-                            int   il);
+                            int   il,
+                           bool   strided);
 
         ggml_tensor * build_inp_ple(
   const llama_memory_hybrid_idx_context * mctx_hyb);

@@ -10154,9 +10154,12 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    // the window may be handed over as a channels-first tensor read through its transposed view,
+    // so the tap and channel strides come from the tensor rather than from its shape
+    GGML_ASSERT(src0->nb[0] % sizeof(float) == 0 && src0->nb[1] % sizeof(float) == 0);
+    const int64_t nb0 = src0->nb[0] / sizeof(float);
+    const int64_t nb1 = src0->nb[1] / sizeof(float);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10183,7 +10186,7 @@ static void ggml_compute_forward_ssm_conv_f32(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+                    sumf += s[i0*nb0 + i1*nb1] * c[i0 + i1*nc];
                 }
                 x[i1] = sumf;
             }
