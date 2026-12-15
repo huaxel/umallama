@@ -239,6 +239,23 @@ Testing:
 
 Use `llama-bench` for parameter sweeps. For end-to-end cache performance benchmarks, use the parent project's `scripts/benchmark.sh` which drives `llama-server` via HTTP and measures cold/warm TTFT.
 
+Prefill throughput scales with `-ub` (ubatch) because the MoE expert weights are re-read once per
+ubatch: a 1024-token chunk touches every expert, so a larger ubatch amortizes that DRAM traffic
+over more tokens. Measured on Qwen4-35B-A3B (Vulkan, gfx1151, pp4096, `-b 4096`, `-fa 1`, q8_0 KV,
+r=2, shared box):
+
+| `-ub` | pp4096 @ d=0 | pp4096 @ d=16384 |
+|------:|-------------:|-----------------:|
+|  1024 |  1754 t/s    |   1322 t/s       |
+|  2048 |  1787 t/s    |   1372 t/s       |
+|  4096 |  1797 t/s    |   1398 t/s       |
+
+The gain grows with depth and depends on the baseline: against `llama-bench`'s default `-ub 512`
+it is +5% at shallow depth and +15% at 16K; against the 1024 that the production preset uses it is
++2.5% and +5.8%. The cost is compute-buffer memory, which grows with the ubatch; verify peak GTT
+at the preset's own context size before raising it on a memory-tight APU. `llama-bench` cannot
+apply speculative decoding, so any tg figure it prints is the no-draft arm.
+
 ---
 
 ## Commit Format
