@@ -125,6 +125,49 @@ void im2col(const uint ow, const uint z_idx) {
     } while (wg_x * 512 < p.CHW);
 }
 
+#if OW_MAJOR
+// Depthwise case: the destination row is CHW = IC*KH*KW elements, which can be far smaller than a
+// workgroup (CHW = 4 for a 4-tap shared kernel against BLOCK_SIZE = 64). The mapping above gives one
+// thread per destination element, so only CHW of BLOCK_SIZE threads do any work and a workgroup stores
+// CHW elements: 16.8M workgroups to move 268 MB, measured at 26 GB/s against 165-535 GB/s for the 2-D
+// shapes. Here each thread owns one output position and writes that position's whole CHW run, which is
+// contiguous in memory, so both the store and the overlapping read window coalesce across the warp.
+void main() {
+    const uint z = gl_GlobalInvocationID.z;
+    if (z >= p.OH_batch) {
+        return;
+    }
+    const uint oh = z % p.OH;
+    const uint batch_idx = z / p.OH;
+    const uint src_batch = batch_idx * p.batch_offset;
+    const int base_ih = int(oh * p.s1) - p.p1;
+
+    const uint stride = uint(gl_NumWorkGroups.x) * BLOCK_SIZE;
+    const uint KHKW = p.KH * p.KW;
+
+    for (uint ow = gl_GlobalInvocationID.x; ow < p.OW; ow += stride) {
+        const BDA_OFFSET_T dst_base = (BDA_OFFSET_T(z) * p.OW + ow) * p.CHW;
+        const int base_iw = int(ow * p.s0) - p.p0;
+        for (uint chw = 0; chw < p.CHW; ++chw) {
+            const uint ic  = chw / KHKW;
+            const uint rem = chw % KHKW;
+            const uint ky  = rem / p.KW;
+            const uint kx  = rem % p.KW;
+            const int iiw = base_iw + int(kx * p.d0);
+            const int iih = base_ih + int(ky * p.d1);
+            A_TYPE val = A_TYPE(0);
+            if (uint(iih) < p.IH && uint(iiw) < p.IW) {
+                val = data_a[src_batch + ic * p.offset_delta + uint(iih) * p.IW + uint(iiw)];
+            }
+#if BDA
+            D_ptr(p.dst_addr + D_SIZE * (dst_base + chw)).d = D_TYPE(val);
+#else
+            data_d[dst_base + chw] = D_TYPE(val);
+#endif
+        }
+    }
+}
+#else
 void main() {
     uint ow = gl_GlobalInvocationID.y;
     while (ow < p.OW) {
@@ -136,3 +179,4 @@ void main() {
         ow += gl_NumWorkGroups.y;
     }
 }
+#endif

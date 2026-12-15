@@ -4492,7 +4492,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32, "im2col_f32", im2col_f32 ## bda ## _len, im2col_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
     ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32, "im2col_3d_f32", im2col_3d_f32 ## bda ## _len, im2col_3d_f32 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);      \
     ggml_vk_create_pipeline(device, device->pipeline_im2col_f32_f16, "im2col_f32_f16", im2col_f32_f16 ## bda ## _len, im2col_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);   \
-    ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32_f16, "im2col_3d_f32_f16", im2col_3d_f32_f16 ## bda ## _len, im2col_3d_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);
+    ggml_vk_create_pipeline(device, device->pipeline_im2col_3d_f32_f16, "im2col_3d_f32_f16", im2col_3d_f32_f16 ## bda ## _len, im2col_3d_f32_f16 ## bda ## _data, "main", 2, sizeof(vk_op_im2col_3d_push_constants), {512, 1, 1}, { 512 }, 1, true);   \
+    ggml_vk_create_pipeline(device, device->pipeline_im2col_f32_owm, "im2col_f32_owm", im2col_f32_owm ## bda ## _len, im2col_f32_owm ## bda ## _data, "main", 2, sizeof(vk_op_im2col_push_constants), {512, 1, 1}, { device->subgroup_size }, 1, true);
     if (device->shader_int64 && device->buffer_device_address) {
         IM2COL(_bda)
     } else {
@@ -12197,7 +12198,13 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             // AMD prefers a lower limit
             const uint32_t min_cap = ctx->device->vendor_id == VK_VENDOR_ID_AMD ? 512u : 4096u;
             const uint32_t x_elements = std::min(CHW, std::max(min_cap, OW * KH * KW));
-            elements = { x_elements, OW, OH * batch };
+            if (pipeline == ctx->device->pipeline_im2col_f32_owm) {
+                // depthwise case: the shader gives each thread one output position and strides over X,
+                // because CHW is smaller than a workgroup and the mapping above would idle most threads
+                elements = { OW, 1, OH * batch };
+            } else {
+                elements = { x_elements, OW, OH * batch };
+            }
             elements[1] = std::min(elements[1], ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
             elements[2] = std::min(elements[2], ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
         } break;
@@ -14656,6 +14663,17 @@ void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
 
     const vk::DeviceAddress dst_addr = d_buf->bda_addr + vk_tensor_offset(dst) + dst->view_offs;
 
+    // A depthwise 1-D kernel gives a destination row (CHW = IC*KH*KW) far shorter than a workgroup, so
+    // the default mapping leaves all but CHW of the threads idle and each workgroup stores CHW elements.
+    // Measured on the Qwen4 PLE shape that is 26 GB/s against 165-535 GB/s for the 2-D shapes in the same
+    // suite. The owm variant gives each thread one output position and writes that position's whole run.
+    const uint32_t CHW = IC * KH * KW;
+    vk_pipeline pipeline_owm = nullptr;
+    if (!is_2D && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 && OW >= 4 * CHW &&
+        CHW * 4u <= ctx->device->subgroup_size && OW >= ctx->device->subgroup_size) {
+        pipeline_owm = ctx->device->pipeline_im2col_f32_owm;
+    }
+
     ggml_vk_op_f32<vk_op_im2col_push_constants>(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_IM2COL, {
         dst_addr,
         batch_offset, offset_delta,
@@ -14663,7 +14681,7 @@ void ggml_vk_im2col(ggml_backend_vk_context * ctx, vk_context& subctx, const ggm
         OH * batch,
         IC * KH * KW,
         s0, s1, p0, p1, d0, d1, batch * IC
-    });
+    }, pipeline_owm);
 }
 
 void ggml_vk_im2col_3d(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
