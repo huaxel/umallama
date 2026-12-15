@@ -278,6 +278,15 @@ Measured and rejected as tuning levers on this box (all Qwen4-35B-A3B, Vulkan, g
 - **Decode is weight-bound, not depth-bound.** tg128 is 52.4 t/s at d=0, 47.5 at d=16K and 46.9 at
   d=32K, so long context costs about 10% of decode and then flattens. Deep prefill, not decode, is
   where context length hurts.
+- **Backend env knobs are already at their best setting.** Swept the feature toggles that could
+  plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
+  `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
+  and `GGML_VK_DISABLE_STREAM_K` 1313 (i.e. no change). At d=32K, base 1089/1114 against
+  `GGML_VK_FA_QTOK_FOLD_DISABLE` 1080 and `GGML_VK_FA_SPARSE_DISABLE` 974 ± 150. Every default is
+  the fastest option, and the two toggles that sound free are not: the flip kernel is worth 8.9%
+  and the sparse mask path 13%. Run-to-run noise at d=32K is ~2%, so treat anything under that as
+  nothing. `GGML_VK_GET_ROWS_SHORT` is inert on this model (`get_rows_short_f32` is never
+  dispatched under `GGML_VK_PIPELINE_STATS`), so ignore its apparent 2%.
 
 ---
 
