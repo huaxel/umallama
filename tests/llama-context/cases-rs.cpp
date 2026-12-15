@@ -255,8 +255,15 @@ struct case_rollback : ctx_test {
         ckpt.update_tgt(ctx_src.get(), 0, 0);
         ckpt.load_tgt(ctx_dst.get(), 0, 0);
 
-        // exact match - the same context configuration replaying the same tokens
-        constexpr float nmse_eps = 0.0;
+        // the restore is bit-exact on the CPU backend, and the replay of the same tokens in the
+        //   same configuration reproduces the source logits exactly there
+        // a GPU backend may select different kernels for the restored context, because the buffer
+        //   layout it gets from the allocator is not the one the source context used; on the
+        //   architectures with a compressed attention cache (deepseek4, deepseek41, glm5-next) that
+        //   drifts the first replayed token by up to ~3e-5 max difference, nmse ~3e-9, and does not
+        //   grow over the replayed tokens
+        // a state that was not restored is orders of magnitude larger than the bound, so it still fails
+        constexpr float nmse_eps = 1e-6f;
 
         std::vector<std::vector<float>> logits_src_replay(n_rollback);
         for (uint32_t i = 0; i < n_rollback; ++i) {
