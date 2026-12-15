@@ -239,22 +239,31 @@ Testing:
 
 Use `llama-bench` for parameter sweeps. For end-to-end cache performance benchmarks, use the parent project's `scripts/benchmark.sh` which drives `llama-server` via HTTP and measures cold/warm TTFT.
 
-Prefill throughput scales with `-ub` (ubatch) because the MoE expert weights are re-read once per
+Prefill throughput improves with `-ub` (ubatch) because the MoE expert weights are re-read once per
 ubatch: a 1024-token chunk touches every expert, so a larger ubatch amortizes that DRAM traffic
 over more tokens. Measured on Qwen4-35B-A3B (Vulkan, gfx1151, pp4096, `-b 4096`, `-fa 1`, q8_0 KV,
-r=2, shared box):
+r=1 per cell, one arm at a time on a quiet box):
 
-| `-ub` | pp4096 @ d=0 | pp4096 @ d=16384 |
-|------:|-------------:|-----------------:|
-|  1024 |  1754 t/s    |   1322 t/s       |
-|  2048 |  1787 t/s    |   1372 t/s       |
-|  4096 |  1797 t/s    |   1398 t/s       |
+| `-ub` | d=0    | d=16K  | d=32K  | d=64K  | d=98K  |
+|------:|-------:|-------:|-------:|-------:|-------:|
+|   512 | 1709   |        |        |        |        |
+|  1024 | 1751   |  1287  |  1102  |  871   |  752   |
+|  2048 | 1795   |  1336  |  1076  |  878   |  756   |
+|  4096 | 1785   |  1325  |        |  880   |        |
 
-The gain grows with depth and depends on the baseline: against `llama-bench`'s default `-ub 512`
-it is +5% at shallow depth and +15% at 16K; against the 1024 that the production preset uses it is
-+2.5% and +5.8%. The cost is compute-buffer memory, which grows with the ubatch; verify peak GTT
-at the preset's own context size before raising it on a memory-tight APU. `llama-bench` cannot
-apply speculative decoding, so any tg figure it prints is the no-draft arm.
+The gain does **not** grow with depth: it is +2.5% at d=0 and +3.8% at 16K, is within noise or
+slightly negative at 32K, and is worth ~1% or less from 64K onward, where attention rather than
+expert re-reads dominates. `-ub 4096` adds nothing over 2048 at any depth measured. So the 1024
+that the preset uses is the right default: raising it trades real memory for a shallow-prompt win
+of a few percent.
+
+Memory is the reason to be careful. Loading this model at a 131072-token context peaked at 24.9 GiB
+of GTT with `-ub 1024` and 27.0 GiB with 4096, and at 98K depth the 2048 arm reached 49.4 GiB twice
+and was OOM-killed on this 62 GiB box, while 1024 stayed at 26.5 GiB. A later identical 2048 run
+completed at 756 t/s, so that configuration sits at the memory edge rather than failing
+deterministically. Do not raise `-ub` for a long-context preset without measuring peak GTT at the
+preset's own context size. `llama-bench` cannot apply speculative decoding, so any tg figure it
+prints is the no-draft arm.
 
 ---
 
