@@ -21,6 +21,20 @@
               ${name} = pkgs.mkShell {
                 name = "${name}";
                 inputsFrom = [ package ];
+                # python modules imported directly by the ctest python tests:
+                # test-jinja -py renders with jinja2, test-conversion-fp8 uses
+                # numpy, torch and safetensors, and test-kv-cache-scales imports
+                # the conversion package, which needs transformers; the shell
+                # does not inherit them from the interpreter alone, and the
+                # -extra shells are only reachable when their python-scripts
+                # closure builds
+                packages = [
+                    pkgs.python3Packages.jinja2
+                    pkgs.python3Packages.numpy
+                    pkgs.python3Packages.torchWithoutCuda
+                    pkgs.python3Packages.safetensors
+                    pkgs.python3Packages.transformers
+                ];
                 # stdenv exports SOURCE_DATE_EPOCH, which makes ggml default to a
                 # portable build with every x86 SIMD flag off, and
                 # NIX_ENFORCE_NO_NATIVE, which makes the cc wrapper drop
