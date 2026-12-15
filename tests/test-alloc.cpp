@@ -387,9 +387,8 @@ static void test_tensor_larger_than_max_size() {
     GGML_ASSERT(backend.context->allocated_total() == 24);
 }
 
-// This test assumes a max of 16 buffer chunks, and tries to allocate tensors that would
-// require more. Expectation is that the last buffer should grow to fit everything,
-// leaving it to the backend to error out if it can't allocate that much.
+// Allocate tensors that need more than the initial 16 chunks. The chunk list grows,
+// and no chunk may exceed max_size (the 16th chunk used to take everything left).
 static void test_not_enough_chunks() {
     const int max_chunks = 16;
     const int max_size   = 8;
@@ -410,6 +409,7 @@ static void test_not_enough_chunks() {
     ggml_gallocr_ptr galloc = allocate_graph(graph, acc, &backend.buffer_type);
     check_all_allocated(graph);
     check_no_overlap(graph);
+    check_max_size(ctx);
     GGML_ASSERT(backend.context->allocated_total() > max_chunks * max_size);
 }
 
@@ -1335,6 +1335,49 @@ static void test_sched_share_buffers() {
     GGML_ASSERT(backend.context->allocated_total() == 0);
 }
 
+static ggml_tensor * make_outputs_graph(ggml_context * ctx, ggml_cgraph * graph, int n_outputs, size_t size_bytes) {
+    ggml_tensor * out = nullptr;
+    for (int i = 0; i < n_outputs; ++i) {
+        out = make_scale_graph(ctx, graph, size_bytes);
+    }
+    return out;
+}
+
+// a shared buffer of more than 16 chunks keeps every chunk when another scheduler grows it
+static void test_sched_share_buffers_many_chunks() {
+    const int    n_outputs = 20;
+    const size_t max_size  = 8;
+
+    dummy_backend backend = dummy_backend_init(max_size);
+    ggml_backend_t             backend_ptr = &backend.context->backend;
+    ggml_backend_buffer_type_t buft        = &backend.buffer_type;
+
+    ggml_backend_sched_ptr sched_a = make_sched(backend_ptr, buft);
+    ggml_backend_sched_ptr sched_b = make_child_sched(sched_a.get(), backend_ptr, buft);
+
+    auto [ctx_a, graph_a, ctx_a_ptr] = make_context();
+    make_outputs_graph(ctx_a, graph_a, n_outputs, max_size);
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a));
+    check_max_size(ctx_a);
+    GGML_ASSERT(backend.context->allocated_total() >= n_outputs * max_size);
+
+    // a tensor larger than max_size grows chunk 0; the other chunks of A stay
+    auto [ctx_b, graph_b, ctx_b_ptr] = make_context();
+    make_scale_graph(ctx_b, graph_b, 2 * max_size);
+    ggml_backend_sched_reset(sched_b.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_b.get(), graph_b));
+    GGML_ASSERT(backend.context->allocated_total() >= (n_outputs + 1) * max_size);
+
+    // A allocates its graph again in the grown buffer without growing it
+    const size_t size_b = backend.context->allocated_total();
+    auto [ctx_a2, graph_a2, ctx_a2_ptr] = make_context();
+    make_outputs_graph(ctx_a2, graph_a2, n_outputs, max_size);
+    ggml_backend_sched_reset(sched_a.get());
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched_a.get(), graph_a2));
+    check_max_size(ctx_a2);
+    GGML_ASSERT(backend.context->allocated_total() == size_b);
+}
+
 static void dummy_backend_buffer_reset(ggml_backend_buffer_t /*buffer*/) {}
 
 // when a reset of the buffer frees tensor state (e.g. extras), allocating a graph invalidates the graphs of the other schedulers
@@ -1427,6 +1470,7 @@ int main() {
     run("test_sched_share_buffers", test_sched_share_buffers);
     run("test_sched_share_buffers_reset", test_sched_share_buffers_reset);
     run("test_sched_share_buffers_grow_fail", test_sched_share_buffers_grow_fail);
+    run("test_sched_share_buffers_many_chunks", test_sched_share_buffers_many_chunks);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);
     run("test_buft_alloc_buffer_n_multi_buffer", test_buft_alloc_buffer_n_multi_buffer);
     run("test_buft_alloc_buffer_n_zero_size", test_buft_alloc_buffer_n_zero_size);
