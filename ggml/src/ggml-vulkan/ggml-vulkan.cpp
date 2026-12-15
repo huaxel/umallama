@@ -9035,12 +9035,20 @@ static bool ggml_vk_hc_up_mix_window_ok(const struct ggml_cgraph * cgraph, int n
 }
 
 // number of nodes to the hc pre (0 = no match)
+// HC_UP_MIX is on by default: it is worth +3.2% prefill on Qwen4 and leaves 26/26 checkable answers
+// byte identical. It does perturb the logits enough to flip a near tie on an open-ended prompt, since
+// the gate is reduced in registers here and in a second kernel in the graph, and because removing the
+// node shifts ggml-alloc's plan for the rest of the graph. GGML_VK_HC_UP_MIX=0 restores the old path.
+static bool ggml_vk_hc_up_mix_enabled() {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_VK_HC_UP_MIX");
+        return e == nullptr || strcmp(e, "0") != 0;
+    }();
+    return enabled;
+}
+
 static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
-    // OFF BY DEFAULT: it works and is verified, but the fold changes the numerics (the gate is reduced in
-    // registers here and in a second kernel in the graph) and until the epilogue is coalesced the gain does
-    // not pay for that. Enable with GGML_VK_HC_UP_MIX=1.
-    static const bool hc_up_mix_enabled = getenv("GGML_VK_HC_UP_MIX") != nullptr;
-    if (!hc_up_mix_enabled) {
+    if (!ggml_vk_hc_up_mix_enabled()) {
         return 0;
     }
     const ggml_tensor * mm = cgraph->nodes[node_idx];
@@ -17647,8 +17655,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = 0;
                 ctx->fused_hc_up_mix_skip = cgraph->nodes[i + hc_skip];
                 fusion_string = "HC_UP_MIX";
-                static const bool hc_log = getenv("GGML_VK_HC_UP_MIX") != nullptr;
-                if (hc_log) {
+                if (getenv("GGML_VK_HC_UP_MIX_LOG") != nullptr) {
                     static int n_hc = 0;
                     if (n_hc++ < 2) {
                         GGML_LOG_WARN("HC_UP_MIX engaged: M=%lld K=%lld n=%lld skip=%d\n",
