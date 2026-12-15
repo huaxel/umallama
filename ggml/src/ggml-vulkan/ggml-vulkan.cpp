@@ -4527,6 +4527,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_gated_linear_attn_f32, "gated_linear_attn_f32", gated_linear_attn_f32_len, gated_linear_attn_f32_data, "main", 6, sizeof(vk_op_gated_linear_attn_push_constants), {1, 1, 1}, {}, 1);
 
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // prefill indexer: four subgroups of 16x16x16 f16 matrices with f32 accumulators
+    if (device->coopmat_support && device->coopmat_acc_f32_support && device->fp16 && device->coopmat_m == 16 &&
+        device->coopmat_n == 16 && device->coopmat_k == 16 && getenv("GGML_VK_DISABLE_LI_CM1") == nullptr) {
+        const uint32_t sg = device->subgroup_size;
+        ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32_cm1, "lightning_indexer_f32_cm1",
+                                lightning_indexer_f32_cm1_len, lightning_indexer_f32_cm1_data, "main", 5,
+                                sizeof(vk_op_lightning_indexer_push_constants), { 1, 1, 1 }, { sg, 4 * sg }, 1, true,
+                                true, sg);
+    }
+#endif
     for (ggml_type k_type : lightning_indexer_k_types) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
@@ -12965,17 +12976,26 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
     GGML_ASSERT(pipeline != nullptr);
 
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // prefill batches score on subgroup matrices: f32 keys of 128 read as vec4
+    const bool use_cm1 = ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
+                         q->ne[0] == 128 && k->ne[0] == 128 && n_tokens >= 16 && q->nb[0] == sizeof(float) &&
+                         k->nb[0] == sizeof(float) && (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16 == 0;
+    if (use_cm1) {
+        pipeline = ctx->device->pipeline_lightning_indexer_f32_cm1;
+    }
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    // scalar: one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
+    // cm1: one workgroup per tile of 64 keys and 64 tokens, see lightning_indexer_cm1.comp
     const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
+    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, use_cm1 ? 64 : 8);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
