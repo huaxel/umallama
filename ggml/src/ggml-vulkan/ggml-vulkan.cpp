@@ -9018,6 +9018,15 @@ static bool ggml_vk_hc_up_mix_window_ok(const struct ggml_cgraph * cgraph, int n
             if (mid->buffer == nullptr || ggml_vk_tensors_overlap(mid, pre, false)) {
                 return false;
             }
+            // ggml-alloc places the mixed stream at the pre node, so it may reuse the memory of an input
+            // whose last reader sits in this window; the GEMM stores into it before that reader runs
+            for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                const ggml_tensor * src = mid->src[si];
+                if (src != nullptr && src->buffer != nullptr && ggml_backend_buffer_is_vk(src->buffer) &&
+                    ggml_vk_tensors_overlap(src, pre, false)) {
+                    return false;
+                }
+            }
         }
         for (int si = 0; si < GGML_MAX_SRC; ++si) {
             const ggml_tensor * src = mid->src[si];
@@ -15234,6 +15243,18 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
         }
 
+        // HC_UP_MIX: the up GEMM's dispatch stores the hc pre's output and reads its x, neither of which is
+        // an operand of the GEMM node, so track them here: a reader of the mixed stream needs a barrier
+        // after this dispatch, and this dispatch needs one after whatever wrote x or last touched the
+        // mixed stream's memory.
+        const ggml_tensor * hc_pre = (ctx->fused_hc_up_mix_skip != nullptr && ctx->fused_hc_up_mix_gemm == cgraph->nodes[node_idx])
+            ? ctx->fused_hc_up_mix_skip : nullptr;
+        if (hc_pre && !need_sync) {
+            need_sync = overlaps_unsynced(hc_pre, ctx->unsynced_nodes_read) ||
+                        overlaps_unsynced(hc_pre, ctx->unsynced_nodes_written) ||
+                        overlaps_unsynced(hc_pre->src[0], ctx->unsynced_nodes_written);
+        }
+
         if (need_sync) {
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
@@ -15261,6 +15282,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                 }
                 ctx->unsynced_nodes_read.push_back(cur_node->src[j]);
             }
+        }
+        if (hc_pre) {
+            ctx->unsynced_nodes_written.push_back(hc_pre);
+            ctx->unsynced_nodes_read.push_back(hc_pre->src[0]);
         }
     }
     if (vk_enable_sync_logger) {
@@ -17526,12 +17551,14 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     };
 
     ctx->fused_hc_up_mix_skip = nullptr;
+    ctx->fused_hc_up_mix_gemm = nullptr;
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (ctx->fused_hc_up_mix_skip == cgraph->nodes[i]) {
             // HC_UP_MIX: the fused up GEMM already stored this node's output. Drop only this node; the
             // nodes between the GEMM and it ran in their own slots, in the order ggml-alloc assumes.
             ctx->fused_hc_up_mix_skip = nullptr;
+            ctx->fused_hc_up_mix_gemm = nullptr;
             continue;
         }
 
@@ -17674,6 +17701,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // slot instead - the views are no-ops - and only the pre is dropped when the loop reaches it.
                 ctx->num_additional_fused_ops = 0;
                 ctx->fused_hc_up_mix_skip = cgraph->nodes[i + hc_skip];
+                ctx->fused_hc_up_mix_gemm = cgraph->nodes[i];
                 fusion_string = "HC_UP_MIX";
                 if (getenv("GGML_VK_HC_UP_MIX_LOG") != nullptr) {
                     static int n_hc = 0;

@@ -1440,6 +1440,8 @@ struct ggml_backend_vk_context {
     // HC_UP_MIX: the hc pre node whose output the fused up GEMM wrote. It is dropped when the node loop
     // reaches it; nothing else is skipped, so every remaining write keeps its allocated order.
     ggml_tensor * fused_hc_up_mix_skip {};
+    // the up GEMM that stores fused_hc_up_mix_skip's output early, for the barrier tracking
+    const ggml_tensor * fused_hc_up_mix_gemm {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
