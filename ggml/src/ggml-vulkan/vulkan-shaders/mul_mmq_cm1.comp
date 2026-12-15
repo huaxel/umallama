@@ -548,54 +548,77 @@ void main() {
     // touched a separate 32-byte sector for every 4-byte scalar, eight times the traffic.
     {
         const bool lo_half = gl_SubgroupInvocationID < 16;
-        [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
-            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
-                const uint tile_idx = r * cms_per_col + c;
-                const uint col_g = dc + c * TN + elem_col0;
+        // Both x and the mixed stream are element-major, and one lane covers four consecutive element
+        // groups (one per r). Walking r inner makes those four groups consecutive vec4 indices, so a
+        // fixed hc stream is read as 64 contiguous bytes and each 32-byte sector is fetched once. With r
+        // outer the same sectors were re-touched once per ih, four times over: the kernel measured
+        // 628 us per call against 255 us when the identical bytes were read contiguously. The
+        // per-accumulator order is unchanged (ih ascending per r), so results are bit-identical.
+        const uint i0_base = dr >> 2u;
+        const uint xb0 = (p.hc_x_offset + i0_base) >> 2u;
+        const uint db0 = (p.hc_d_offset + i0_base) >> 2u;
+        const uint x_s1q = p.hc_x_s1 >> 2u;
+        const uint x_s2q = p.hc_x_s2 >> 2u;
+        const uint d_s1q = p.hc_d_s1 >> 2u;
 
-                // The lane's own two elements: e = 0 -> i0 + (lo ? 0 : 1), e = 4 -> i0 + (lo ? 2 : 3).
-                const float s0 = float(sums[tile_idx * CM_ELEMS + 0u]);
-                const float s1 = float(sums[tile_idx * CM_ELEMS + 1u]);
-                const float s2 = float(sums[tile_idx * CM_ELEMS + 2u]);
-                const float s3 = float(sums[tile_idx * CM_ELEMS + 3u]);
-                const float t0 = float(sums[tile_idx * CM_ELEMS + 4u]);
-                const float t1 = float(sums[tile_idx * CM_ELEMS + 5u]);
-                const float t2 = float(sums[tile_idx * CM_ELEMS + 6u]);
-                const float t3 = float(sums[tile_idx * CM_ELEMS + 7u]);
-                const float s0r = subgroupShuffleXor(lo_half ? s2 : s0, 16);
-                const float s1r = subgroupShuffleXor(lo_half ? s3 : s1, 16);
-                const float t0r = subgroupShuffleXor(lo_half ? t2 : t0, 16);
-                const float t1r = subgroupShuffleXor(lo_half ? t3 : t1, 16);
-                const vec4 g0 = lo_half ? vec4(s0, s0r, s1, s1r) : vec4(s0r, s2, s1r, s3);
-                const vec4 g1 = lo_half ? vec4(t0, t0r, t1, t1r) : vec4(t0r, t2, t1r, t3);
-                // Every lane must reach the shuffles, so they stay outside the store guard.
-                const vec4 h0 = vec4(subgroupShuffleXor(g0.x, 16), subgroupShuffleXor(g0.y, 16),
-                                     subgroupShuffleXor(g0.z, 16), subgroupShuffleXor(g0.w, 16));
-                const vec4 h1 = vec4(subgroupShuffleXor(g1.x, 16), subgroupShuffleXor(g1.y, 16),
-                                     subgroupShuffleXor(g1.z, 16), subgroupShuffleXor(g1.w, 16));
+        [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
+            const uint col_g = dc + c * TN + elem_col0;
+            const uint xb_c = xb0 + col_g * x_s2q;
+            const uint db_c = db0 + col_g * d_s1q;
+            const bool store_col = lo_half && col_g < p.N;
 
-                if (lo_half && col_g < p.N) {
-                    const uint i0 = (dr + r * TM) >> 2u;
-                    const uint xb = p.hc_x_offset + i0 + col_g * p.hc_x_s2;
-                    vec4 res = vec4(0.0f);
-                    [[unroll]] for (uint ih = 0; ih < 4u; ++ih) {
-                        const vec4 wv = vec4(g0[ih], h0[ih], g1[ih], h1[ih]);
-                        res = fma(data_x4[(xb + ih * p.hc_x_s1) >> 2u],
-                                  vec4(1.0f) / (vec4(1.0f) + exp(-wv)), res);
+            vec4 res[cms_per_row];
+            [[unroll]] for (uint r = 0; r < cms_per_row; r++) { res[r] = vec4(0.0f); }
+
+            [[unroll]] for (uint ih = 0; ih < 4u; ++ih) {
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint tile_idx = r * cms_per_col + c;
+
+                    // The lane's own two elements: e = 0 -> i0 + (lo ? 0 : 1), e = 4 -> i0 + (lo ? 2 : 3).
+                    const float s0 = float(sums[tile_idx * CM_ELEMS + 0u]);
+                    const float s1 = float(sums[tile_idx * CM_ELEMS + 1u]);
+                    const float s2 = float(sums[tile_idx * CM_ELEMS + 2u]);
+                    const float s3 = float(sums[tile_idx * CM_ELEMS + 3u]);
+                    const float t0 = float(sums[tile_idx * CM_ELEMS + 4u]);
+                    const float t1 = float(sums[tile_idx * CM_ELEMS + 5u]);
+                    const float t2 = float(sums[tile_idx * CM_ELEMS + 6u]);
+                    const float t3 = float(sums[tile_idx * CM_ELEMS + 7u]);
+                    // Every lane must reach the shuffles, so they stay outside the store guard.
+                    const float s0r = subgroupShuffleXor(lo_half ? s2 : s0, 16);
+                    const float s1r = subgroupShuffleXor(lo_half ? s3 : s1, 16);
+                    const float t0r = subgroupShuffleXor(lo_half ? t2 : t0, 16);
+                    const float t1r = subgroupShuffleXor(lo_half ? t3 : t1, 16);
+                    const vec4 g0 = lo_half ? vec4(s0, s0r, s1, s1r) : vec4(s0r, s2, s1r, s3);
+                    const vec4 g1 = lo_half ? vec4(t0, t0r, t1, t1r) : vec4(t0r, t2, t1r, t3);
+                    const vec4 h0 = vec4(subgroupShuffleXor(g0.x, 16), subgroupShuffleXor(g0.y, 16),
+                                         subgroupShuffleXor(g0.z, 16), subgroupShuffleXor(g0.w, 16));
+                    const vec4 h1 = vec4(subgroupShuffleXor(g1.x, 16), subgroupShuffleXor(g1.y, 16),
+                                         subgroupShuffleXor(g1.z, 16), subgroupShuffleXor(g1.w, 16));
+
+                    const vec4 wv = vec4(g0[ih], h0[ih], g1[ih], h1[ih]);
+                    const vec4 sig = vec4(1.0f) / (vec4(1.0f) + exp(-wv));
+                    if (store_col) {
+                        res[r] = fma(data_x4[xb_c + ih * x_s1q + r], sig, res[r]);
                     }
-                    res *= p.hc_scale;
-                    const uint dbase = p.hc_d_offset + i0 + col_g * p.hc_d_s1;
+                }
+            }
+
+            if (store_col) {
+                [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
+                    const uint i0 = i0_base + 4u * r;
+                    const vec4 outv = res[r] * p.hc_scale;
+                    const uint dbase = db_c + r;
 #ifndef D16
                     if (i0 + 3u < p.hc_n_embd) {
-                        data_d4[dbase >> 2u] = res;
+                        data_d4[dbase] = outv;
                     } else {
                         [[unroll]] for (uint t = 0; t < 4u; ++t) {
-                            if (i0 + t < p.hc_n_embd) { data_d[dbase + t] = D_TYPE(res[t]); }
+                            if (i0 + t < p.hc_n_embd) { data_d[dbase * 4u + t] = D_TYPE(outv[t]); }
                         }
                     }
 #else
                     [[unroll]] for (uint t = 0; t < 4u; ++t) {
-                        if (i0 + t < p.hc_n_embd) { data_d[dbase + t] = D_TYPE(res[t]); }
+                        if (i0 + t < p.hc_n_embd) { data_d[dbase * 4u + t] = D_TYPE(outv[t]); }
                     }
 #endif
                 }
