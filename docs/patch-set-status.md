@@ -43,6 +43,15 @@ To check a server workload on a driver with pipeline statistics, enable only the
 
 Retire either specialization independently when upstream provides equivalent dispatch. Before enabling one by default, verify that a real workload improves at matched clocks without changing output beyond the documented tie policy.
 
+## Vulkan storage buffer alignment on gfx1151
+
+`minStorageBufferOffsetAlignment` is 4 on gfx1151 (RADV), not 16. `ggml-alloc` can therefore place a tensor at an offset that is 4-byte but not 16-byte aligned (the HC norm buffer landed at offset 10164244, `% 16 == 4`), and any `vec4[]` indexing into such a buffer reads 4 bytes into a 16-byte slot. That is out of spec; it only appeared to work because the compiler cannot prove the alignment and emits unaligned-safe loads. `963d54e5f` switched those reads and stores to scalars, costing 20 µs per call (0.25% of a chunk) on top of the real win from the r-inner locality change (`4611b9163`).
+
+Two traps for anyone repeating this:
+
+- A 16-byte alignment guard on the fusion is wrong here. With alignment 4 the guard never passes and silently disables the fusion.
+- `test_qwen4_hc_site` still reports 10/10 with the fusion disabled, because it compares against the CPU and the unfused path satisfies it too. Confirm engagement from the perf row (78 calls) or `GGML_VK_HC_UP_MIX_LOG`, never from the oracle alone.
+
 ## 2026-12-09 sync candidate (`ggml-org/llama.cpp` `94c8dd337`)
 
 - **Upstream paths adopted:** Vulkan tiled concat (`ae4893a09`), GQA query-token folding (`2f94007cc`), K/V rows and scratch packing (`c17655bce`), FP32 scaling before FP16 narrowing, indexed Lightning Indexer K types, and current grouped-matmul pipelines. Qwen4Exp MTP conversion and loading use native upstream support.
