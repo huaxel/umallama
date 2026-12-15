@@ -549,21 +549,20 @@ void main() {
     {
         const bool lo_half = gl_SubgroupInvocationID < 16;
         // Both x and the mixed stream are element-major, and one lane covers four consecutive element
-        // groups (one per r). Walking r inner makes those four groups consecutive vec4 indices, so a
-        // fixed hc stream is read as 64 contiguous bytes and each 32-byte sector is fetched once. With r
-        // outer the same sectors were re-touched once per ih, four times over: the kernel measured
-        // 628 us per call against 255 us when the identical bytes were read contiguously. The
-        // per-accumulator order is unchanged (ih ascending per r), so results are bit-identical.
+        // groups (one per r). Walking r inner makes those four groups consecutive addresses, so a fixed
+        // hc stream is read as 64 contiguous bytes and each 32-byte sector is fetched once. With r outer
+        // the same sectors were re-touched once per ih, four times over: the kernel measured 628 us per
+        // call against 255 us when the identical bytes were read contiguously. Accesses are scalar
+        // because the tensors sit at ggml-alloc's offsets and this driver reports
+        // minStorageBufferOffsetAlignment = 4, so a vec4 index is not 16-byte aligned in general; the
+        // locality, not the vector width, is what pays. Per-accumulator order is unchanged (ih ascending
+        // per r), so results are bit-identical.
         const uint i0_base = dr >> 2u;
-        const uint xb0 = (p.hc_x_offset + i0_base) >> 2u;
         const uint db0 = (p.hc_d_offset + i0_base) >> 2u;
-        const uint x_s1q = p.hc_x_s1 >> 2u;
-        const uint x_s2q = p.hc_x_s2 >> 2u;
         const uint d_s1q = p.hc_d_s1 >> 2u;
 
         [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
             const uint col_g = dc + c * TN + elem_col0;
-            const uint xb_c = xb0 + col_g * x_s2q;
             const uint db_c = db0 + col_g * d_s1q;
             const bool store_col = lo_half && col_g < p.N;
 
@@ -598,7 +597,13 @@ void main() {
                     const vec4 wv = vec4(g0[ih], h0[ih], g1[ih], h1[ih]);
                     const vec4 sig = vec4(1.0f) / (vec4(1.0f) + exp(-wv));
                     if (store_col) {
-                        res[r] = fma(data_x4[xb_c + ih * x_s1q + r], sig, res[r]);
+                        // scalar reads: the tensors sit at whatever offset ggml-alloc gave them, and on
+                        // this driver minStorageBufferOffsetAlignment is 4, so a vec4 index is not
+                        // guaranteed 16-byte aligned. The locality that made this fast comes from the
+                        // four element groups being consecutive addresses, not from the vector width.
+                        const uint xf = p.hc_x_offset + i0_base + col_g * p.hc_x_s2 + ih * p.hc_x_s1 + 4u * r;
+                        const vec4 xv = vec4(data_x[xf], data_x[xf + 1u], data_x[xf + 2u], data_x[xf + 3u]);
+                        res[r] = fma(xv, sig, res[r]);
                     }
                 }
             }
@@ -607,20 +612,10 @@ void main() {
                 [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
                     const uint i0 = i0_base + 4u * r;
                     const vec4 outv = res[r] * p.hc_scale;
-                    const uint dbase = db_c + r;
-#ifndef D16
-                    if (i0 + 3u < p.hc_n_embd) {
-                        data_d4[dbase] = outv;
-                    } else {
-                        [[unroll]] for (uint t = 0; t < 4u; ++t) {
-                            if (i0 + t < p.hc_n_embd) { data_d[dbase * 4u + t] = D_TYPE(outv[t]); }
-                        }
-                    }
-#else
+                    const uint dbase = (db_c + r) * 4u;
                     [[unroll]] for (uint t = 0; t < 4u; ++t) {
-                        if (i0 + t < p.hc_n_embd) { data_d[dbase * 4u + t] = D_TYPE(outv[t]); }
+                        if (i0 + t < p.hc_n_embd) { data_d[dbase + t] = D_TYPE(outv[t]); }
                     }
-#endif
                 }
             }
         }
