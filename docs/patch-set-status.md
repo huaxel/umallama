@@ -52,6 +52,14 @@ Two traps for anyone repeating this:
 - A 16-byte alignment guard on the fusion is wrong here. With alignment 4 the guard never passes and silently disables the fusion.
 - `test_qwen4_hc_site` still reports 10/10 with the fusion disabled, because it compares against the CPU and the unfused path satisfies it too. Confirm engagement from the perf row (78 calls) or `GGML_VK_HC_UP_MIX_LOG`, never from the oracle alone.
 
+## Fused hc_pre weights on the CUDA/HIP float4 path
+
+`e80a04cbb` (in the 2026-12-15 sync) taught `dsv4_hc_pre` to compute the HC weights itself when the `MUL -> ADD -> SIGMOID -> SCALE` chain is fused into it, but did not exempt that affine form from the `aligned_v4` dispatch that `adb152c3b` had added earlier. `dsv4_hc_pre_f32_v4` has no affine variant, so with 16-byte aligned buffers it read the raw weights and ignored `scale_in`, `base`, `scale_out` and `bias_out`.
+
+The failure mode is worth remembering: the output depended on which buffer the allocator happened to hand out, so a context restored from a state file could take a different path than the context that saved it, while the same configuration reproduced the same numbers every time. On ROCm it surfaced as `test-llama-context` failures on the DSV4 dummy models, and the failing model set moved whenever unrelated code changed the allocation plan.
+
+`35a8488c0` requires `!affine` for the float4 path, so the fused chain always uses the scalar kernel that implements it. Drop the local guard if upstream fixes the dispatch; the oracles `DSV4_HC_PRE` and `QWEN4_HC_SITE` cover the fused form and are the check for that.
+
 ## 2026-12-09 sync candidate (`ggml-org/llama.cpp` `94c8dd337`)
 
 - **Upstream paths adopted:** Vulkan tiled concat (`ae4893a09`), GQA query-token folding (`2f94007cc`), K/V rows and scratch packing (`c17655bce`), FP32 scaling before FP16 narrowing, indexed Lightning Indexer K types, and current grouped-matmul pipelines. Qwen4Exp MTP conversion and loading use native upstream support.
