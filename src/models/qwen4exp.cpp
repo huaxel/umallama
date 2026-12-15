@@ -379,11 +379,18 @@ llama_model_qwen4exp::graph::build_hc_mix(
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
-    // every consumer of the mixed stream scales by 1/hc, so fold it into the norm row: it rides in the
-    // fused RMS_NORM+MUL kernel instead of a separate SCALE on the down-projection output
+    // every consumer of the mixed stream scales by 1/hc, so fold it into the gamma rather than into the
+    // norm output: a SCALE on xn is a full read+write pass over [n_embd, hc, T] (measured 165 us per site
+    // on gfx1151, 76 sites per 1024-token chunk), while a SCALE on the [n_embd, hc] gamma is 8192 elements.
+    // Exact, not approximate, when 1/hc is a power of two: multiplying by it is then a pure exponent shift,
+    // so (rms*g)*(1/hc) == rms*(g*(1/hc)) bit for bit. For any other hc the scale stays on the norm output.
     const float hc_inv = 1.0f / (float) hc;
-    xn = ggml_scale(ctx0, xn, hc_inv);
+    const bool  hc_pow2 = hc > 1 && (hc & (hc - 1)) == 0;
+    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps),
+                                hc_pow2 ? ggml_scale(ctx0, w_norm, hc_inv) : w_norm);
+    if (hc > 1 && !hc_pow2) {
+        xn = ggml_scale(ctx0, xn, hc_inv);
+    }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
