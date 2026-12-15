@@ -239,10 +239,12 @@ Testing:
 
 Use `llama-bench` for parameter sweeps. For end-to-end cache performance benchmarks, use the parent project's `scripts/benchmark.sh` which drives `llama-server` via HTTP and measures cold/warm TTFT.
 
-Prefill throughput improves with `-ub` (ubatch) because the MoE expert weights are re-read once per
-ubatch: a 1024-token chunk touches every expert, so a larger ubatch amortizes that DRAM traffic
-over more tokens. Measured on Qwen4-35B-A3B (Vulkan, gfx1151, pp4096, `-b 4096`, `-fa 1`, q8_0 KV,
-r=1 per cell, one arm at a time on a quiet box):
+Prefill throughput improves with `-ub` (ubatch), though by less than the obvious model predicts. A
+1024-token chunk touches every MoE expert, so a larger ubatch amortizes that DRAM traffic over more
+tokens; the MoE matmuls were ~16% of a deep-context chunk, which would suggest ~8% from doubling the
+ubatch, but only ~2.5% materializes, so other per-ubatch costs grow alongside the saving. Measured
+on Qwen4-35B-A3B (Vulkan, gfx1151, pp4096, `-b 4096`, `-fa 1`, q8_0 KV, r=1 per cell, one arm at a
+time on a quiet box):
 
 | `-ub` | d=0    | d=16K  | d=32K  | d=64K  | d=98K  |
 |------:|-------:|-------:|-------:|-------:|-------:|
@@ -264,6 +266,18 @@ completed at 756 t/s, so that configuration sits at the memory edge rather than 
 deterministically. Do not raise `-ub` for a long-context preset without measuring peak GTT at the
 preset's own context size. `llama-bench` cannot apply speculative decoding, so any tg figure it
 prints is the no-draft arm.
+
+Measured and rejected as tuning levers on this box (all Qwen4-35B-A3B, Vulkan, gfx1151, q8_0 KV):
+
+- **KV type at depth.** f16 KV is not a long-context option here: at pp4096/d=64K it peaked at
+  48.1 GiB and was OOM-killed where q8_0 ran at 25.6 GiB and 837 t/s. q8_0 is the right choice for
+  long documents; f16 is only attractive when a shallow context leaves the memory free.
+- **Submission granularity.** `GGML_VK_NODES_PER_SUBMIT` 128 and 256 are slower than the default 64
+  (1301 and 1280 t/s against 1319 at d=16K), and `GGML_VK_MAX_MB_PER_SUBMIT=0` is within noise
+  (1309). The shipped defaults are already at the best point.
+- **Decode is weight-bound, not depth-bound.** tg128 is 52.4 t/s at d=0, 47.5 at d=16K and 46.9 at
+  d=32K, so long context costs about 10% of decode and then flattens. Deep prefill, not decode, is
+  where context length hurts.
 
 ---
 
