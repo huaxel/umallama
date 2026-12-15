@@ -161,3 +161,6 @@ ai-assisted/
 
 .reference
 reference/
+!/.pi/
+/.pi/*
+!/.pi/todos/
