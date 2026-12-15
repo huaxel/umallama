@@ -5751,24 +5751,30 @@ struct test_qwen4_hc_site : public test_case {
     const int64_t   n_hc;
     const int64_t   n_lr;
     const int64_t   n_tokens;
+    // the model's graph places an unrelated live node (the GDN conv-history gather) between the up
+    // GEMM and the hc pre, so a matcher that assumes a contiguous window never sees the chain
+    const bool      split_window;
 
     test_qwen4_hc_site(ggml_type wtype    = GGML_TYPE_Q4_0,
                        int64_t   n_embd   = 96,
                        int64_t   n_lr     = 32,
                        int64_t   n_tokens = 1,
-                       int64_t   n_hc     = 4) :
+                       int64_t   n_hc     = 4,
+                       bool      split_window = false) :
         wtype(wtype),
         n_embd(n_embd),
         n_hc(n_hc),
         n_lr(n_lr),
-        n_tokens(n_tokens) {}
+        n_tokens(n_tokens),
+        split_window(split_window) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
         return "QWEN4_HC_SITE";
     }
 
-    std::string vars() override { return VARS_TO_STR5(wtype, n_embd, n_hc, n_lr, n_tokens); }
+
+    std::string vars() override { return VARS_TO_STR6(wtype, n_embd, n_hc, n_lr, n_tokens, split_window); }
 
     bool run_whole_graph() override { return true; }
 
@@ -5795,11 +5801,23 @@ struct test_qwen4_hc_site : public test_case {
 
             ggml_tensor * w_up  = ggml_new_tensor_2d(ctx, wtype, n_lr, hc_dim);
             ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, lo);
+
+            ggml_tensor * junk = nullptr;
+            if (split_window) {
+                // a real op (not a view) read only by the output: live but unrelated to the hc chain,
+                // which is exactly what sits in the model's window (the GDN conv-history gather)
+                junk = ggml_scale(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens), 1.0f);
+                ggml_set_name(junk, "hc_window_intruder");
+            }
+
             ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, n_hc, n_tokens),
                                                          ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f);
 
             ggml_tensor * w_blk   = ggml_new_tensor_2d(ctx, wtype, n_embd, n_embd);
             ggml_tensor * blk_out = ggml_mul_mat(ctx, w_blk, mixed);
+            if (split_window) {
+                blk_out = ggml_add(ctx, blk_out, junk);
+            }
 
             ggml_tensor * post_w = ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f);
             res_hc               = ggml_dsv4_hc_post(ctx, blk_out, res_hc, post_w, nullptr);
@@ -13267,6 +13285,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 96, 32, n_tokens));
     }
     test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 2048, 256, 1));  // Qwen4-35B-A3B decode
+    // Q8_0 is the type the Vulkan HC_UP_MIX epilogue exists for: the q8_0 gate GEMM folds the gated
+    // mix into its epilogue instead of materialising the [hc*n_embd, n] gate.
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 1));
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 2));
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 4));
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 8));
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 64));
+    // the model's window: an unrelated live node between the GEMM and the hc pre
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 1, 4, true));
+    test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 8, 4, true));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

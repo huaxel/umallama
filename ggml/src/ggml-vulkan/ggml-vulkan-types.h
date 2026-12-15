@@ -292,10 +292,11 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    bool hc_epi   = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, hc_epi)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.hc_epi);
     }
 };
 
@@ -1435,6 +1436,9 @@ struct ggml_backend_vk_context {
     bool fused_mmid_pair_glu_f32 {};  // ... its f32 chain: MUL_MAT_ID x 2 + an f32 SWIGLU
     bool fused_mmid_down_stream {};   // streaming MUL_MAT_ID + MUL(router weights) down projection
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+    // HC_UP_MIX: the hc pre node whose output the fused up GEMM wrote. It is dropped when the node loop
+    // reaches it; nothing else is skipped, so every remaining write keeps its allocated order.
+    ggml_tensor * fused_hc_up_mix_skip {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
