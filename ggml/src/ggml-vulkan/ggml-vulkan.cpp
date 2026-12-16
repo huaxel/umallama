@@ -3367,7 +3367,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             GGML_TYPE_Q3_K, GGML_TYPE_Q4_K,
         };
         auto sg_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
-                                 const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc,
+                                 const std::string& name, size_t len, const char* data, uint32_t pc_size, uint32_t pc,
                                  uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (!tc.empty()) {
@@ -3381,7 +3381,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     }
                     return spec;
                 };
-                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);
+                create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs);
             }
         };
 #endif

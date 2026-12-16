@@ -8,7 +8,7 @@ if (GGML_STATIC AND GGML_VULKAN_SHADERC_SHARED AND UNIX AND NOT APPLE AND NOT CY
     message(FATAL_ERROR "GGML_STATIC uses -static and cannot link a shared Shaderc wrapper. Disable GGML_VULKAN_SHADERC_SHARED or GGML_STATIC.")
 endif()
 
-find_package(Vulkan REQUIRED)
+find_package(Vulkan COMPONENTS glslc REQUIRED)
 # clang-cl's checked STL iterators break the Vulkan backend in Debug builds.
 # Set the flag here so the separately built Shaderc library uses the same STL ABI.
 if (MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
@@ -35,6 +35,35 @@ function(detect_host_compiler)
     set(HOST_CXX_COMPILER "${HOST_CXX_COMPILER}" PARENT_SCOPE)
 endfunction()
 
+# Test a shader extension against the shader compiler and define the matching
+# GGML_VULKAN_*_GLSLC_SUPPORT macro, so the shader variants and the C++ pipeline
+# creation that depend on it are both enabled. Without this the cooperative-matrix
+# shader family (and the RDNA3 fragment layout probe) is compiled out.
+# Parameters:
+#  EXTENSION_NAME - Name of the extension to test (e.g. "GL_EXT_integer_dot_product")
+#  TEST_SHADER_FILE - Path to the test shader file
+#  RESULT_VARIABLE - Name of the variable to set (ON/OFF) based on test result
+function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VARIABLE)
+    execute_process(
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
+        OUTPUT_VARIABLE glslc_output
+        ERROR_VARIABLE glslc_error
+    )
+
+    if (${glslc_error} MATCHES ".*extension not supported: ${EXTENSION_NAME}.*")
+        message(STATUS "${EXTENSION_NAME} not supported by glslc")
+        set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
+    else()
+        message(STATUS "${EXTENSION_NAME} supported by glslc")
+        set(${RESULT_VARIABLE} ON PARENT_SCOPE)
+        target_compile_definitions(ggml-vulkan PRIVATE ${RESULT_VARIABLE})
+
+        # Ensure the extension support is forwarded to vulkan-shaders-gen
+        list(APPEND VULKAN_SHADER_GEN_CMAKE_ARGS -D${RESULT_VARIABLE}=ON)
+        set(VULKAN_SHADER_GEN_CMAKE_ARGS "${VULKAN_SHADER_GEN_CMAKE_ARGS}" PARENT_SCOPE)
+    endif()
+endfunction()
+
 ggml_add_backend_library(ggml-vulkan
                          ggml-vulkan.cpp
                          ../../include/ggml-vulkan.h
@@ -53,6 +82,55 @@ set_target_properties(ggml-vulkan PROPERTIES
 
 target_link_libraries(ggml-vulkan PRIVATE Vulkan::Vulkan)
 target_include_directories(ggml-vulkan PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
+
+test_shader_extension_support(
+    "GL_KHR_cooperative_matrix"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat.comp"
+    "GGML_VULKAN_COOPMAT_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_NV_cooperative_matrix2"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2.comp"
+    "GGML_VULKAN_COOPMAT2_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_NV_cooperative_matrix_decode_vector"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat2_decode_vector.comp"
+    "GGML_VULKAN_COOPMAT2_DECODE_VECTOR_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_EXT_cooperative_matrix_maintenance1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/coopmat_maintenance1.comp"
+    "GGML_VULKAN_COOPMAT_MAINTENANCE1_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_EXT_integer_dot_product"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/integer_dot.comp"
+    "GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_EXT_bfloat16"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/bfloat16.comp"
+    "GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_EXT_float_e2m1"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/float_e2m1.comp"
+    "GGML_VULKAN_FLOAT_E2M1_GLSLC_SUPPORT"
+)
+
+test_shader_extension_support(
+    "GL_EXT_float_e4m3"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/float_e4m3.comp"
+    "GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT"
+)
+
 
 # UmaLLama: FA quant-KV dequant-scratch gate calls common::host_available_ram().
 # host-ram.cpp is in common/, but linking ggml-vulkan against llama-common creates a
