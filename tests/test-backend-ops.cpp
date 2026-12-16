@@ -16913,6 +16913,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, 1024, f_mask, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
     }
 
+    // Qwen4-35B-A3B prefill micro-batch: the chunk is dispatched as 8 query tokens over 2 KV heads
+    // (GQA 8:1) at hsk=hsv=256, so this is the shape the gqa-token fold is sized from.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8192, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+
     // Dense Q8 KV pre-dequantization: both query thresholds and a partial final tile.
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 4096, 1024, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
     test_cases.emplace_back(new test_flash_attn_ext(64, 64, 1, {8, 1}, 8192,  512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false));
@@ -18222,6 +18226,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // padded to 2304 rows. A prompt shares one list per 8 tokens, 8 times as long.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 1));   // 32k decode
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 2304, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16)); // dense, same length
+    // Qwen4-35B-A3B prefill micro-batch at depth: 8 query tokens, GQA 8:1, hsk=hsv=256, q8_0 KV.
+    // This is the shape the gqa-token fold resizes, so it is the one to time.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8192, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    // Same micro-batch at depths where one dispatch's K/V no longer fits in MALL, so the
+    // re-read per token group actually reaches memory.
+    for (int64_t kv : {32768, 65536}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 8, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 18432, 8, 64)); // 32k prefill, 512 tokens
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 512, 6144, 8, 64));    // first prompt: 128 pools, mostly padding
     // the same with a quantized cache

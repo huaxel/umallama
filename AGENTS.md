@@ -434,9 +434,20 @@ engages (`gqa_tok = block_rows / gqa_ratio = 2`) and `i = 0` in the GQA branch i
 note here claimed prefill "never skips a block" and sized a ~9% item on it; that was inference from
 the guard's text without reading `neq1`, and it is withdrawn.
 
-That layout is itself the lead: one workgroup scans the visible KV for only 8 query tokens, so K/V is
-re-read once per token group. Giving an attention call more query tokens is the lever, and it is a
-model-graph change in `build_attn`, not a kernel one.
+That layout looks like a lead and is not: one workgroup scans the visible KV for only 8 query tokens,
+so K/V is re-read once per token group, but those re-reads hit cache. Sizing the cm1 fold for all folded
+rows makes the tile double (`block_rows` 16 -> 32, `gqa_tok` 2 -> 4, workgroups halved), it engages, and
+it matches the CPU reference at the model's own dispatch -- and it is 5.5% *slower* at kv 8192 and flat
+at 32K/65K:
+
+    kv=8192   tall 153.4 / 153.4 / 153.3 us   short 146.5 / 145.4 / 145.3 us
+    kv=32768  tall 573.2 / 574.7 / 571.1      short 577.9 / 574.5 / 576.2
+    kv=65536  tall 1148 / 1185 / 1176         short 1167 / 1143 / 1157
+
+One dispatch touches 8.4 MB of K/V per KV head, so its 16.8 MB working set fits the 32 MB MALL and the
+extra token groups read cache; halving the workgroups then only costs parallelism. The untried route is
+the graph one -- raise the number of query tokens an attention call carries in `build_attn`, which
+changes `neq1` itself rather than the tile -- and nothing measured so far says it pays.
 
 A harness that submits once per measurement cannot price a small op: one submit costs 25-30 us here,
 which sits on a 4.7 MB read. The same `MUL_MAT_ID` reports 62-71 GB/s alone and 175-211 GB/s with
