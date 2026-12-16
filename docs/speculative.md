@@ -205,9 +205,17 @@ carries `blk.40.nextn.{eh_proj,enorm,hnorm,shared_head_norm}` but no `shared_hea
 `needs_raw_logits()` is false in exactly the case the graph requires (every output has a backend
 sampler), so the full-vocabulary host copy is skipped rather than reading past the reduced tensor.
 
+The head is what the list is for: `test-backend-ops perf -o MUL_MAT -p 248320` on Vulkan0 measures the full
+248320 x 2048 product at 1.87 ms per draft step for a Q6_K head and 2.41 ms for Q8_0, against 0.15 ms for
+4096 rows (`MUL_MAT_ID` with one 1-row expert per id, covered by `test-backend-ops -o MUL_MAT_ID`). With the
+draft step at about 5.8 ms, implied by the 94.3 t/s `--spec-draft-n-max 3` arm against the 59.7 t/s baseline,
+the head is roughly a third of every draft step. The list is clamped to at least 1024 rows.
+
 > The ranking and file parsing are covered by `test-speculative-shortlist`; the kernel and sampling path
 > had not been exercised on hardware when this was written, so start with a modest `N` and compare the
-> drafted tokens against `--spec-draft-shortlist-n 0` before relying on it.
+> drafted tokens against `--spec-draft-shortlist-n 0` before relying on it. A Q6_K or Q4_K head is
+> numerically sound in the 1-row form on both ROCm and Vulkan, but the gate still accepts Q8_0 only:
+> widening it needs the model path itself proven, not just the op.
 
 ### n-gram Cache (`ngram-cache`)
 
