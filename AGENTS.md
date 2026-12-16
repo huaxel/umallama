@@ -343,6 +343,20 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   buys 3 accepted tokens, and a draft pass costs ~5 ms whether or not it lands. So the depth optimum
   follows the drafter's *marginal* acceptance, not its mean, and a low-acceptance workload (prose,
   54%) is where depth hurts most.
+
+  That table is Qwen4 and it does not transfer to the model this box actually serves. Qwen3.6-35B-A3B-MTP
+  UD-Q4_K_M, same binary and flags, two interleaved rounds of 256 tokens per workload at temperature 0
+  (paired means):
+
+  | config | code | prose | math | mean |
+  |---|---:|---:|---:|---:|
+  | `n_max 3` (served) | 101.97 | 87.51 | 113.27 | **100.92** |
+  | `n_max 2` | 96.56 | 88.14 | 106.97 | 97.22 |
+
+  `n_max 3` wins 5.6% on code and 5.9% on math and ties prose, because acceptance here is much higher
+  (74.3 / 60.7 / 84.3% against Qwen4's ~54-65%). So the optimum follows marginal acceptance *for that
+  model* and has to be measured per model: do not move a preset from 3 to 2 on the strength of the
+  Qwen4 table, which would cost ~4% on this one.
 - **Draft depth changes the generated text; the row list usually does not.** At fixed depth the
   32768-row list reproduced the whole-head continuation exactly on the pytest prompt and on a
   2618-token prompt, but diverged by 2 characters on the code prompt at `n_max 3` - it caps which
