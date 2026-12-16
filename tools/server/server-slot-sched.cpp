@@ -10,7 +10,7 @@
 // server_prompt
 //
 
-server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min) const {
+server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_tokens, int32_t n_swa, llama_pos pos_min, bool recurrent) const {
     server_prompt_reuse res;
     res.n_past   = n_prefix;
     res.pos_next = tokens.pos_next(n_prefix);
@@ -22,7 +22,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    if (recurrent ? (has_new_tokens && pos_min == res.pos_next - 1) : (pos_min < pos_min_thold)) {
         return res;
     }
 
@@ -38,6 +38,10 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
             if (cur.pos_max > res.pos_next) {
                 return false;
             }
+            if (recurrent) {
+                return cur.n_tokens > 0 && cur.n_tokens <= n_prefix && cur.pos_max >= 0 &&
+                    cur.pos_max < pos_eval && tokens.pos_next(cur.n_tokens) == cur.pos_max + 1;
+            }
             return cur.pos_min < pos_min_thold || cur.pos_min == 0;
         }
     );
@@ -50,8 +54,13 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
     const auto & cur = **it;
 
-    res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
-    res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
+    if (recurrent) {
+        res.pos_next = cur.pos_max + 1;
+        res.n_past   = cur.n_tokens;
+    } else {
+        res.pos_next = std::min(res.pos_next, std::max(cur.pos_min + 1, cur.pos_max));
+        res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) cur.n_tokens);
+    }
     res.ckpt     = *it;
 
     return res;

@@ -4961,10 +4961,12 @@ private:
                                 const bool live_reuse = hybrid && has_new_tokens &&
                                     llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id) == pos_next - 1;
                                 auto reuse = live_reuse ? server_prompt_reuse{n_past, pos_next, nullptr} :
-                                    slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                    slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min, hybrid);
 
-                                // A hybrid snapshot cannot be replayed via a positional recount.
-                                if (hybrid && reuse.ckpt) {
+                                // Partial recurrent snapshots depend on the shared prefix in live attention memory.
+                                // Leave media boundaries and drafts that cannot trim arbitrary suffixes on the cold path.
+                                if (hybrid && reuse.ckpt && (slot.prompt.tokens.has_mtmd ||
+                                        (ctx_dft && ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_PART))) {
                                     reuse = {};
                                 }
                                 if (reuse.ckpt) {
