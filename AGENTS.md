@@ -417,18 +417,26 @@ Flash attention is a large share of prefill at depth, and a KV-cache-type swap c
 (`k_type_eff = GGML_TYPE_F16`), so both arms execute identical attention math. The row's printed
 GFLOPS is also unusable — it reports above this device's peak. Vary the op, not the storage type.
 
-Prefill attention scans the whole KV range regardless of causality. `flash_attn_base.glsl:208` sets
-`end_j = CEIL_DIV(min(KV, (split_k_index + 1) * p.split_kv), Bc)` from `split_kv`, not from the tile's
-own token position, so every workgroup reads and scores every KV block and the causal triangle is
-recovered only by multiplying with the mask. The block skip that would remove those blocks exists —
-`flash_attn_cm1.comp:249` reads a 2-bit-per-block descriptor and `continue`s on
-`MASK_OPT_ALL_NEG_INF` — but the host disables it for this model at `ggml-vulkan.cpp:11093`, and the
-comment there says why: "With GQA every tile reads the mask opt bits of row block 0, so that block has
-to hold all query rows", i.e. `flash_attn_base.glsl:196-203` sets `i = 0` in the `gqa_ratio > 1`
-branch, so `mo_offset = mo_stride * i` never advances past the first row block. Qwen4 is GQA 8:1, so
-prefill gets no block skip at all. Making `i` follow the workgroup's own row block is the fix, and it
-is also what would restore the triangular saving: at kv 8192 with 1024 query rows roughly half of the
-(q-block, kv-block) pairs are provably masked out.
+Prefill attention scans the whole mask width, but the fully-masked block skip is enabled, so cost
+tracks the visible blocks rather than the full range. Instrument the dispatch rather than reading the
+shader: the shader's `end_j` comes from `split_kv` (`flash_attn_base.glsl:208`), which looks
+unbounded, and the host guard at `ggml-vulkan.cpp:11093` looks unsatisfiable for GQA 8:1. Both readings
+are wrong here, and one log line settles it:
+
+    FA-PROBE: neq1=8 neq2=16 KV=12288 nem0=12288 nem1=8 gqa_ratio=8 gqa_tok=2 block_rows=16
+              block_cols=64 rowsplit=4 path=1 N=16 Tr=1 split_k=1 split_kv=12288
+              use_mask_opt=1 use_sparse=0 arch=4 HSK=256 HSV=256 wg=256
+
+`use_mask_opt=1`, so `flash_attn_cm1.comp:249` does skip `MASK_OPT_ALL_NEG_INF` blocks. The guard's
+`neq1 <= block_rows` holds because attention is invoked with **8 query tokens per call**, not the
+1024-token chunk: the chunk is laid out as `neq3 = 128` token groups, so `neq1` is 8, the GQA fold
+engages (`gqa_tok = block_rows / gqa_ratio = 2`) and `i = 0` in the GQA branch is correct. An earlier
+note here claimed prefill "never skips a block" and sized a ~9% item on it; that was inference from
+the guard's text without reading `neq1`, and it is withdrawn.
+
+That layout is itself the lead: one workgroup scans the visible KV for only 8 query tokens, so K/V is
+re-read once per token group. Giving an attention call more query tokens is the lever, and it is a
+model-graph change in `build_attn`, not a kernel one.
 
 A harness that submits once per measurement cannot price a small op: one submit costs 25-30 us here,
 which sits on a 4.7 MB read. The same `MUL_MAT_ID` reports 62-71 GB/s alone and 175-211 GB/s with
