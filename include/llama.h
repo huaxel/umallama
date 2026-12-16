@@ -1257,7 +1257,9 @@ extern "C" {
     // Compute the logits of this context only for the vocabulary rows `rows` (distinct token ids, n_rows of them); n_rows = 0 restores the whole vocabulary.
     // Only for outputs that are sampled on the backend (llama_set_sampler()): the samplers get the token ids as candidates, the raw logits are not available.
     // Returns false and logs the reason if the context does not support it or the list is not valid; the whole vocabulary is used then.
-    // Supported: the MTP draft context of qwen35moe with a Q8_0 output head on a single ROCm device.
+    // Supported: the MTP draft context of qwen35moe, one plain device with the output head on it, and a head of
+    // type Q8_0, Q6_K, Q4_K, F16, F32 or BF16 (the 1-row expert form of ggml_mul_mat_id, see
+    // logits_rows_form() in llama-context.cpp). The list takes 256 to n_vocab rows. See test-llama-archs --mtp-rows.
     LLAMA_API bool llama_set_logits_rows(struct llama_context * ctx, const llama_token * rows, int32_t n_rows);
 
     // The same for one sequence: an output of seq_id gets the rows of its own list. Needs a list of n_rows rows set with llama_set_logits_rows() first.

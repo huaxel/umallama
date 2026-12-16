@@ -315,6 +315,15 @@ set_tests_properties(test-llama-context PROPERTIES
     ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=1"
 )
 
+# the vocabulary row list of the MTP draft head (llama_set_logits_rows): the head is computed for part of the
+# vocabulary and the rows must carry the logits the whole head gives for the same token ids
+llama_test(
+    test-llama-archs
+    NAME test-mtp-rows
+    LABEL "main behavior backend"
+    ARGS --mtp-rows
+)
+
 llama_build(test-fusion.cpp)
 
 # UmaLLama regression: "Invalid input batch during second turn" (issue #8)
