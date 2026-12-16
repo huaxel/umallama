@@ -313,11 +313,43 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   the whole head, while a narrow list loses more acceptance than the read saves and ends up slower
   than no list at all. Both graphs of a model must honour the list (`build_output_head`), because a
   graph that keeps the whole head while the sampler indexes list entries silently mismaps logits.
+- **An MTP step costs about 85% of its bytes at the rate plain decode achieves, so there is no host
+  pot to reclaim.** Measured on the same prompt and binary: no-draft decode is 19.53 ms/token over
+  3.25 GB = 166 GB/s; a step at `n_max 2` is 36.7 ms over ~5.2 GB (2020+40 MB dense, ~1750 MB of
+  3-column expert gather, 417 MB head, plus 2 draft passes of ~474 MB each) = 141 GB/s. The 4-5 ms
+  residual per step is ~1.7 ms per emitted token, not the ~16 ms an earlier note extrapolated from
+  subtracting a byte floor from a single unlabelled 44 ms measurement. Host-side graph building,
+  submission and sampling are therefore worth at most ~9%, and the lever that is actually left is
+  bytes per *emitted* token: confirm by the two config gains (depth 2 and the row list) moving
+  throughput by 5-13% each while changing no kernel.
 - **The optimum draft depth does not move with cheaper drafts, and the packed width is why.** With the
   32768-row list, `n_max` 2/3/4/6 gives 59.8 / 76.5 / 69.9 / 63.8 t/s at 153/151/153/162 accepted, so
   deeper drafting loses throughput even though each draft is now cheap: verify at `n_max 4` is five
   columns against the four the MoE vec path packs (`temp[NUM_COLS][NUM_ROWS]`), and `n_max 6` pays for
-  two more passes to gain nine tokens. `n_max 3`, the served value, is also the best one.
+  two more passes to gain nine tokens.
+
+  That depth result was prompt-specific, and three prompt types reverse the served value. Same file
+  and binary, 200 tokens each at temperature 0 (code / prose / math, mean):
+
+  | config | code | prose | math | mean |
+  |---|---:|---:|---:|---:|
+  | `n_max 2` | 75.6 | 57.7 | 75.8 | **69.7** |
+  | `n_max 2` + 32768-row list | 84.7 | 65.3 | 85.8 | **78.6** |
+  | `n_max 3` | 65.6 | 59.0 | 70.7 | 65.1 |
+  | `n_max 3` + 32768-row list | 78.2 | 63.7 | 81.9 | 74.6 |
+
+  `n_max 2` wins on every prompt except prose without the list (-1.3 t/s), by 5-7% on the mean.
+  The reason is visible in acceptance: at `n_max 3` the third draft is proposed 47 more times and
+  buys 3 accepted tokens, and a draft pass costs ~5 ms whether or not it lands. So the depth optimum
+  follows the drafter's *marginal* acceptance, not its mean, and a low-acceptance workload (prose,
+  54%) is where depth hurts most.
+- **Draft depth changes the generated text; the row list usually does not.** At fixed depth the
+  32768-row list reproduced the whole-head continuation exactly on the pytest prompt and on a
+  2618-token prompt, but diverged by 2 characters on the code prompt at `n_max 3` - it caps which
+  tokens the sampler can select, so exactness holds only while the argmax stays inside the list.
+  Depth differs by construction: verifying 3 columns instead of 4 changes the matmul shapes, so the
+  same prompt gives 663 characters at `n_max 2` against 671 at `n_max 3`, both valid greedy
+  continuations. Treat both as numerics-level changes, not behaviour-preserving ones.
 - **The list holds at depth.** 2618-token prompt, 128 tokens out: whole head 75.5 t/s against 87.4
   with the 32768-row list, drafts 116/88 and generated text identical in both, prefill unchanged
   (1194.9 against 1211.3).
@@ -409,6 +441,17 @@ That check is now enforced rather than remembered: `ggml-vulkan/CMakeLists.txt` 
 never probed, or if a `feature-tests/*.comp` probe source is missing (which used to be reported as
 *supported*). Re-taking upstream's CMakeLists.txt wholesale therefore stops the build instead of
 costing 14% of prefill with a green test suite.
+
+A server request cannot change the speculation that its process was launched with. Sending
+`{"speculative.type":"none"}` or a different `speculative.n_max` in a `/completion` body still ran
+`--spec-type draft-mtp` from the command line: the "no draft" and "`n_max 3`" arms both reported 188
+drafts and 119 accepted, to the token. Vary speculation with a flag and a fresh load, never per
+request.
+
+`gpu_busy_percent` reads 100 whenever the queue is non-empty, so it cannot measure idle time. Sampled
+at 50 Hz across both a no-draft generation and an MTP generation on an otherwise idle box it returned
+100.0 for every sample, in both arms. It answers "was the GPU ever busy", not "how busy", and the
+step decomposition has to come from wall clock and bytes instead.
 
 Pin the sampler before using text as an oracle. `llama-cli` samples by default, so two runs of one
 binary differ; with `--temp 0` the same binary is bit-identical across runs.
