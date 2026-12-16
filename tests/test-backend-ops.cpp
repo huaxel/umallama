@@ -5695,20 +5695,29 @@ struct test_ssm_conv : public test_case {
     const std::array<int64_t, 4> ne_a;
     const std::array<int64_t, 4> ne_b;
     const bool non_cont;
+    // the window arrives channels first and is read through its transposed view, so the conv taps
+    // are nb[0] apart instead of adjacent (build_conv_state_replay does exactly this)
+    const bool strided;
 
     std::string vars() override {
-        return VARS_TO_STR4(type, ne_a, ne_b, non_cont);
+        return VARS_TO_STR5(type, ne_a, ne_b, non_cont, strided);
     }
 
     test_ssm_conv(ggml_type type = GGML_TYPE_F32,
             std::array<int64_t, 4> ne_a = {10, 10, 10, 1},
             std::array<int64_t, 4> ne_b = {3, 3, 1, 1},
-            bool non_cont = false)
-        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont) {}
+            bool non_cont = false,
+            bool strided = false)
+        : type(type), ne_a(ne_a), ne_b(ne_b), non_cont(non_cont), strided(strided) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * a;
-        if (non_cont) {
+        if (strided) {
+            GGML_ASSERT(ne_a[2] == 1 && ne_a[3] == 1);
+            ggml_tensor * a_cols = ggml_new_tensor_2d(ctx, type, ne_a[1], ne_a[0]);
+            ggml_set_name(a_cols, "a_cols");
+            a = ggml_transpose(ctx, a_cols);
+        } else if (non_cont) {
             ggml_tensor * a_full = ggml_new_tensor_4d(ctx, type, ne_a[0], ne_a[1], 2 * ne_a[2], ne_a[3]);
             a = ggml_view_3d(ctx, a_full, ne_a[0], ne_a[1], ne_a[2], a_full->nb[1], 2 * a_full->nb[2], a_full->nb[2]);
         } else {
@@ -15198,6 +15207,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
             // long token (n_t > 32, exercises the long_token kernel path)
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}));
+            // channels-first window read through its transposed view: the taps are nb[0] apart
+            test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 1, 1}, {d_conv, d_inner, 1, 1}, false, true));
             test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {d_conv - 1 + 64, d_inner, 4, 1}, {d_conv, d_inner, 1, 1}));
         }
     }
@@ -18807,6 +18818,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {937, 8192, 1, 1}, {4, 8192, 1, 1})); // prefill
     test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1})); // generate
+    // the replay path hands the conv a channels-first window through its transposed view, so the taps are nb[0] apart
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {1027, 8192, 1, 1}, {4, 8192, 1, 1}, false, true)); // Qwen4 prefill
+    test_cases.emplace_back(new test_ssm_conv(GGML_TYPE_F32, {94,   512, 1, 1}, {4,  512, 1, 1}, false, true)); // odd tile edge
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));  // generate
     test_cases.emplace_back(new test_ssm_scan(GGML_TYPE_F32, 96, 64, 128, 8, 512, 1)); // Nemotron-3-Puzzle prefill
