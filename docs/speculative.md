@@ -177,6 +177,36 @@ See:
 
 - #30506
 
+### MTP draft shortlist (`--spec-draft-shortlist`)
+
+The MTP head normally scores the whole vocabulary on every draft step. With `--spec-draft-shortlist FNAME`
+plus `--spec-draft-shortlist-n N`, the head is asked for `N` vocabulary rows only, listed per sequence, so
+the matmul runs over `N` rows instead of the full output matrix:
+
+```bash
+# with a llama-server for the same model already running (it only uses /tokenize)
+python scripts/spec-draft-shortlist.py --url http://127.0.0.1:8080 --out ids.txt corpus/*.txt
+
+llama-server -m Qwen3.6-35B-A3B-MTP.gguf --spec-type draft-mtp \
+    --spec-draft-n-max 3 --spec-draft-shortlist ids.txt --spec-draft-shortlist-n 1024
+```
+
+The script tokenizes the given text files and writes the token ids that occur, most frequent first. Each
+sequence's list is built as: the marker tokens, the tokens that sequence has already seen (most recent
+first), then the file order, which is what supplies rows for tokens the sequence has not seen yet.
+`llama_set_logits_rows_seq()` returns false and the reason when a context cannot take a list, and the
+server then drafts with the whole head rather than failing.
+
+The row list is accepted only by the MTP head of `qwen35moe` on one ROCm device with a **Q8_0** output
+head, with a backend sampler for every draft output, and with no LoRA, draft-vocabulary mapping, tensor
+overrides or `--cpu-moe`. The reduced logits are safe for the other paths because `needs_raw_logits()`
+is false in exactly the case the graph requires (every output has a backend sampler), so the
+full-vocabulary host copy is skipped rather than reading past the reduced tensor.
+
+> The ranking and file parsing are covered by `test-speculative-shortlist`; the kernel and sampling path
+> had not been exercised on hardware when this was written, so start with a modest `N` and compare the
+> drafted tokens against `--spec-draft-shortlist-n 0` before relying on it.
+
 ### n-gram Cache (`ngram-cache`)
 
 An n-gram is a sequence of n tokens. The n-gram cache implementation maintains statistics about short n-gram sequences.
