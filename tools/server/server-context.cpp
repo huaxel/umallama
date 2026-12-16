@@ -447,13 +447,15 @@ struct server_slot {
             return false;
         }
 
+        common_speculative_get_state(spec, id, cur->data.spec);
+
         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
 
         return true;
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, spec, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
         }
@@ -465,6 +467,7 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
+        common_speculative_reset(spec, id);
 
         prompt.clear();
     }
@@ -478,6 +481,9 @@ struct server_slot {
     common_sampler_ptr smpl;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
+
+    // tokens that the grammar forced, not decoded yet: they go into the batch in front of the sampled token
+    llama_tokens forced;
 
     // for TTS models, this is the embd generated from prev step, decode this to generate next hidden state
     // corresponding to one token position (size = n_embd)
@@ -525,6 +531,7 @@ struct server_slot {
         }
         generated_tokens.clear();
         generated_token_probs.clear();
+        forced.clear();
         json_schema = json();
 
         task_prev = std::move(task);
@@ -720,6 +727,14 @@ struct server_slot {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
                 }
             } else {
+                // the forced tokens need no logits
+                for (const llama_token token : forced) {
+                    add_ok &= batch.add(id, token, prompt.tokens.pos_next(), false, false);
+                    prompt.tokens.push_back(token);
+                }
+                forced.clear();
+
+                i_batch = batch.size();
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
             }
 
@@ -946,8 +961,17 @@ struct server_slot {
     void copy_prompt_to(server_slot & other) const {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_to(other);
 
         other.prompt = prompt.clone();
+    }
+
+    void copy_spec_to(server_slot & other) const {
+        std::vector<uint8_t> data;
+        common_speculative_reset(spec, other.id);
+        if (common_speculative_get_state(spec, id, data)) {
+            common_speculative_set_state(spec, other.id, data);
+        }
     }
 
     void copy_state_to(server_slot & other) const {
@@ -955,6 +979,7 @@ struct server_slot {
 
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
+        copy_spec_to(other);
 
         other.i_batch = i_batch;
 
@@ -1218,6 +1243,10 @@ private:
 
     std::unique_ptr<server_prompt_cache> prompt_cache;
 
+    // free buffers of the context checkpoints of all slots
+    common_state_pool_ptr ckpt_pool_tgt;
+    common_state_pool_ptr ckpt_pool_dft;
+
     // SSD-backed KV cache
     std::unique_ptr<llama::server_context_ssd_manager> ssd_page_manager;
 
@@ -1253,6 +1282,16 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        // the checkpoints that still exist give their buffers back to a pool that is freed with the last of them
+        if (ckpt_pool_tgt) {
+            ckpt_pool_tgt->clear();
+        }
+        if (ckpt_pool_dft) {
+            ckpt_pool_dft->clear();
+        }
+        ckpt_pool_tgt.reset();
+        ckpt_pool_dft.reset();
+
         spec.reset();
         spec_init.reset();
 
@@ -1643,6 +1682,14 @@ private:
         if (!spec && params_base.speculative.has_synth()) {
             SRV_ERR("%s", "synthetic acceptance requires an initialized speculative decoding context\n");
             return false;
+        }
+
+        // a request drops the checkpoints that its prompt does not share and makes up to about 6 new ones
+        ckpt_pool_tgt.reset();
+        ckpt_pool_dft.reset();
+        if (params_base.n_ctx_checkpoints > 0) {
+            ckpt_pool_tgt = std::make_shared<common_state_pool>(8);
+            ckpt_pool_dft = std::make_shared<common_state_pool>(8);
         }
 
         for (int i = 0; i < params_base.n_parallel; i++) {
@@ -2374,7 +2421,7 @@ private:
         }
 
         // if context shifting is disabled, make sure that we don't run out of context
-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
+        if (!params_base.ctx_shift && slot.prompt.n_tokens() + (int32_t) slot.forced.size() + 1 >= slot.n_ctx) {
             slot.truncated      = true;
             slot.stop           = STOP_TYPE_LIMIT_CONTEXT;
             slot.has_next_token = false;
@@ -2961,7 +3008,7 @@ private:
 
         // Prompt cache entries now share immutable checkpoint objects. Do not
         // recycle a checkpoint in place: cached prompts may still reference it.
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = common_prompt_checkpoint_init(ckpt_pool_tgt, ckpt_pool_dft);
         auto & cur = *ckpt;
         cur.id_task = slot.task->id;
 
@@ -3053,7 +3100,7 @@ private:
             }
 
             if (strip_ok) {
-                cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_tgt.get());
 
                 // SSD store serializes the stripped live state (not the
                 // restored full state below), so it must run before undo.
@@ -3102,7 +3149,7 @@ private:
                     mem_dft, slot.id, (llama_pos)prompt_n_tokens, -1);
             }
 
-            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_dft.get());
 
             if (!full_state.empty()) {
                 llama_state_seq_set_data_ext(ctx_dft, full_state.data(),
@@ -3178,7 +3225,7 @@ private:
             }
         }
 
-        auto ckpt = std::make_shared<common_prompt_checkpoint>();
+        auto ckpt = common_prompt_checkpoint_init(ckpt_pool_tgt, ckpt_pool_dft);
         auto & cur = *ckpt;
 
         cur.id_task = id_task;
@@ -3188,8 +3235,8 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_tgt.get());
+        cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool_dft.get());
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
 
@@ -3402,6 +3449,7 @@ private:
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
+        common_speculative_reset(spec.get(), slot.id);
         std::ifstream ifs(filepath, std::ios::binary | std::ios::ate);
         const size_t file_size = ifs ? (size_t) ifs.tellg() : 0;
         if (!ifs || file_size < offset || !ifs.seekg(offset)) {
@@ -4722,8 +4770,11 @@ private:
 
                                     // Restore speculative impl state (pending_h for MTP)
                                     // so the first draft after cold-start is consistent.
-                                    if (spec && !ssd_spec_data.empty()) {
-                                        common_speculative_set_state(spec.get(), slot.id, ssd_spec_data);
+                                    if (spec) {
+                                        common_speculative_reset(spec.get(), slot.id);
+                                        if (!ssd_spec_data.empty()) {
+                                            common_speculative_set_state(spec.get(), slot.id, ssd_spec_data);
+                                        }
                                     }
 
                                     // Flag that SSD cache restored this slot.
@@ -4982,7 +5033,8 @@ private:
                                         SLT_WRN(slot, "%s", "failed to load context checkpoint restored from a slot file\n");
                                         reuse = {};
                                     } else {
-                                        // restore the draft's speculative state
+                                        // restore the draft's speculative state, a checkpoint without it gives a zero row
+                                        common_speculative_reset(spec.get(), slot.id);
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
@@ -5260,8 +5312,9 @@ private:
                             batch.set_output(batch.size() - slot.task->n_tokens() + pos, true);
                         }
 
-                        slot.stats.n_gen = 0;
-                        slot.i_batch     = batch.size() - 1;
+                        slot.stats.n_gen        = 0;
+                        slot.stats.n_gen_forced = 0;
+                        slot.i_batch            = batch.size() - 1;
 
                         slot.init_sampler();
                     } else {
@@ -5502,6 +5555,42 @@ private:
         return true;
     }
 
+    // max number of tokens that the grammar can force in one step of this slot, 0 if the slot must sample every token
+    int32_t get_n_forced_max(const server_slot & slot) const {
+        if (params_base.n_grammar_forced <= 0 || slot.can_speculate() || slot.audio_stream || !slot.inp_embd.empty()) {
+            return 0;
+        }
+
+        // a forced token has no logits
+        if (slot.task->params.sampling.n_probs > 0) {
+            return 0;
+        }
+
+        // every slot can add its forced tokens and its sampled token to the same batch
+        const int32_t n_batch_slot = (int32_t) llama_n_batch(ctx_tgt) / std::max(1, (int32_t) slots.size()) - 1;
+
+        // as for a draft, leave space for 1 extra token to allow context shifts
+        const int32_t n_ctx_left = slot.n_ctx - slot.prompt.n_tokens() - 2;
+
+        return std::max(0, std::min({ params_base.n_grammar_forced, n_batch_slot, n_ctx_left }));
+    }
+
+    // accept the tokens that the grammar forces after the tokens accepted so far
+    llama_tokens accept_forced_tokens(server_slot & slot, int32_t n_max) {
+        llama_tokens ids;
+        try {
+            ids = common_sampler_forced(slot.smpl.get(), vocab, n_max);
+        } catch (const std::exception & e) {
+            // the sampler state is not changed, the slot samples this step
+            SLT_WRN(slot, "failed to get the forced tokens: %s\n", e.what());
+            ids.clear();
+        }
+        for (const llama_token id : ids) {
+            common_sampler_accept(slot.smpl.get(), id, true);
+        }
+        return ids;
+    }
+
     void post_decode(int32_t n_batch_tokens, int32_t off) {
         // for checking if a given batch index is inside the current sub-batch
         auto is_inside_view = [&](int32_t idx) {
@@ -5585,49 +5674,78 @@ private:
             // shifted according to the current sub-batch
             const int tok_idx = slot.i_batch - off;
 
-            llama_token id;
-            {
-                scoped_timer timer(t_sampl, n_sampl);
-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+            // the tokens of this step: the first one is sampled unless the grammar forces it, the grammar forces the others
+            llama_tokens ids;
+
+            const int32_t n_forced_max = get_n_forced_max(slot);
+            if (n_forced_max > 0) {
+                ids = accept_forced_tokens(slot, n_forced_max);
+                if (!ids.empty()) {
+                    // the logits of this step are not read, the time measurement below needs the synchronization
+                    llama_synchronize(slot.ctx_tgt);
+                }
+            }
+
+            if (ids.empty()) {
+                llama_token id;
+                {
+                    scoped_timer timer(t_sampl, n_sampl);
+                    id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+                }
+
+                common_sampler_accept(slot.smpl.get(), id, true);
+                ids.push_back(id);
+
+                if (n_forced_max > 0 && !llama_vocab_is_eog(vocab, id)) {
+                    const llama_tokens forced = accept_forced_tokens(slot, n_forced_max);
+                    ids.insert(ids.end(), forced.begin(), forced.end());
+                }
             }
 
             slot.i_batch = -1;
 
-            common_sampler_accept(slot.smpl.get(), id, true);
-
             // here we have synchronized the llama_context (due to the sampling above), so we can do time measurement
             const int64_t t_now = ggml_time_us();
 
-            slot.stats.n_gen += 1;
-
-            if (slot.stats.n_gen == 1) {
-                slot.stats.update_prompt_last();
-                slot.t_print_last = t_now;
-                slot.n_gen_last = 0;
-            }
-
-            slot.stats.update_gen_last();
-
-            completion_token_output result;
-            result.tok          = id;
-            result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
-            result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
-
-            if (slot.task->params.sampling.n_probs > 0) {
-                populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
-            }
-
-            if (!process_token(result, slot)) {
-                // release slot because of stop condition
-                if (slot.deferred_final_checkpoint) {
-                    slot.deferred_final_checkpoint = false;
-                    deferred_create_final_checkpoint(slot);
+            for (size_t i = 0; i < ids.size(); i++) {
+                slot.stats.n_gen += 1;
+                if (i > 0) {
+                    slot.stats.n_gen_forced += 1;
                 }
-                slot.print_timings();
-                send_final_response(slot);
-                slot.release();
 
-                return;
+                if (slot.stats.n_gen == 1) {
+                    slot.stats.update_prompt_last();
+                    slot.t_print_last = t_now;
+                    slot.n_gen_last = 0;
+                }
+
+                slot.stats.update_gen_last();
+
+                completion_token_output result;
+                result.tok          = ids[i];
+                result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                result.prob         = 1.0f; // TODO: set it here instead of doing inside populate_token_probs
+
+                if (slot.task->params.sampling.n_probs > 0) {
+                    populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
+                }
+
+                if (!process_token(result, slot)) {
+                    // release slot because of stop condition
+                    if (slot.deferred_final_checkpoint) {
+                        slot.deferred_final_checkpoint = false;
+                        deferred_create_final_checkpoint(slot);
+                    }
+                    slot.print_timings();
+                    send_final_response(slot);
+                    slot.release();
+
+                    return;
+                }
+
+                if (i + 1 < ids.size()) {
+                    slot.forced.push_back(ids[i]);
+                }
             }
 
             // Defer final checkpoint after first token is sent.

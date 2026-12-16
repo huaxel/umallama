@@ -778,6 +778,9 @@ static void common_params_apply_system_config(common_params & params, llama_exam
         LOG_INF("using config file: %s\n", path.string().c_str());
         common_preset global;
         common_presets presets = ctx.load_from_ini(path, global);
+        if (!global.profiles.empty() || (presets.count(COMMON_PRESET_DEFAULT_NAME) && !presets.at(COMMON_PRESET_DEFAULT_NAME).profiles.empty())) {
+            LOG_WRN("%s: profile options ('<profile>.<key>') only apply to router presets, ignored here\n", path.string().c_str());
+        }
         global.apply_to_params(params);
         auto it = presets.find(COMMON_PRESET_DEFAULT_NAME);
         if (it != presets.end()) {
@@ -4127,6 +4130,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--grammar-forced-max"}, "N",
+        string_format("max number of tokens per step that the server takes from the grammar without sampling, when the grammar forces the text that follows; they are the tokens of the tokenizer for this text and are decoded in one batch with the next sampled token, so the logits after them can differ from the ones of one-token steps (default: %d, 0 = disabled)", params.n_grammar_forced),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value: cannot be negative");
+            }
+            params.n_grammar_forced = value;
+        }
+    ).set_env("LLAMA_ARG_GRAMMAR_FORCED_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--lora-init-without-apply"},
         string_format("load LoRA adapters without applying them (apply later via POST /lora-adapters) (default: %s)", params.lora_init_without_apply ? "enabled" : "disabled"),
         [](common_params & params) {
@@ -4560,6 +4573,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SAMPLING"));
+    add_opt(common_arg(
+        {"--spec-draft-shortlist"}, "FNAME",
+        "draft-mtp: file with token ids, most frequent first, one per line; with --spec-draft-shortlist-n the draft head "
+        "computes logits only for the control tokens, the tokens of the sequence of the draft (the most recent ones when they do not all fit) "
+        "and the first tokens of this file (default: unused)",
+        [](common_params & params, const std::string & value) {
+            params.speculative.draft.shortlist = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SHORTLIST"));
+    add_opt(common_arg(
+        {"--spec-draft-shortlist-n"}, "N",
+        string_format("draft-mtp: number of vocabulary rows the draft head computes logits for, 1024 or more (a smaller value is "
+                      "raised to 1024); needs --spec-draft-shortlist and backend sampling of the draft; only for the Q8_0 output head "
+                      "of qwen35moe on a ROCm device, in any other case and in graphs that cannot use the list the whole head is "
+                      "computed and a warning says why (default: %d, 0 = all rows)", params.speculative.draft.shortlist_n),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.speculative.draft.shortlist_n = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_SHORTLIST_N"));
     add_opt(common_arg(
         {"--spec-draft-device", "-devd", "--device-draft"}, "<dev1,dev2,..>",
         "comma-separated list of devices to use for offloading the draft model (none = don't offload)\n"
@@ -5125,6 +5160,18 @@ void common_params_add_preset_options(std::vector<common_arg> & args) {
         "in server router mode, hide a cached model from the model list when this preset resolves to the same model file",
         [](common_params &, const std::string &) { /* unused */ }
     ).set_env(COMMON_ARG_PRESET_DEDUP_CACHE_MODELS).set_preset_only());
+
+    args.push_back(common_arg(
+        {"env"}, "NAME=VALUE ...",
+        "in server router mode, set environment variables of the model instance (space-separated NAME=VALUE pairs)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_ENV).set_preset_only());
+
+    args.push_back(common_arg(
+        {"profile"}, "NAME,...",
+        "in server router mode, turn on the options written '<NAME>.<key> = value' in the preset file (comma-separated names, later wins; none = off)",
+        [](common_params &, const std::string &) { /* unused */ }
+    ).set_env(COMMON_ARG_PRESET_PROFILE).set_preset_only());
 
     // args.push_back(common_arg(
     //     {"pin"},

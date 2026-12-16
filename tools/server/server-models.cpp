@@ -613,6 +613,36 @@ static json cached_sidecars(const std::string & hf_repo) {
 }
 
 // replace any inherited value of `key` in a child environment
+// the env preset key: NAME=VALUE pairs separated by spaces
+// errors name the variable but never show a value, it can be a secret
+static std::vector<std::pair<std::string, std::string>> parse_preset_env(const std::string & model, const common_preset & preset) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::string val;
+    if (!preset.get_option(COMMON_ARG_PRESET_ENV, val)) {
+        return out;
+    }
+    std::istringstream ss(val);
+    std::string item;
+    while (ss >> item) {
+        const size_t eq = item.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            throw std::invalid_argument(string_format("model '%s': env entry %zu is not NAME=VALUE (a value cannot contain spaces)",
+                model.c_str(), out.size() + 1));
+        }
+        const std::string name = item.substr(0, eq);
+        const bool valid = !std::isdigit((unsigned char) name[0]) &&
+            std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; });
+        if (!valid) {
+            throw std::invalid_argument(string_format("model '%s': env name '%s' is not valid", model.c_str(), name.c_str()));
+        }
+        if (name == SERVER_ENV_ROUTER_PORT || name == SERVER_ENV_CHILD_ROLE) {
+            throw std::invalid_argument(string_format("model '%s': env cannot set %s, the router sets it", model.c_str(), name.c_str()));
+        }
+        out.emplace_back(name, item.substr(eq + 1));
+    }
+    return out;
+}
+
 static void set_child_env(std::vector<std::string> & env, const std::string & key, const std::string & value) {
     env.erase(std::remove_if(env.begin(), env.end(), [&](const std::string & e) {
         return e.rfind(key + "=", 0) == 0;
@@ -825,6 +855,44 @@ void server_models::load_models() {
         source_map[name] = SERVER_MODEL_SOURCE_PRESET;
     }
 
+    // profiles: "profile = NAME" ([*] for all models, or per model) turns on the "NAME.<key>" options of the preset,
+    // before the router CLI overlay; a listed profile that no preset defines is an error (a typo would else go unnoticed)
+    {
+        std::set<std::string> defined;
+        for (const auto & [name, preset] : final_presets) {
+            for (const auto & [profile, opts] : preset.profiles) {
+                if (!opts.empty()) {
+                    defined.insert(profile);
+                }
+            }
+        }
+        for (auto & [name, preset] : final_presets) {
+            unset_reserved_args(preset, false); // update_args() drops them anyway, here before a profile value reaches the log
+            const auto active = preset.active_profiles();
+            for (const auto & profile : active) {
+                if (!defined.count(profile)) {
+                    throw std::invalid_argument(string_format("model '%s': profile '%s' is on, but no preset has an option '%s.<key>'",
+                        name.c_str(), profile.c_str(), profile.c_str()));
+                }
+            }
+            std::vector<std::string> log;
+            preset.apply_profiles(log, &base_preset);
+            for (const auto & line : log) {
+                SRV_INF("model %s: %s\n", name.c_str(), line.c_str());
+            }
+            for (const auto & [profile, opts] : preset.profiles) {
+                if (!opts.empty() && std::find(active.begin(), active.end(), profile) == active.end()) {
+                    SRV_INF("model %s: profile %s off (%zu options)\n", name.c_str(), profile.c_str(), opts.size());
+                }
+            }
+        }
+    }
+
+    // a bad env key stops here, before any model changes
+    for (const auto & [name, preset] : final_presets) {
+        parse_preset_env(name, preset);
+    }
+
     // overlay router's own CLI args on top of every model preset so that
     // e.g. `llama-server --temp 0` is honoured by all child processes.
     //
@@ -948,6 +1016,9 @@ void server_models::load_models() {
         p.unset_option("LLAMA_ARG_PORT");
         p.unset_option("LLAMA_ARG_ALIAS");
         p.unset_option("LLAMA_ARG_LOG_COLORS");
+        // the profile key itself starts nothing: the options it turns on are compared (a switch in [*] keeps the
+        // models without options of the profile running)
+        p.unset_option(COMMON_ARG_PRESET_PROFILE);
         return p.options;
     };
 
@@ -1036,6 +1107,20 @@ void server_models::load_models() {
             }
             return true;
         });
+
+        // a model that keeps running (same options) still shows the new profile key and profile options in the listing
+        for (auto & [name, inst] : mapping) {
+            if (!inst.meta.is_running()) continue;
+            auto it = final_presets.find(name);
+            if (it == final_presets.end()) continue;
+            std::string val;
+            if (it->second.get_option(COMMON_ARG_PRESET_PROFILE, val)) {
+                inst.meta.preset.set_option(ctx_preset, COMMON_ARG_PRESET_PROFILE, val);
+            } else {
+                inst.meta.preset.unset_option(COMMON_ARG_PRESET_PROFILE);
+            }
+            inst.meta.preset.profiles = it->second.profiles;
+        }
 
         // erase models no longer in any source
         for (auto it = mapping.begin(); it != mapping.end(); ) {
@@ -1324,6 +1409,14 @@ void server_models::load(const std::string & name, const load_options & opts) {
 
         std::vector<std::string> child_args = inst.meta.args; // copy
         std::vector<std::string> child_env  = base_env; // copy
+        std::string env_names;
+        for (const auto & [name, value] : parse_preset_env(inst.meta.name, inst.meta.preset)) {
+            set_child_env(child_env, name, value);
+            env_names += " " + name;
+        }
+        if (!env_names.empty()) {
+            SRV_INF("model %s: env sets%s\n", inst.meta.name.c_str(), env_names.c_str());
+        }
         for (const auto & kv : inst.meta.spawn_env) {
             const size_t eq = kv.find('=');
             set_child_env(child_env, kv.substr(0, eq), eq == std::string::npos ? "" : kv.substr(eq + 1));

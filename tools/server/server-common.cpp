@@ -169,6 +169,10 @@ json server_slot_stats::to_json() const {
         base["draft_n_accepted"] = n_draft_accepted;
     }
 
+    if (n_gen_forced > 0) {
+        base["forced_n"] = n_gen_forced;
+    }
+
     return base;
 }
 
@@ -1736,7 +1740,24 @@ json oaicompat_chat_params_parse(
     common_chat_session_params session_params;
     session_params.echo = json_value(body, "echo", false);
     session_params.media_marker = media_marker;
-    out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    try {
+        out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
+    } catch (const std::exception & e) {
+        // Some templates accept interleaved instructions. Only classify an actual template rejection.
+        if (string_ends_with(e.what(), "\nError: Jinja Exception: System message must be at the beginning.")) {
+            bool seen_turn = false;
+            for (const auto & msg : inputs.messages) {
+                if (msg.role == "system" || msg.role == "developer") {
+                    if (seen_turn) {
+                        throw std::invalid_argument("Unexpected role \"" + msg.role + "\" as an input message role after the initial instructions. This chat template requires system and developer messages at the beginning.");
+                    }
+                } else {
+                    seen_turn = true;
+                }
+            }
+        }
+        throw;
+    }
 
     llama_params["prompt"] = out_session.prompt().str();
 
