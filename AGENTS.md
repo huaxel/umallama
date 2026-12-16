@@ -374,6 +374,18 @@ against the CPU reference and passes with the fusion disabled, so a green oracle
 whether the fused path ran; read the perf row or the fusion's own log. The same trap made an
 "identical answers at 40 tokens" result vacuous, because at that size the fusion never engaged.
 
+A merge can disable a feature without touching its code. The 222-commit upstream sync took
+upstream's newer `ggml-vulkan/CMakeLists.txt` wholesale, which dropped the fork's
+`test_shader_extension_support()` block, the define propagation in
+`vulkan-shaders/CMakeLists.txt`, and `vulkan-shaders/feature-tests/`. Nothing defined
+`GGML_VULKAN_*_GLSLC_SUPPORT` afterwards, so every block guarded on it compiled out — the whole
+cooperative-matrix shader family, the RDNA3 fragment-layout probe, and the two MoE fusions that
+depend on it. Nothing failed to build and no test went red: the guarded code simply vanished, and
+prefill fell from 1631 to 1402 tok/s (-14%) on Qwen4-35B-A3B UD-Q4_K_XL at `-ub 1024 -fa 1`.
+Compare the *symbol set* after a big merge, not just the tests: `grep -o 'mul_mm_id_glu_[a-z0-9_]*_len'
+build/*/ggml/src/ggml-vulkan/ggml-vulkan-shaders.hpp` was empty and the pre-merge build had 24 of
+them. Restoring the detection put prefill at 1655 tok/s, 1.5% above the pre-merge tree.
+
 Pin the sampler before using text as an oracle. `llama-cli` samples by default, so two runs of one
 binary differ; with `--temp 0` the same binary is bit-identical across runs.
 
