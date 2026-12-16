@@ -380,6 +380,14 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   60.7 / 84.3%) — i.e. it pays through the 540 MB head read it removes, not through better drafting.
   Text drifted on prose here (1184 characters against 1093) and held on math, so on this model the
   exactness claim is depth-independent but not prompt-independent.
+- **Where that trade flips.** Serving umallama instead of the pinned halo-box release costs prefill
+  (0.73x) and gains decode once the list is on (0.974 x 1.14 = 1.11x). Total generation time is
+  `P/0.73 + D/1.11` against `P/1 + D/1` for a workload with `P` prompt and `D` output tokens, so
+  umallama only wins when `P/D < 0.27` - long outputs against a short or cache-reused prompt. A chat
+  turn that sends a long document and gets 300 tokens back belongs to halo-box; a code generation that
+  emits thousands of tokens behind a cached prefix belongs to umallama plus the list. That is
+  arithmetic on two measured ratios, not a measurement of a workload, so treat the 0.27 as the
+  break-even to test against real traffic rather than a fixed rule.
 - **The ranking file is worth ~3 points of the ~17, and 16k rows already carries nearly all of it.**
   Same pytest task: whole head 66.4 t/s; 32768 rows ranked on a Python repo (`strata`) 78.2; the same
   width ranked on C++ (`umallama`) 76.3; and 16384 rows of the Python list 78.2 as well. The reason is
