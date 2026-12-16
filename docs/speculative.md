@@ -199,9 +199,11 @@ server then drafts with the whole head rather than failing.
 
 The row list is accepted only by the MTP head of `qwen35moe` on one ROCm device with a **Q8_0** output
 head, with a backend sampler for every draft output, and with no LoRA, draft-vocabulary mapping, tensor
-overrides or `--cpu-moe`. The reduced logits are safe for the other paths because `needs_raw_logits()`
-is false in exactly the case the graph requires (every output has a backend sampler), so the
-full-vocabulary host copy is skipped rather than reading past the reduced tensor.
+overrides or `--cpu-moe`. Quants whose head is not Q8_0 cannot take it: `Qwen3.6-35B-A3B-UD-Q4_K_M`
+carries `blk.40.nextn.{eh_proj,enorm,hnorm,shared_head_norm}` but no `shared_head_head`, so its head is
+`output.weight` in Q6_K and the gate declines. The reduced logits are safe for the other paths because
+`needs_raw_logits()` is false in exactly the case the graph requires (every output has a backend
+sampler), so the full-vocabulary host copy is skipped rather than reading past the reduced tensor.
 
 > The ranking and file parsing are covered by `test-speculative-shortlist`; the kernel and sampling path
 > had not been exercised on hardware when this was written, so start with a modest `N` and compare the
