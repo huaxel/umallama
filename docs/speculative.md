@@ -197,25 +197,32 @@ first), then the file order, which is what supplies rows for tokens the sequence
 `llama_set_logits_rows_seq()` returns false and the reason when a context cannot take a list, and the
 server then drafts with the whole head rather than failing.
 
-The row list is accepted only by the MTP head of `qwen35moe` on one ROCm device with a **Q8_0** output
-head, with a backend sampler for every draft output, and with no LoRA, draft-vocabulary mapping, tensor
-overrides or `--cpu-moe`. Quants whose head is not Q8_0 cannot take it: `Qwen3.6-35B-A3B-UD-Q4_K_M`
-carries `blk.40.nextn.{eh_proj,enorm,hnorm,shared_head_norm}` but no `shared_head_head`, so its head is
-`output.weight` in Q6_K and the gate declines. The reduced logits are safe for the other paths because
-`needs_raw_logits()` is false in exactly the case the graph requires (every output has a backend
-sampler), so the full-vocabulary host copy is skipped rather than reading past the reduced tensor.
+The row list is accepted only by the MTP head of `qwen35moe` on one plain device, with a backend sampler
+for every draft output, and with no LoRA, draft-vocabulary mapping, tensor overrides or `--cpu-moe`. The
+backend has to be able to run `MUL_MAT_ID` with one row per expert, and the output head has to be a type
+that backend handles in that form: ROCm and Vulkan do it for Q8_0, Q6_K, Q4_K, F16, F32 and BF16, which is
+what `test-backend-ops -o MUL_MAT_ID` runs (`m=1`, `k=2048`). A CPU head is admitted only while its work
+space stays small, because `ggml-cpu` plans one 8-byte row mapping per expert and requested row.
 
-The head is what the list is for: `test-backend-ops perf -o MUL_MAT -p 248320` on Vulkan0 measures the full
-248320 x 2048 product at 1.87 ms per draft step for a Q6_K head and 2.41 ms for Q8_0, against 0.15 ms for
-4096 rows (`MUL_MAT_ID` with one 1-row expert per id, covered by `test-backend-ops -o MUL_MAT_ID`). With the
-draft step at about 5.8 ms, implied by the 94.3 t/s `--spec-draft-n-max 3` arm against the 59.7 t/s baseline,
-the head is roughly a third of every draft step. The list is clamped to at least 1024 rows.
+`Qwen3.6-35B-A3B-UD-Q4_K_M` can therefore take it: it carries
+`blk.40.nextn.{eh_proj,enorm,hnorm,shared_head_norm}` but no `shared_head_head`, so its head is
+`output.weight` in Q6_K. The reduced logits are safe for the other paths because `needs_raw_logits()` is
+false in exactly the case the graph requires (every output has a backend sampler), so the full-vocabulary
+host copy is skipped rather than reading past the reduced tensor.
 
-> The ranking and file parsing are covered by `test-speculative-shortlist`; the kernel and sampling path
-> had not been exercised on hardware when this was written, so start with a modest `N` and compare the
-> drafted tokens against `--spec-draft-shortlist-n 0` before relying on it. A Q6_K or Q4_K head is
-> numerically sound in the 1-row form on both ROCm and Vulkan, but the gate still accepts Q8_0 only:
-> widening it needs the model path itself proven, not just the op.
+The head is what the list is for. At the real shape, the 248320 x 2048 product on Vulkan0
+(`test-backend-ops perf -o MUL_MAT -p 248320`) costs 1.87 ms per draft step for a Q6_K head and 2.41 ms for
+Q8_0, while the same vocabulary as 1-row experts with only the listed rows selected costs 11.5 us for 1024
+rows and 132 us for 4096. With a draft step at about 5.8 ms, implied by the 94.3 t/s `--spec-draft-n-max 3`
+arm against the 59.7 t/s baseline, the head is roughly a third of every draft step and the list removes
+almost all of it. The list is clamped to at least 1024 rows, and ROCm measures 80 us and 437 us for those
+two row counts.
+
+> The ranking and file parsing are covered by `test-speculative-shortlist`, and the 1-row `MUL_MAT_ID` form
+> by `test-backend-ops` (correctness down to a 512-expert list, and checked by hand against the CPU result at
+> 65536 experts with 1024 and 4096 rows). The MTP graph itself has still not run: no test builds a
+> `qwen35moe` model with a nextn layer, so start with a modest `N` and compare the drafted tokens against
+> `--spec-draft-shortlist-n 0` before relying on it.
 
 ### n-gram Cache (`ngram-cache`)
 
