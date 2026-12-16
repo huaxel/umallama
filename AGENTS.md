@@ -313,6 +313,14 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   the whole head, while a narrow list loses more acceptance than the read saves and ends up slower
   than no list at all. Both graphs of a model must honour the list (`build_output_head`), because a
   graph that keeps the whole head while the sampler indexes list entries silently mismaps logits.
+- **The optimum draft depth does not move with cheaper drafts, and the packed width is why.** With the
+  32768-row list, `n_max` 2/3/4/6 gives 59.8 / 76.5 / 69.9 / 63.8 t/s at 153/151/153/162 accepted, so
+  deeper drafting loses throughput even though each draft is now cheap: verify at `n_max 4` is five
+  columns against the four the MoE vec path packs (`temp[NUM_COLS][NUM_ROWS]`), and `n_max 6` pays for
+  two more passes to gain nine tokens. `n_max 3`, the served value, is also the best one.
+- **The list holds at depth.** 2618-token prompt, 128 tokens out: whole head 75.5 t/s against 87.4
+  with the 32768-row list, drafts 116/88 and generated text identical in both, prefill unchanged
+  (1194.9 against 1211.3).
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
