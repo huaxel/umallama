@@ -161,8 +161,8 @@ static int ggml_dyn_tallocr_new_chunk(struct ggml_dyn_tallocr * alloc, size_t mi
     // compute buffer of more than ~16 chunks (16 GiB with Vulkan's 1 GiB chunks) packed everything left into
     // one oversized chunk that the backend then refused (past RADV's 4 GiB buffer limit, issue 22).
     if (alloc->n_chunks == alloc->cap_chunks) {
-        const int cap = alloc->cap_chunks ? 2*alloc->cap_chunks : GGML_VBUFFER_INITIAL_CHUNKS;
-        struct tallocr_chunk ** chunks = (struct tallocr_chunk **) realloc(alloc->chunks, cap*sizeof(*chunks));
+        const int cap = alloc->cap_chunks ? 2 * alloc->cap_chunks : GGML_VBUFFER_INITIAL_CHUNKS;
+        struct tallocr_chunk ** chunks = (struct tallocr_chunk **) realloc(alloc->chunks, cap * sizeof(*chunks));
         if (chunks == NULL) {
             return -1;
         }
@@ -420,7 +420,7 @@ static bool ggml_vbuffer_reserve_chunks(struct vbuffer * buf, int n) {
     if (n <= buf->n_chunks) {
         return true;
     }
-    ggml_backend_buffer_t * chunks = (ggml_backend_buffer_t *) realloc(buf->chunks, n*sizeof(*chunks));
+    ggml_backend_buffer_t * chunks = (ggml_backend_buffer_t *) realloc(buf->chunks, n * sizeof(*chunks));
     if (chunks == NULL) {
         return false;
     }
@@ -1035,7 +1035,7 @@ static bool ggml_gallocr_reserve_n_impl(
             int      n_prev_sizes = 0;
             if (shared && galloc->buffers[i] != NULL && galloc->buffers[i]->n_chunks > 0) {
                 n_prev_sizes = galloc->buffers[i]->n_chunks;
-                prev_sizes   = (size_t *) malloc(n_prev_sizes*sizeof(size_t));
+                prev_sizes   = (size_t *) malloc(n_prev_sizes * sizeof(size_t));
                 if (prev_sizes == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate the chunk size list\n", __func__);
                     return false;
