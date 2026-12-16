@@ -805,7 +805,8 @@ void process_shaders() {
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
 
-#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // These variants are compiled on demand by shaderc, so no build-time probe decides whether they exist:
+    // the host only creates them after the runtime checks in ggml_vk_init_pipelines pass.
     // RDNA3 fragment layout probe (ggml_vk_check_coopmat_rdna3_layout)
     string_to_spv("coopmat_layout_check", "coopmat_layout_check.comp", {});
     // MUL_MAT_ID_PAIR_SWIGLU: q4_K / q5_K gate + up + SwiGLU, register-direct weights (RDNA3 fragment layout, wave32)
@@ -822,7 +823,6 @@ void process_shaders() {
     string_to_spv("mul_mm_id_down_q5_k_f32_o32", "mul_mm_id_down.comp", {{"B_F32", "1"}, {"OUT_F32", "1"}});
     string_to_spv("mul_mm_id_down_q6_k_f16_o32", "mul_mm_id_down.comp", {{"A_Q6_K", "1"}, {"OUT_F32", "1"}});
     string_to_spv("mul_mm_id_down_q6_k_f32_o32", "mul_mm_id_down.comp", {{"A_Q6_K", "1"}, {"B_F32", "1"}, {"OUT_F32", "1"}});
-#endif
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {

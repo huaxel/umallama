@@ -78,7 +78,9 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
     options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
     // spirv-opt workarounds for CM1 (#10734), BF16 (#15344), RoPE (#16860), and SPV_VALVE_mixed_float_dot_product.
     if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
-        name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
+        name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos &&
+        name.find("mul_mm_id_glu") == std::string::npos && name.find("mul_mm_id_down") == std::string::npos &&
+        name.find("coopmat_layout_check") == std::string::npos) {
         options.SetOptimizationLevel(shaderc_optimization_level_performance);
     }
 #ifdef GGML_VULKAN_SHADER_DEBUG_INFO
