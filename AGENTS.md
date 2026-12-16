@@ -304,10 +304,15 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
 - **A draft token re-reads the whole vocabulary projection.** Each proposed draft runs the entire MTP
   block, `build_lora_mm(model.output, ...)` included, and at the real shape the Q6_K head is 1.86 ms
   per pass (independently probed at 1.87 ms): 3.7 ms of the 44 ms step measured at `n_max 2` and
-  5.6 ms at `n_max 3`, before the main pass reads it once more. That is
-  what the row list removes: 132 us for 4096 rows against 1.87 ms for the whole head. What is still
-  unproven is the graph, not the op: no test builds a qwen35moe model with a nextn layer, and no
-  Qwen4exp MTP step has been measured with the list engaged.
+  5.6 ms at `n_max 3`, before the main pass reads it once more.
+- **The row list removes exactly that, and the width is the whole trade.** `--spec-draft-shortlist-n`
+  computes only those rows of the head: 132 us for 4096 against 1.87 ms for all 248320. Measured on
+  UD-Q4_K_M, Vulkan0, `n_max 3`, 256 tokens at temperature 0, server timings (drafts/accepted, tg):
+  whole head 310/151 65.0; 32768 rows 310/151 76.5; 16384 322/147 75.1; 8192 349/138 69.6; 1024
+  394/122 61.5. So 13% of the vocabulary is +18% generation with the draft proposals *identical* to
+  the whole head, while a narrow list loses more acceptance than the read saves and ends up slower
+  than no list at all. Both graphs of a model must honour the list (`build_output_head`), because a
+  graph that keeps the whole head while the sampler indexes list entries silently mismaps logits.
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
