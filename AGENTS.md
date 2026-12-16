@@ -282,19 +282,22 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   that gap is not a second model hiding in the same note. Per-token volume derived from the GGUF is
   3.25 GB for UD-Q4_K_M and 3.16 GB for UD-Q4_K_XL, within 3% of each other, so the byte count
   cannot produce a 1.4x difference; record the config alongside each figure before comparing them.
-- **Decode runs about 3 ms above the sum of its own matmul times.** Measured per shape at decode
-  width, with many calls in one submit so submission cost is amortised, then multiplied by the
-  per-token call counts: 15.77 ms per token, 63.4 t/s. The measured 51.9 t/s (19.3 ms) leaves 3.5 ms
-  for attention, 30 GDN layers, 84 PLE row gathers, norms and sampling, and that remainder is now
-  attributed: GDN is 0.0258-0.0271 ms per layer at these shapes (0.8 ms per token, 152-162 GB/s of
-  state traffic) and flat from 1 to 8 columns, attention is ~0.9 ms of q8_0 KV at a 5870-token
-  context, and the rest is conv, norms, gathers and sampling, which sums to ~18.5 ms. The earlier
-  "~20% headroom" came from dividing 3.9 GB by 26.4 ms; at the 19.3 ms this file actually takes,
-  nothing of that size is left in the matmul path. Per token: 2.06 GB of non-expert weights,
-  0.69 GB from 8/256 of the 20.44 GiB of experts and 0.42 GB for the output projection. Derive these
-  from the GGUF (expert_count, expert_used_count, tensor types) instead of estimating: counting every
-  non-expert tensor as streamed also counts the 10.73 GiB per_layer_token_embd table, which is
-  row-gathered, and overstates the total about 4x.
+- **Decode runs about 3 ms above the sum of its own matmul times, and the matmul path is at 92% of
+  the device's streaming peak.** Measured the other way round now — every weight matrix a token
+  touches, built at its real type and shape, all in ONE graph at n=1 (`stepmix` with the shape list
+  from `qwen4-shapes.py`): 509 matvecs over 2.63 GB run in a best 13.10 ms, i.e. **201 GB/s**, against
+  a 218 GB/s peak and against 13.00 ms summed from the per-shape rates. So there is no graph overhead
+  and no small-shape penalty worth chasing: the whole penalty from shapes below peak is 0.92 ms, and
+  the largest single row in it is `q8_0 m=8192 k=256` at 149 GB/s (+0.38 ms). The budget then closes
+  at 19.3 ms with 13.0 ms of dense matvec, ~3.4 ms of expert gather, 0.8 ms of GDN, ~0.9 ms of
+  attention and ~1.2 ms of conv, norms, gathers and sampling. This supersedes the 15.77 ms / 63.4 t/s
+  figure, which counted `token_embd` as a matvec when it is a row gather, and it retires the claim
+  that decode leaves "~20%" in its matvec path: at the 19.3 ms this file actually takes, the matvec
+  path is within 8% of what the memory system can do. Per token: 2.63 GB of dense weights including
+  the 0.54 GB output head (2.37 ms, 12% of a token on its own), 0.67 GB from 8/256 of the 20.44 GiB
+  of experts. Derive these from the GGUF (expert_count, expert_used_count, tensor types) instead of
+  estimating, and exclude both `token_embd` and `per_layer_token_embd` — they are row-gathered, and
+  counting them as streamed overstates the total about 4x.
 - **The expert gather is not a decode defect.** It reaches 175 GB/s over 8 experts and 211 GB/s at
   120 calls in one submit, against 218 GB/s on a 151 MB dense stream. A harness that submits once per
   measurement reports 62-71 GB/s because a 25-30 us submit sits on a 4.7 MB read.
@@ -325,8 +328,10 @@ paired ratio with its range, and treat anything under ~2% as nothing.
 The Vulkan perf logger cannot price an op. Its rows carry queue latency and can double-count
 (`GGML_VK_PERF_LOGGER_CONCURRENT` has produced per-op sums above the wall time): it has inflated
 `REPEAT` 178x, `RMS_NORM` 60x, the thin-M GEMM 2.1x and the HC up-mix 1.9x, and flipped the sign on
-`GATED_DELTA_NET`. `FLASH_ATTN_EXT` looked like 13.2% of a chunk and measured at 1%. Use it to find
-candidates, never to size them.
+`GATED_DELTA_NET`. `FLASH_ATTN_EXT` looked like 13.2% of a chunk and measured at 1%. It also inflates
+individual shapes: `q5_K m=512 k=2048` read 14.5 ms per call and `q5_K m=2048 k=4096` 5.9 ms, where
+the same shapes isolated over best-of-30 cost 6.5 and 27 us per call, and its per-op rows summed past
+the wall time of the very same run. Use it to find candidates, never to size them, and never per shape.
 
 A harness that submits once per measurement cannot price a small op: one submit costs 25-30 us here,
 which sits on a 4.7 MB read. The same `MUL_MAT_ID` reports 62-71 GB/s alone and 175-211 GB/s with
