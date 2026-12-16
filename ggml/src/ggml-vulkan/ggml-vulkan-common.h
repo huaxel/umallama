@@ -305,9 +305,16 @@ inline void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
         std::cerr << "(" << buffer.buffer << ", " << buffer.offset << ", " << buffer.range << "), ";
     }
     std::cerr << "}, (" << wg0 << "," << wg1 << "," << wg2 << "))");
-    GGML_ASSERT(wg0 <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
-                wg1 <= ctx->device->properties.limits.maxComputeWorkGroupCount[1] &&
-                wg2 <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+    // name the pipeline and the grid: a bare assert leaves nothing to go on when a large shape trips it
+    if (wg0 > ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
+        wg1 > ctx->device->properties.limits.maxComputeWorkGroupCount[1] ||
+        wg2 > ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+        GGML_ABORT("ggml_vulkan: %s dispatches (%u, %u, %u) workgroups, the device allows (%u, %u, %u)\n",
+                pipeline->name.c_str(), wg0, wg1, wg2,
+                ctx->device->properties.limits.maxComputeWorkGroupCount[0],
+                ctx->device->properties.limits.maxComputeWorkGroupCount[1],
+                ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+    }
     GGML_ASSERT(ctx->descriptor_set_idx < ctx->descriptor_sets.size());
     GGML_ASSERT(descriptor_buffer_infos.size() <= MAX_PARAMETER_COUNT);
     GGML_ASSERT(pipeline->parameter_count == descriptor_buffer_infos.size());

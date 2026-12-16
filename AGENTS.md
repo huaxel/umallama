@@ -321,6 +321,19 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
 - **The list holds at depth.** 2618-token prompt, 128 tokens out: whole head 75.5 t/s against 87.4
   with the 32768-row list, drafts 116/88 and generated text identical in both, prefill unchanged
   (1194.9 against 1211.3).
+- **The ranking file is worth ~3 points of the ~17, and 16k rows already carries nearly all of it.**
+  Same pytest task: whole head 66.4 t/s; 32768 rows ranked on a Python repo (`strata`) 78.2; the same
+  width ranked on C++ (`umallama`) 76.3; and 16384 rows of the Python list 78.2 as well. The reason is
+  in `common/speculative-shortlist.h`: rows go to the markers, then to the tokens the sequence has
+  *seen* (up to `n_keep()`, three quarters of the budget), and only the rest come from the file, where
+  `add()` never gives up the first `n/4` entries. The file's head matters, its tail does not, so any
+  sane frequency list captures most of the win and the exact corpus is a ~3 point refinement.
+- **65535 rows is the ceiling, and it used to be a crash.** The row product dispatches one workgroup
+  per row on the y axis, so `--spec-draft-shortlist-n 65536` asked for (1, 65536, 1) workgroups on a
+  device that allows (4294967295, 65535, 65535) and aborted while the server loaded; 65535 loads.
+  `set_logits_rows()` now declines above 65535 with a warning and keeps the whole head. The abort also
+  names the pipeline and both grids now, instead of a bare assert: that is what produced those numbers,
+  and it needed `pipeline->name.c_str()` because the assert is printf-style.
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
