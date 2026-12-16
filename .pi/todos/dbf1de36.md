@@ -4,9 +4,9 @@
   "tags": [
     "vulkan"
   ],
-  "status": "open",
+  "status": "closed",
   "created_at": "2026-12-15T18:21:56.667Z",
-  "updated_at": "2026-12-15T21:02:28.802Z"
+  "updated_at": "2026-12-16T10:43:18.568Z"
 }
 
 Measured at the operating point, per 1024-token chunk: ours HC_POST_SIGMOID_GATE 28.7 ms (n=79) + RMS_NORM_MUL(2048,4,1024) 28.1 ms (n=82) = 56.8 ms; halo-box HC_POST_GATE_NORM_CPY 16.2 ms (n=39) + HC_POST_GATE 0.4 + RMS_NORM_MUL 1.1 = 17.7 ms. Delta 39.1 ms = 6.7% of a 584.8 ms chunk, 39 sites, ~705 us per site for us against ~415 for them.
@@ -36,3 +36,5 @@ CLOSED 2026-12-16 after reading how the reference actually solves it. halo-box d
 So the prerequisite is a deferred-dispatch framework layer with manual dependency bookkeeping, not an allocator tweak and not a matcher. Against that, our reachable value without it is the measured 1.25% (single-pass, cur held in registers), and the 5.1% form additionally needs an f16 norm output (a model-graph dtype change) -- the same change that would halve HC_UP_MIX's x read (TODO-2402bf8d, ~1%).
 
 Recommendation: do not port. Every remaining item on this backend is now either sub-1% or requires that framework layer, and the measured standing is unaffected (pp4096 ~0.75, tg64 ~0.97 against halo-box).
+
+Closed 2026-12-16. The measured reachable value is 1.25%, not 6.7%: the 6.7% compared our two-pass graph with halo-box's single-pass one, and their kernel does roughly four times the work per dispatch. Both our kernels already run at 195-208 GB/s, so only the pass between them can go, 142.4 MB becomes 109 MB. The 5.1% form additionally needs an f16 norm output (a model-graph dtype change) plus deferred dispatch with hand-built barriers, which is the framework layer halo-box has and we do not.
