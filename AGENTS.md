@@ -339,6 +339,13 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   the extra head rows cost ~0.18 ms of a ~13 ms step and buy back the acceptance that 8192 and
   16384 lose. A single-workload reading said 16384 was enough; that was measuring one row of this
   table.
+- **The shortlist is not a preset edit on the served engine.** `halo-box.service` runs a halo-box
+  release, and none of the four under `/opt/halo-box/releases` has `--spec-draft-shortlist` at all
+  (`--help | grep -c` is 0 on each), so the flag exists only in this tree. Turning it on in
+  production means moving the served engine to umallama's Vulkan build, which buys the +12..+19%
+  decode above and costs about 27% of prefill (1440-1655 against halo-box's 2152-2266 on the same
+  file and flags). That is a trade to make deliberately, not a flag to add; the shortlist pays off
+  once this build is the served one for other reasons.
 - **65535 rows is the ceiling, and it used to be a crash.** The row product dispatches one workgroup
   per row on the y axis, so `--spec-draft-shortlist-n 65536` asked for (1, 65536, 1) workgroups on a
   device that allows (4294967295, 65535, 65535) and aborted while the server loaded; 65535 loads.
