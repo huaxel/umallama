@@ -1880,6 +1880,25 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
     return true;
 }
 
+// the row list asks the backend for the output head as one 1-row expert per vocabulary id, i.e. a
+// MUL_MAT_ID whose src0 has one row. A pair below is listed only because test-backend-ops runs that shape
+// for it (MUL_MAT_ID, m = 1, k = 2048, for each type), and the many-experts form was checked against the
+// CPU result as well (65536 1-row experts, 1024 and 4096 ids).
+static bool logits_rows_form(const char * backend, ggml_type type, int64_t n_vocab, int64_t n_rows) {
+    const bool type_ok = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K ||
+                         type == GGML_TYPE_F16  || type == GGML_TYPE_F32  || type == GGML_TYPE_BF16;
+    if (!type_ok) {
+        return false;
+    }
+    if (std::strcmp(backend, "ROCm") == 0 || std::strcmp(backend, "Vulkan") == 0) {
+        return true;
+    }
+    // ggml-cpu plans one 8-byte row mapping per expert and requested row, so the mapping table alone is
+    // n_vocab * n_rows * 8: 8 MiB for a test-sized 1024-token vocabulary, 2 GiB for a 248k one. Admit the
+    // small case and decline the large one rather than letting the row list ask for gigabytes of work space.
+    return std::strcmp(backend, "CPU") == 0 && n_vocab * n_rows * 8 <= 64*1024*1024;
+}
+
 bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * rows, int32_t n_rows) {
     // the graphs in flight read the list
     synchronize();
@@ -1900,8 +1919,7 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
 
     const int32_t n_vocab = model.vocab.n_tokens();
 
-    // only the MTP graph of qwen35moe takes the list, and it was verified for a Q8_0 head on a ROCm device only
-    // other head types have kernels that read two matrix rows per block, and a head on the CPU reserves n_vocab x n_rows work values
+    // only the MTP graph of qwen35moe takes the list
     ggml_backend_dev_t dev = model.dev_output();
 
     const ggml_tensor * head = nullptr;
@@ -1916,10 +1934,10 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
         model.devices.size() != 1 || model.devices.front().is_meta           ? "the model is not on one plain device" :
         model.has_tensor_overrides()                                         ? "tensor overrides are set (-ot, --cpu-moe)" :
         dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
-        std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
         head == nullptr                                                      ? "the model has no MTP head" :
-        head->type != GGML_TYPE_Q8_0                                         ? "the output head is not a Q8_0 tensor" :
+        !logits_rows_form(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), head->type, n_vocab, n_rows)
+                                                                             ? "the backend or the head type cannot take 1-row experts" :
         rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
         seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
         seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
