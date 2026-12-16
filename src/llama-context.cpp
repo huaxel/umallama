@@ -2221,7 +2221,8 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
         dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
         std::strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "ROCm") != 0 ? "the device is not a ROCm device" :
         backend_from_dev(dev) == nullptr                                     ? "the context has no backend for the device" :
-        head == nullptr || head->type != GGML_TYPE_Q8_0                      ? "the output head is not a Q8_0 tensor" :
+        head == nullptr                                                      ? "the model has no MTP head" :
+        head->type != GGML_TYPE_Q8_0                                         ? "the output head is not a Q8_0 tensor" :
         rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
         seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
         seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
