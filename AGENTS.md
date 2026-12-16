@@ -346,6 +346,14 @@ models: add Laguna-S-2.1 support (decoder_arch = "laguna")
 # Server
 ./build/bin/llama-server -m model.gguf
 
+# Build every binary you intend to RUN in the same invocation. Rebuilding one target
+# refreshes the shared libraries but does not relink the others, and a stale executable
+# against a new libllama/libllama-common dies at startup: `llama-cli --help` segfaults,
+# or CTest reports `symbol lookup error: undefined symbol ...` / SEGFAULT from its test
+# binaries. Check `ls -l --time-style=+%H:%M build*/bin/*` against `build*/bin/lib*.so*`
+# before reading either symptom as a code defect, and list real target names first:
+# a single unknown target aborts the whole ninja invocation, leaving everything stale.
+
 # Extra tools (completion, perplexity, fit-params) needed by CI and
 # quality workflows; not part of the lean default build
 # cmake -B build -DLLAMA_BUILD_EXTRA_TOOLS=ON
