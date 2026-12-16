@@ -386,6 +386,12 @@ Compare the *symbol set* after a big merge, not just the tests: `grep -o 'mul_mm
 build/*/ggml/src/ggml-vulkan/ggml-vulkan-shaders.hpp` was empty and the pre-merge build had 24 of
 them. Restoring the detection put prefill at 1655 tok/s, 1.5% above the pre-merge tree.
 
+That check is now enforced rather than remembered: `ggml-vulkan/CMakeLists.txt` collects every
+`GGML_VULKAN_*_GLSLC_SUPPORT` macro it probes and fails the configure if a source tests one that was
+never probed, or if a `feature-tests/*.comp` probe source is missing (which used to be reported as
+*supported*). Re-taking upstream's CMakeLists.txt wholesale therefore stops the build instead of
+costing 14% of prefill with a green test suite.
+
 Pin the sampler before using text as an oracle. `llama-cli` samples by default, so two runs of one
 binary differ; with `--temp 0` the same binary is bit-identical across runs.
 

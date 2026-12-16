@@ -44,6 +44,23 @@ endfunction()
 #  TEST_SHADER_FILE - Path to the test shader file
 #  RESULT_VARIABLE - Name of the variable to set (ON/OFF) based on test result
 function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VARIABLE)
+    # A probe whose source is missing would otherwise be reported as "supported"
+    # (glslc fails with a message that is not "extension not supported"), so a
+    # partially deleted feature-tests/ tree would silently enable shaders that
+    # cannot compile. Treat that as a hard configuration error.
+    if (NOT EXISTS "${TEST_SHADER_FILE}")
+        message(FATAL_ERROR
+            "Vulkan shader-extension probe shader is missing: ${TEST_SHADER_FILE}\n"
+            "Every GGML_VULKAN_*_GLSLC_SUPPORT probe needs its source under "
+            "ggml/src/ggml-vulkan/vulkan-shaders/feature-tests/.")
+    endif()
+
+    # Record every define this build *considered*, so the invariant below can tell
+    # "probed and unsupported" apart from "never probed at all" (the upstream-sync
+    # failure mode, where the whole block disappeared and nothing was reported).
+    set(_probed_defines ${VULKAN_PROBED_GLSLC_DEFINES} ${RESULT_VARIABLE})
+    set(VULKAN_PROBED_GLSLC_DEFINES "${_probed_defines}" PARENT_SCOPE)
+
     execute_process(
         COMMAND ${Vulkan_GLSLC_EXECUTABLE} -o - -fshader-stage=compute --target-env=vulkan1.3 "${TEST_SHADER_FILE}"
         OUTPUT_VARIABLE glslc_output
@@ -54,6 +71,12 @@ function(test_shader_extension_support EXTENSION_NAME TEST_SHADER_FILE RESULT_VA
         message(STATUS "${EXTENSION_NAME} not supported by glslc")
         set(${RESULT_VARIABLE} OFF PARENT_SCOPE)
     else()
+        if (NOT "${glslc_error}" STREQUAL "")
+            message(WARNING
+                "glslc reported an error probing ${EXTENSION_NAME} that is not an "
+                "unsupported-extension rejection:\n${glslc_error}\n"
+                "Assuming support; if this is a broken probe the shader build will fail.")
+        endif()
         message(STATUS "${EXTENSION_NAME} supported by glslc")
         set(${RESULT_VARIABLE} ON PARENT_SCOPE)
         target_compile_definitions(ggml-vulkan PRIVATE ${RESULT_VARIABLE})
@@ -130,6 +153,46 @@ test_shader_extension_support(
     "${CMAKE_CURRENT_SOURCE_DIR}/vulkan-shaders/feature-tests/float_e4m3.comp"
     "GGML_VULKAN_FLOAT_E4M3_GLSLC_SUPPORT"
 )
+
+# Invariant: every GGML_VULKAN_*_GLSLC_SUPPORT macro the C++ or the shader generator
+# tests must be one this build actually probed. Upstream's CMakeLists.txt does not
+# have these probes, so taking it wholesale in a sync deletes them: all the guarded
+# blocks then compile out, the cooperative-matrix shader family is never generated,
+# and the MoE matmul fusions decline silently -- which cost 14% of prefill with every
+# test still green. "Unsupported toolchain" is fine and stays a status message;
+# "nobody ever asked" is a configuration bug and stops the build here.
+set(_vk_support_define_regex "GGML_VULKAN_[A-Z0-9_]+_GLSLC_SUPPORT")
+set(_vk_support_referenced "")
+foreach(_vk_src ggml-vulkan.cpp vulkan-shaders/vulkan-shaders-gen.cpp)
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/${_vk_src}" _vk_lines
+         REGEX "${_vk_support_define_regex}")
+    foreach(_vk_line IN LISTS _vk_lines)
+        string(REGEX MATCHALL "${_vk_support_define_regex}" _vk_hits "${_vk_line}")
+        list(APPEND _vk_support_referenced ${_vk_hits})
+    endforeach()
+endforeach()
+list(REMOVE_DUPLICATES _vk_support_referenced)
+list(SORT _vk_support_referenced)
+
+set(_vk_probed ${VULKAN_PROBED_GLSLC_DEFINES})
+list(REMOVE_DUPLICATES _vk_probed)
+list(SORT _vk_probed)
+
+foreach(_vk_define IN LISTS _vk_support_referenced)
+    if (NOT _vk_define IN_LIST _vk_probed)
+        set(_vk_missing_invariant "${_vk_missing_invariant} ${_vk_define}")
+    endif()
+endforeach()
+
+if (_vk_missing_invariant)
+    message(FATAL_ERROR
+        "Vulkan shader-extension probes are missing for macros the code tests:"
+        "${_vk_missing_invariant}\n"
+        "Add a test_shader_extension_support() call for each, or the guarded shader "
+        "variants (and the pipelines that need them) will be compiled out silently.")
+endif()
+
+message(STATUS "Vulkan shader-extension probes: ${_vk_probed}")
 
 
 # UmaLLama: FA quant-KV dequant-scratch gate calls common::host_available_ram().
