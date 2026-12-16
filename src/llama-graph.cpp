@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <mutex>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -1953,6 +1954,79 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     }
 
     return res;
+}
+
+// a graph that keeps the whole head although a row list is set, once per reason (a string literal)
+static void log_logits_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {
+    static std::mutex mutex;
+    static std::vector<const char *> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const char * s : seen) {
+        if (s == why) {
+            return;
+        }
+    }
+    seen.push_back(why);
+    LLAMA_LOG_WARN("an output graph with %lld outputs computes the whole output head, the logits row list (%lld rows, --spec-draft-shortlist) is not used there: %s\n",
+            (long long) n_out, (long long) n_rows, why);
+}
+
+ggml_tensor * llm_graph_context::build_output_head(
+          ggml_tensor * head_w,
+          ggml_tensor * cur) const {
+    const int64_t n_out = cur->ne[1];
+    if (logits_rows == nullptr || n_out < 1) {
+        return build_lora_mm(head_w, cur);
+    }
+
+    // the rows are picked out of the head as a whole: it must be one plain matrix of the vocabulary
+    const bool head_plain = loras->empty() && hdmd == nullptr &&
+        get_weight_scale(head_w) == nullptr && get_input_scale(head_w) == nullptr &&
+        (prec_policy.prec_acc.count(head_w) == 0 && prec_policy.prec_src1.count(head_w) == 0);
+
+    bool all_sampled = !samplers.empty();
+    std::vector<llama_seq_id> seq_out; // sequence of each output
+    for (uint32_t i = 0; i < ubatch.n_tokens && all_sampled; ++i) {
+        all_sampled = !ubatch.output[i] || (ubatch.n_seq_id[i] == 1 && samplers.count(ubatch.seq_id[i][0]) > 0);
+        if (all_sampled && ubatch.output[i]) {
+            seq_out.push_back(ubatch.seq_id[i][0]);
+        }
+    }
+    const bool seq_ok = (int64_t) seq_out.size() == n_out &&
+        std::all_of(seq_out.begin(), seq_out.end(), [&](llama_seq_id s) { return s >= 0 && s < logits_rows->ne[1]; });
+
+    const char * rows_off =
+        model.d2t != nullptr                                     ? "the model has a draft vocabulary mapping" :
+        !loras->empty()                                          ? "a LoRA adapter is in use" :
+        !head_plain                                              ? "the output head has a scale, a rotation or a precision policy" :
+        ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w)  ? "the output head is not a plain matrix" :
+        !all_sampled                                             ? "an output has no backend sampler" :
+        !seq_ok                                                  ? "an output has no list of its sequence" :
+        n_out > 8                                                ? "more than 8 outputs" :
+        n_out*logits_rows->ne[0] > head_w->ne[1]                 ? "outputs x rows is above the vocabulary size" : nullptr;
+    if (rows_off != nullptr) {
+        log_logits_rows_off(rows_off, n_out, logits_rows->ne[0]);
+        return build_lora_mm(head_w, cur);
+    }
+
+    // the head as one 1-row matrix per token id, the list of the output's sequence picks the rows
+    // the products of the picked rows are the ones of the whole head, the samplers map the entries back to token ids
+    const int64_t n_rows = logits_rows->ne[0];
+
+    ggml_tensor * head_rows = ggml_reshape_3d(ctx0, head_w, head_w->ne[0], 1, head_w->ne[1]);
+
+    ggml_tensor * out = nullptr;
+    for (int64_t i = 0; i < n_out; ++i) {
+        ggml_tensor * ids = ggml_view_2d(ctx0, logits_rows, n_rows, 1, logits_rows->nb[1], seq_out[i]*logits_rows->nb[1]);
+        ggml_tensor * h_i = n_out == 1 ? cur : ggml_view_1d(ctx0, cur, cur->ne[0], i*cur->nb[1]);
+        ggml_tensor * l_i = ggml_mul_mat_id(ctx0, head_rows, ggml_reshape_3d(ctx0, h_i, cur->ne[0], 1, 1), ids);
+        l_i = ggml_reshape_2d(ctx0, l_i, n_rows, 1);
+        out = out == nullptr ? l_i : ggml_concat(ctx0, out, l_i, 1);
+    }
+
+    res->t_logits_rows = logits_rows;
+
+    return out;
 }
 
 llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
