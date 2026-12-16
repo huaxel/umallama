@@ -15892,7 +15892,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // the row list of an MTP head (llama_set_logits_rows): the output head as one 1-row expert per
     // vocabulary entry, the ids pick the candidate rows and the products are read as their logits
-    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K}) {
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q4_K, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int64_t n : {1, 3}) {
             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 512, false, 1, n, 2048));
         }
