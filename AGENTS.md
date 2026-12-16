@@ -367,6 +367,19 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
 - **The list holds at depth.** 2618-token prompt, 128 tokens out: whole head 75.5 t/s against 87.4
   with the 32768-row list, drafts 116/88 and generated text identical in both, prefill unchanged
   (1194.9 against 1211.3).
+- **And it is worth more on the served model than on Qwen4.** Qwen3.6-35B-A3B-MTP UD-Q4_K_M, `n_max 3`,
+  two interleaved rounds of 256 tokens per workload at temperature 0, so this is the actual deployment
+  target rather than the research model:
+
+  | rows | code | prose | math | mean |
+  |---|---:|---:|---:|---:|
+  | whole head | 101.85 | 87.69 | 113.59 | 101.04 |
+  | 32768 | **120.61** | **97.47** | **128.39** | **115.49** |
+
+  That is +18.4 / +11.2 / +13.0%, mean +14.3%, at acceptance 73.7 / 54.4 / 79.6% (down from 74.3 /
+  60.7 / 84.3%) — i.e. it pays through the 540 MB head read it removes, not through better drafting.
+  Text drifted on prose here (1184 characters against 1093) and held on math, so on this model the
+  exactness claim is depth-independent but not prompt-independent.
 - **The ranking file is worth ~3 points of the ~17, and 16k rows already carries nearly all of it.**
   Same pytest task: whole head 66.4 t/s; 32768 rows ranked on a Python repo (`strata`) 78.2; the same
   width ranked on C++ (`umallama`) 76.3; and 16384 rows of the Python list 78.2 as well. The reason is
