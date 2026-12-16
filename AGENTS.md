@@ -285,13 +285,16 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
 - **Decode runs about 3 ms above the sum of its own matmul times.** Measured per shape at decode
   width, with many calls in one submit so submission cost is amortised, then multiplied by the
   per-token call counts: 15.77 ms per token, 63.4 t/s. The measured 51.9 t/s (19.3 ms) leaves 3.5 ms
-  for attention, 30 GDN layers, 84 PLE row gathers, norms and sampling. The earlier "~20% headroom"
-  came from dividing 3.9 GB by 26.4 ms; at the 19.3 ms this file actually takes, nothing of that size
-  is left in the matmul path. Per token: 2.06 GB of non-expert weights, 0.69 GB from 8/256 of the
-  20.44 GiB of experts and 0.42 GB for the output projection. Derive these from the GGUF
-  (expert_count, expert_used_count, tensor types) instead of estimating: counting every non-expert
-  tensor as streamed also counts the 10.73 GiB per_layer_token_embd table, which is row-gathered,
-  and overstates the total about 4x.
+  for attention, 30 GDN layers, 84 PLE row gathers, norms and sampling, and that remainder is now
+  attributed: GDN is 0.0258-0.0271 ms per layer at these shapes (0.8 ms per token, 152-162 GB/s of
+  state traffic) and flat from 1 to 8 columns, attention is ~0.9 ms of q8_0 KV at a 5870-token
+  context, and the rest is conv, norms, gathers and sampling, which sums to ~18.5 ms. The earlier
+  "~20% headroom" came from dividing 3.9 GB by 26.4 ms; at the 19.3 ms this file actually takes,
+  nothing of that size is left in the matmul path. Per token: 2.06 GB of non-expert weights,
+  0.69 GB from 8/256 of the 20.44 GiB of experts and 0.42 GB for the output projection. Derive these
+  from the GGUF (expert_count, expert_used_count, tensor types) instead of estimating: counting every
+  non-expert tensor as streamed also counts the 10.73 GiB per_layer_token_embd table, which is
+  row-gathered, and overstates the total about 4x.
 - **The expert gather is not a decode defect.** It reaches 175 GB/s over 8 experts and 211 GB/s at
   120 calls in one submit, against 218 GB/s on a 151 MB dense stream. A harness that submits once per
   measurement reports 62-71 GB/s because a 25-30 us submit sits on a 4.7 MB read.
