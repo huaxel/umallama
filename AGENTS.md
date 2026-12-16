@@ -275,9 +275,21 @@ Measured and rejected as tuning levers on this box (all Qwen4-35B-A3B, Vulkan, g
 - **Submission granularity.** `GGML_VK_NODES_PER_SUBMIT` 128 and 256 are slower than the default 64
   (1301 and 1280 t/s against 1319 at d=16K), and `GGML_VK_MAX_MB_PER_SUBMIT=0` is within noise
   (1309). The shipped defaults are already at the best point.
-- **Decode is weight-bound, not depth-bound.** tg128 is 52.4 t/s at d=0, 47.5 at d=16K and 46.9 at
-  d=32K, so long context costs about 10% of decode and then flattens. Deep prefill, not decode, is
-  where context length hurts.
+- **Decode is weight-bound, not depth-bound.** An earlier sweep put tg128 at 52.4 t/s at d=0, 47.5 at
+  d=16K and 46.9 at d=32K, so long context costs about 10% of decode and then flattens and deep
+  prefill, not decode, is where context length hurts. The two absolutes for this model disagree,
+  though: the only surviving artifact is 37.8 t/s (llama-bench tg48, Q4_K_M, build 86f9620e5), and
+  an unresolved 1.4x gap like that is either a decode regression or two different models in one
+  note, so re-measure at those depths before trusting either figure. Against its own traffic,
+  decode is at about 80% of what this box reaches: Qwen4-35B-A3B streams 3.9 GB per token, made
+  up of 0.69 GB from 8/256 of the 20.44 GiB of expert weights, 0.42 GB for the 0.39 GiB output
+  projection, and 2.76 GB of non-expert weights. At 37.8 t/s (26.4 ms) that is 146 GB/s. The same
+  measurement here gives 212 GB/s for a dense 2B Q8_0 (MiniCPM5-2B, 2.67 GB in 12.6 ms, 79.3 t/s)
+  and 182 GB/s for a MoE (LFM2.5-8B-A1B Q4_K_M, 1.07 GB
+  active in 5.87 ms, 170 t/s). So the remaining decode headroom is ~20%, not the 2.4x the raw token
+  time suggests. Derive the per-token bytes from the GGUF (expert_count, expert_used_count, tensor
+  types) instead of estimating: counting every non-expert tensor as streamed also counts the
+  10.73 GiB per_layer_token_embd table, which is row-gathered, and overstates the total about 4x.
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
