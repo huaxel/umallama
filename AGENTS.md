@@ -267,7 +267,7 @@ deterministically. Do not raise `-ub` for a long-context preset without measurin
 preset's own context size. `llama-bench` cannot apply speculative decoding, so any tg figure it
 prints is the no-draft arm.
 
-Measured and rejected as tuning levers on this box (all Qwen4-35B-A3B, Vulkan, gfx1151, q8_0 KV):
+Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan, gfx1151, q8_0 KV):
 
 - **KV type at depth.** f16 KV is not a long-context option here: at pp4096/d=64K it peaked at
   48.1 GiB and was OOM-killed where q8_0 ran at 25.6 GiB and 837 t/s. q8_0 is the right choice for
@@ -279,17 +279,29 @@ Measured and rejected as tuning levers on this box (all Qwen4-35B-A3B, Vulkan, g
   d=16K and 46.9 at d=32K, so long context costs about 10% of decode and then flattens and deep
   prefill, not decode, is where context length hurts. The two absolutes for this model disagree,
   though: the only surviving artifact is 37.8 t/s (llama-bench tg48, Q4_K_M, build 86f9620e5), and
-  an unresolved 1.4x gap like that is either a decode regression or two different models in one
-  note, so re-measure at those depths before trusting either figure. Against its own traffic,
-  decode is at about 80% of what this box reaches: Qwen4-35B-A3B streams 3.9 GB per token, made
-  up of 0.69 GB from 8/256 of the 20.44 GiB of expert weights, 0.42 GB for the 0.39 GiB output
-  projection, and 2.76 GB of non-expert weights. At 37.8 t/s (26.4 ms) that is 146 GB/s. The same
-  measurement here gives 212 GB/s for a dense 2B Q8_0 (MiniCPM5-2B, 2.67 GB in 12.6 ms, 79.3 t/s)
-  and 182 GB/s for a MoE (LFM2.5-8B-A1B Q4_K_M, 1.07 GB
-  active in 5.87 ms, 170 t/s). So the remaining decode headroom is ~20%, not the 2.4x the raw token
-  time suggests. Derive the per-token bytes from the GGUF (expert_count, expert_used_count, tensor
-  types) instead of estimating: counting every non-expert tensor as streamed also counts the
-  10.73 GiB per_layer_token_embd table, which is row-gathered, and overstates the total about 4x.
+  that gap is not a second model hiding in the same note. Per-token volume derived from the GGUF is
+  3.25 GB for UD-Q4_K_M and 3.16 GB for UD-Q4_K_XL, within 3% of each other, so the byte count
+  cannot produce a 1.4x difference; record the config alongside each figure before comparing them.
+- **Decode runs about 3 ms above the sum of its own matmul times.** Measured per shape at decode
+  width, with many calls in one submit so submission cost is amortised, then multiplied by the
+  per-token call counts: 15.77 ms per token, 63.4 t/s. The measured 51.9 t/s (19.3 ms) leaves 3.5 ms
+  for attention, 30 GDN layers, 84 PLE row gathers, norms and sampling. The earlier "~20% headroom"
+  came from dividing 3.9 GB by 26.4 ms; at the 19.3 ms this file actually takes, nothing of that size
+  is left in the matmul path. Per token: 2.06 GB of non-expert weights, 0.69 GB from 8/256 of the
+  20.44 GiB of experts and 0.42 GB for the output projection. Derive these from the GGUF
+  (expert_count, expert_used_count, tensor types) instead of estimating: counting every non-expert
+  tensor as streamed also counts the 10.73 GiB per_layer_token_embd table, which is row-gathered,
+  and overstates the total about 4x.
+- **The expert gather is not a decode defect.** It reaches 175 GB/s over 8 experts and 211 GB/s at
+  120 calls in one submit, against 218 GB/s on a 151 MB dense stream. A harness that submits once per
+  measurement reports 62-71 GB/s because a 25-30 us submit sits on a 4.7 MB read.
+- **A draft token re-reads the whole vocabulary projection.** Each proposed draft runs the entire MTP
+  block, `build_lora_mm(model.output, ...)` included, and at the real shape the Q6_K head is 1.86 ms
+  per pass (independently probed at 1.87 ms): 3.7 ms of the 44 ms step measured at `n_max 2` and
+  5.6 ms at `n_max 3`, before the main pass reads it once more. That is
+  what the row list removes: 132 us for 4096 rows against 1.87 ms for the whole head. What is still
+  unproven is the graph, not the op: no test builds a qwen35moe model with a nextn layer, and no
+  Qwen4exp MTP step has been measured with the list engaged.
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
