@@ -315,6 +315,37 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   nothing. `GGML_VK_GET_ROWS_SHORT` is inert on this model (`get_rows_short_f32` is never
   dispatched under `GGML_VK_PIPELINE_STATS`), so ignore its apparent 2%.
 
+### Measuring on this box
+
+Interleave the arms and repeat them. Run-to-run drift reaches 30% when another project shares the
+machine, and a sequential A/B has produced both signs on the same pair of binaries; a 512-token
+prefill read 1584 t/s in one order and 1437 in the other. Alternate the arms on one binary, report a
+paired ratio with its range, and treat anything under ~2% as nothing.
+
+The Vulkan perf logger cannot price an op. Its rows carry queue latency and can double-count
+(`GGML_VK_PERF_LOGGER_CONCURRENT` has produced per-op sums above the wall time): it has inflated
+`REPEAT` 178x, `RMS_NORM` 60x, the thin-M GEMM 2.1x and the HC up-mix 1.9x, and flipped the sign on
+`GATED_DELTA_NET`. `FLASH_ATTN_EXT` looked like 13.2% of a chunk and measured at 1%. Use it to find
+candidates, never to size them.
+
+A harness that submits once per measurement cannot price a small op: one submit costs 25-30 us here,
+which sits on a 4.7 MB read. The same `MUL_MAT_ID` reports 62-71 GB/s alone and 175-211 GB/s with
+40-120 copies in one graph. Put the op in a graph many times, divide, and rotate its inputs so the
+working set exceeds the 32 MB MALL: a 4.7 MB dense read measures 118 GB/s and a 151 MB one 218, so a
+small harness mostly measures its own cache.
+
+An isolated kernel at parity does not make the graph at parity. Every kernel here has measured at or
+above the fork's rate while end-to-end prefill was 1.4x slower; the difference was 2141 dispatches
+against 1575, not kernel speed.
+
+Confirm a feature engaged, separately from confirming its output. `test_qwen4_hc_site` compares
+against the CPU reference and passes with the fusion disabled, so a green oracle says nothing about
+whether the fused path ran; read the perf row or the fusion's own log. The same trap made an
+"identical answers at 40 tokens" result vacuous, because at that size the fusion never engaged.
+
+Pin the sampler before using text as an oracle. `llama-cli` samples by default, so two runs of one
+binary differ; with `--temp 0` the same binary is bit-identical across runs.
+
 ---
 
 ## Commit Format
