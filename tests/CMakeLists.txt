@@ -285,6 +285,24 @@ llama_build_and_test(test-speculative-rejection-sampling.cpp ARGS
     -m "${SPEC_TARGET_DIR}/llama-dense.gguf")
 set_tests_properties(test-speculative-rejection-sampling PROPERTIES FIXTURES_REQUIRED speculative-model)
 
+# Model for test-recurrent-rollback: with this weight scale a wrong recurrent state moves the logits by 1 or more
+set(RS_ROLLBACK_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-recurrent-rollback-models")
+file(MAKE_DIRECTORY "${RS_ROLLBACK_DIR}")
+llama_test(
+    test-llama-archs
+    NAME test-generate-recurrent-rollback-model
+    LABEL main
+    ARGS -a qwen35moe -s 4711 -d 0.5 -o "${RS_ROLLBACK_DIR}"
+)
+set_tests_properties(
+    test-generate-recurrent-rollback-model
+    PROPERTIES FIXTURES_SETUP recurrent-rollback-model
+)
+
+llama_build_and_test(test-recurrent-rollback.cpp LINK llama ARGS
+    -m "${RS_ROLLBACK_DIR}/qwen35moe-moe.gguf")
+set_tests_properties(test-recurrent-rollback PROPERTIES FIXTURES_REQUIRED recurrent-rollback-model)
+
 # Test context state handling across all architectures, using the generated dummy models
 llama_test(
     test-llama-context
@@ -358,6 +376,8 @@ llama_build_and_test(test-chat-template.cpp  LABEL behavior)
 # debug tool for chat template differential analysis (not registered as a test, run it manually)
 llama_build(test-chat-analysis.cpp)
 llama_build_and_test(test-log.cpp  LABEL behavior)
+llama_build_and_test(test-tok-cache.cpp  LABEL behavior  ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen35.gguf)
+llama_build_and_test(test-speculative-shortlist.cpp  LABEL behavior)
 llama_build_and_test(
     test-peg-parser.cpp
     peg-parser/simple-tokenize.cpp
@@ -422,6 +442,7 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_include_directories(test-moe-residency PRIVATE ${CMAKE_SOURCE_DIR}/src)
 endif()
 llama_build_and_test(test-arg-parser.cpp  LABEL behavior)
+llama_build_and_test(test-preset-profile.cpp  LABEL behavior)
 llama_build_and_test(test-quantize-target.cpp  LABEL quantize  LINK llama)
 llama_build_and_test(test-model-resolution.cpp  LABEL behavior)
 llama_build_and_test(test-kv-ssd-user-isolation.cpp)

@@ -9,9 +9,12 @@
 #include "../tools/server/server-task.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <regex>
 #include <string>
 #include <thread>
@@ -222,6 +225,116 @@ static void test_sse(testing & t) {
     });
 }
 
+static void test_responses_created_at(testing & t) {
+    constexpr std::time_t created_at = 123456789;
+    task_result_state state({}, created_at);
+
+    const auto progress = [&]() {
+        server_task_result_cmpl_partial result{};
+        result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+        result.is_progress = true;
+        result.update(state);
+        return result.to_json();
+    };
+    const auto check_event = [&](const std::string & type, const json & event) {
+        t.assert_equal("event", type, event.at("event").get<std::string>());
+        const auto & response = event.at("data").at("response");
+        t.assert_equal(type + " id", state.oai_resp_id, response.at("id").get<std::string>());
+        t.assert_equal(type + " created_at", created_at, response.at("created_at").get<std::time_t>());
+    };
+    const json first = progress();
+    check_event("response.created", first.at(0));
+    check_event("response.in_progress", first.at(1));
+    check_event("response.in_progress", progress().at(0));
+
+    server_task_result_cmpl_final result{};
+    result.res_type = TASK_RESPONSE_TYPE_OAI_RESP;
+    result.update(state);
+    result.stream = true;
+    check_event("response.completed", result.to_json().back());
+    result.stream = false;
+    t.assert_equal("non-streaming created_at", created_at, result.to_json().at("created_at").get<std::time_t>());
+}
+
+static void test_responses_reasoning_history(testing & t) {
+    const json history = json::parse(R"([
+        {"role": "user", "content": "Check stock."},
+        {"type": "message", "id": "msg_stock", "role": "assistant", "content": [{"type": "output_text", "text": "Checking."}]},
+        {"type": "function_call", "name": "inventory", "arguments": "{}", "call_id": "call_stock"},
+        {"type": "function_call_output", "call_id": "call_stock", "output": "Two."},
+        {"role": "user", "content": "Reserve one."}
+    ])");
+    const json placeholder = {{"type", "reasoning"}, {"id", "rs_empty"}, {"summary", json::array()}};
+    json plaintext = placeholder;
+    plaintext["id"] = "rs_text";
+    plaintext["content"] = json::array({json{{"type", "reasoning_text"}, {"text", "Use inventory."}}});
+
+    const json content_fields[]   = {json::object(), {{"content", nullptr}}, {{"content", json::array()}}};
+    const json encrypted_fields[] = {json::object(), {{"encrypted_content", nullptr}}, {{"encrypted_content", ""}}};
+    const json invalid_fields[] = {
+        {{"summary", json::array({json{{"type", "summary_text"}, {"text", "Stock note."}}})}},
+        {{"encrypted_content", "opaque"}, {"content", json::array()}},
+        {{"extra", "saved text"}},
+        {{"content", json::object()}},
+        {{"content", json::array({json{{"type", "reasoning_text"}}})}},
+        {{"id", ""}},
+        {{"status", "unknown"}},
+    };
+
+    for (const std::string model : {"gpt-oss-20b", "gemma-4-26b-a4b"}) {
+        const auto messages = [&](const json & input) {
+            return server_chat_convert_responses_to_chatcmpl({{"model", model}, {"input", input}}).at("messages");
+        };
+        const auto replay = [&](const json & items, size_t position = 2) {
+            json input = json::array();
+            for (size_t i = 0; i < history.size(); ++i) {
+                if (i == position) {
+                    input.insert(items);
+                }
+                input.push_back(history.at(i));
+            }
+            return messages(input);
+        };
+        const auto set_fields = [](json & item, const json & fields) {
+            for (const auto & [key, value] : fields.items()) {
+                item[key] = value;
+            }
+        };
+        const json expected = messages(history);
+        t.assert_true(model + " assistant ID", expected.at(1).at("id") == "msg_stock");
+        t.assert_true(model + " call ID", expected.at(1).at("tool_calls").at(0).at("id") == "call_stock");
+        t.assert_true(model + " tool result ID", expected.at(2).at("tool_call_id") == "call_stock");
+        for (const json & content : content_fields) {
+            for (const json & encrypted : encrypted_fields) {
+                json item = placeholder;
+                set_fields(item, content);
+                set_fields(item, encrypted);
+                t.assert_true(model + " ignores " + item.dump(), replay(json::array({item})) == expected);
+            }
+        }
+
+        const json with_plaintext = replay(json::array({plaintext}));
+        t.assert_true(model + " parses plaintext", with_plaintext.at(1).at("reasoning_content") == "Use inventory.");
+        t.assert_true(model + " preserves plaintext", replay(json::array({plaintext, placeholder})) == with_plaintext);
+
+        json leading = placeholder;
+        leading["status"] = "completed";
+        t.assert_true(model + " no leading assistant", replay(json::array({leading}), 0) == expected);
+
+        for (const json & fields : invalid_fields) {
+            json item = placeholder;
+            set_fields(item, fields);
+            bool rejected = false;
+            try {
+                replay(json::array({item}));
+            } catch (const std::invalid_argument &) {
+                rejected = true;
+            }
+            t.assert_true(model + " rejects " + item.dump(), rejected);
+        }
+    }
+}
+
 static void test_json_helpers(testing & t) {
     t.test("json_is_array_of_numbers", [](testing & t) {
         t.assert_true("ints",         json_is_array_of_numbers(json::array({1, 2, 3})));
@@ -346,6 +459,84 @@ static void test_server_prompt_reuse(testing & t) {
         res = prompt.get_reuse(95, true, 8, pos_min, false);
         t.assert_true("cut at 95, no checkpoint", res.ckpt == nullptr);
         t.assert_equal("cut at 95, n_past", 0, res.n_past);
+    });
+}
+
+// the checkpoint buffers of a context come from a pool
+static void test_common_state_pool(testing & t) {
+    t.test("get and put", [](testing & t) {
+        common_state_pool pool(2);
+
+        common_state_data a = pool.get(1000);
+        t.assert_equal("first buffer, size", (size_t) 1000, a.size());
+        t.assert_equal("first buffer, no free buffer", (size_t) 0, pool.n_free());
+
+        const uint8_t * ptr = a.data();
+        pool.put(std::move(a));
+        t.assert_true("put empties the buffer", a.empty());
+        t.assert_equal("one free buffer", (size_t) 1, pool.n_free());
+
+        common_state_data b = pool.get(1000);
+        t.assert_true("the free buffer is taken", b.data() == ptr);
+        t.assert_equal("the free buffer is taken, size", (size_t) 1000, b.size());
+        t.assert_equal("the free buffer is taken, no free buffer", (size_t) 0, pool.n_free());
+
+        // the size of the pool is the size of the first get()
+        pool.put(common_state_data(999));
+        t.assert_equal("other size is not kept", (size_t) 0, pool.n_free());
+
+        pool.put(std::move(b));
+        common_state_data c = pool.get(1001);
+        t.assert_equal("other size, new buffer", (size_t) 1001, c.size());
+        t.assert_true("other size, the free buffer stays", c.data() != ptr && pool.n_free() == 1);
+
+        // at most n_max free buffers
+        pool.put(common_state_data(1000));
+        pool.put(common_state_data(1000));
+        t.assert_equal("full pool", (size_t) 2, pool.n_free());
+
+        pool.clear();
+        t.assert_equal("clear frees the buffers", (size_t) 0, pool.n_free());
+
+        // a checkpoint that was cleared gives back an empty buffer
+        pool.put(common_state_data());
+        t.assert_equal("empty buffer is not kept", (size_t) 0, pool.n_free());
+    });
+
+    t.test("checkpoint gives its buffers back", [](testing & t) {
+        auto pool_tgt = std::make_shared<common_state_pool>(4);
+        auto pool_dft = std::make_shared<common_state_pool>(4);
+
+        auto ckpt = common_prompt_checkpoint_init(pool_tgt, pool_dft);
+        ckpt->data_tgt = pool_tgt->get(4096);
+        ckpt->data_dft = pool_dft->get(64);
+        const uint8_t * ptr_tgt = ckpt->data_tgt.data();
+        const uint8_t * ptr_dft = ckpt->data_dft.data();
+
+        // the prompt cache shares the checkpoint with the slot, the buffers go back when both drop it
+        server_prompt slot;
+        slot.checkpoints.push_back(std::move(ckpt));
+        server_prompt cached = slot.clone();
+
+        slot.clear();
+        t.assert_equal("cached checkpoint keeps its buffer", (size_t) 0, pool_tgt->n_free());
+
+        cached.clear();
+        t.assert_equal("target buffer back", (size_t) 1, pool_tgt->n_free());
+        t.assert_equal("draft buffer back", (size_t) 1, pool_dft->n_free());
+
+        auto next = common_prompt_checkpoint_init(pool_tgt, pool_dft);
+        next->data_tgt = pool_tgt->get(4096);
+        next->data_dft = pool_dft->get(64);
+        t.assert_true("next checkpoint, same target buffer", next->data_tgt.data() == ptr_tgt);
+        t.assert_true("next checkpoint, same draft buffer", next->data_dft.data() == ptr_dft);
+    });
+
+    t.test("checkpoint without pools", [](testing & t) {
+        auto ckpt = common_prompt_checkpoint_init(nullptr, nullptr);
+        ckpt->data_tgt.resize(16);
+        t.assert_equal("size", (size_t) 16, ckpt->size());
+        ckpt.reset();
     });
 }
 
@@ -1214,6 +1405,52 @@ static void test_responses_time_limit(testing & t) {
     t.assert_true("SSE matching reason", streamed.at("incomplete_details") == response.at("incomplete_details"));
 }
 
+static void test_queue_cancel_order(testing & t) {
+    auto dispatch_order = [](const std::vector<int> & posted) {
+        server_queue q;
+        std::vector<int> handled;
+        std::mutex mutex;
+        std::condition_variable cv;
+        int declined = -1;
+        constexpr int cancel = 30;
+        q.on_new_task([&](server_task && task, bool yielding) {
+            if (yielding) {
+                std::lock_guard<std::mutex> lock(mutex);
+                declined = task.id;
+                cv.notify_one();
+                return false;
+            }
+            handled.push_back(task.id);
+            if (handled.size() == posted.size()) {
+                q.terminate();
+            }
+            return true;
+        });
+        q.on_update_slots([&] {
+            q.yield_to_queue([&] {
+                for (int id : posted) {
+                    server_task task(id == cancel ? SERVER_TASK_TYPE_CANCEL : SERVER_TASK_TYPE_COMPLETION);
+                    task.id = id;
+                    task.id_target = id == cancel ? 10 : -1;
+                    q.post(std::move(task), id == cancel);
+                    std::unique_lock<std::mutex> lock(mutex);
+                    if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return declined == id; })) {
+                        q.terminate();
+                        return;
+                    }
+                }
+            });
+        });
+        q.start_loop();
+        return handled;
+    };
+    const std::vector<int> cancel_first = {30, 21, 22};
+    const std::vector<int> no_cancel = {21, 22};
+    t.assert_true("retry before cancel", dispatch_order({21, 22, 30}) == cancel_first);
+    t.assert_true("cancel before retry", dispatch_order(cancel_first) == cancel_first);
+    t.assert_true("normal FIFO", dispatch_order(no_cancel) == no_cancel);
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1226,12 +1463,16 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    t.test("queue_cancel_order",             test_queue_cancel_order);
     t.test("server_tokens",                   test_server_tokens);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
+    t.test("responses_created_at",            test_responses_created_at);
+    t.test("responses_reasoning_history",     test_responses_reasoning_history);
     t.test("json_helpers",                    test_json_helpers);
     t.test("lora_helpers",                    test_lora_helpers);
     t.test("server_prompt_reuse",             test_server_prompt_reuse);
+    t.test("common_state_pool",               test_common_state_pool);
     t.test("server_pipe",                     test_server_pipe);
     t.test("server_response_terminate",       test_server_response_terminate);
     t.test("decision_escape",                 test_decision_escape);
