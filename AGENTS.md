@@ -328,6 +328,17 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   *seen* (up to `n_keep()`, three quarters of the budget), and only the rest come from the file, where
   `add()` never gives up the first `n/4` entries. The file's head matters, its tail does not, so any
   sane frequency list captures most of the win and the exact corpus is a ~3 point refinement.
+- **Deploy 32768 rows, not 16384, because the width trades acceptance and only 32768 restores it.**
+  One binary, one `strata` (Python) ranking file, four workload types it was not built from, 220
+  tokens at temperature 0: tg in tok/s with acceptance in brackets, base / 8192 / 16384 / 32768 —
+  code 70.1 (60%) / 78.2 (51%) / 80.7 (54%) / **82.9 (58%)**; prose 57.4 (40%) / 64.5 (35%) /
+  66.5 (38%) / **66.6 (40%)**; math 76.7 (68%) / 90.2 (66%) / 89.0 (66%) / **89.6 (68%)**; JSON
+  69.9 (65%) / 81.7 (65%) / 80.6 (65%) / **82.4 (65%)**. All the way from +12% to +19%, generated
+  text byte-identical to the unlisted arm on every workload and every width. 32768 is best or tied
+  everywhere and puts acceptance back on the unlifted baseline, so it is the deployable setting:
+  the extra head rows cost ~0.18 ms of a ~13 ms step and buy back the acceptance that 8192 and
+  16384 lose. A single-workload reading said 16384 was enough; that was measuring one row of this
+  table.
 - **65535 rows is the ceiling, and it used to be a crash.** The row product dispatches one workgroup
   per row on the y axis, so `--spec-draft-shortlist-n 65536` asked for (1, 65536, 1) workgroups on a
   device that allows (4294967295, 65535, 65535) and aborted while the server loaded; 65535 loads.
