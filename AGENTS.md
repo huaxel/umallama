@@ -404,10 +404,31 @@ paired ratio with its range, and treat anything under ~2% as nothing.
 The Vulkan perf logger cannot price an op. Its rows carry queue latency and can double-count
 (`GGML_VK_PERF_LOGGER_CONCURRENT` has produced per-op sums above the wall time): it has inflated
 `REPEAT` 178x, `RMS_NORM` 60x, the thin-M GEMM 2.1x and the HC up-mix 1.9x, and flipped the sign on
-`GATED_DELTA_NET`. `FLASH_ATTN_EXT` looked like 13.2% of a chunk and measured at 1%. It also inflates
+`GATED_DELTA_NET`. It also inflates
 individual shapes: `q5_K m=512 k=2048` read 14.5 ms per call and `q5_K m=2048 k=4096` 5.9 ms, where
 the same shapes isolated over best-of-30 cost 6.5 and 27 us per call, and its per-op rows summed past
 the wall time of the very same run. Use it to find candidates, never to size them, and never per shape.
+
+Flash attention is a large share of prefill at depth, and a KV-cache-type swap cannot tell you that.
+`FLASH_ATTN_EXT` is 8.0%, 16.0% and 19.2% of a 1024-token chunk at kv 2048, 5120 and 8192 (Qwen4-35B-A3B,
+`-ub 1024 -fa 1`, chunk totals 593/651/691 ms). An earlier note recorded it at 1% on the strength of a
+`-ctk/-ctv f16` vs `q8_0` A/B that moved prefill by +0.5%; that test measures nothing, because
+`use_dequant_kv` dequantises quantized KV into f16 scratch once and then runs FA as f16 either way
+(`k_type_eff = GGML_TYPE_F16`), so both arms execute identical attention math. The row's printed
+GFLOPS is also unusable — it reports above this device's peak. Vary the op, not the storage type.
+
+Prefill attention scans the whole KV range regardless of causality. `flash_attn_base.glsl:208` sets
+`end_j = CEIL_DIV(min(KV, (split_k_index + 1) * p.split_kv), Bc)` from `split_kv`, not from the tile's
+own token position, so every workgroup reads and scores every KV block and the causal triangle is
+recovered only by multiplying with the mask. The block skip that would remove those blocks exists —
+`flash_attn_cm1.comp:249` reads a 2-bit-per-block descriptor and `continue`s on
+`MASK_OPT_ALL_NEG_INF` — but the host disables it for this model at `ggml-vulkan.cpp:11093`, and the
+comment there says why: "With GQA every tile reads the mask opt bits of row block 0, so that block has
+to hold all query rows", i.e. `flash_attn_base.glsl:196-203` sets `i = 0` in the `gqa_ratio > 1`
+branch, so `mo_offset = mo_stride * i` never advances past the first row block. Qwen4 is GQA 8:1, so
+prefill gets no block skip at all. Making `i` follow the workgroup's own row block is the fix, and it
+is also what would restore the triangular saving: at kv 8192 with 1024 query rows roughly half of the
+(q-block, kv-block) pairs are provably masked out.
 
 A harness that submits once per measurement cannot price a small op: one submit costs 25-30 us here,
 which sits on a 4.7 MB read. The same `MUL_MAT_ID` reports 62-71 GB/s alone and 175-211 GB/s with
