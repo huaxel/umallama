@@ -416,8 +416,20 @@ working set exceeds the 32 MB MALL: a 4.7 MB dense read measures 118 GB/s and a 
 small harness mostly measures its own cache.
 
 An isolated kernel at parity does not make the graph at parity. Every kernel here has measured at or
-above the fork's rate while end-to-end prefill was 1.4x slower; the difference was 2141 dispatches
-against 1575, not kernel speed.
+above the fork's rate while end-to-end prefill was 1.4x slower; the difference is dispatch count, not
+kernel speed. It was 2141 per 1024-token chunk before the cooperative-matrix family was restored and
+2079 after (`-ub 1024 -fa 1`, Qwen4-35B-A3B UD-Q4_K_XL), against 1575 for halo-box: the recovery came
+from the two MoE fusions deleting whole passes rather than from fewer launches, since it removed only
+62 dispatches per chunk (2141 -> 2079) while adding 18% throughput.
+
+bf16 weights have no cooperative-matrix path on gfx1151, and there is no runtime dtype override to
+dodge it: `-ot` in this tree sets *buffer placement* only, so a float type there is rejected
+("unrecognized buffer type 'f16'"). Qwen4 carries exactly 24 bf16 tensors — the ten
+`blk.N.indexer.{q,k}_proj.weight` pairs, `blk.1.ple_key.weight` and `blk.1.ple_value.weight` — and they
+are the four bf16 rows in the prefill budget, 16.03 ms of a 593 ms chunk at 3-5 TFLOPS where the q8_0
+rows run 17-26. A bf16 tensor measures 2.1x its f16 twin at the same shape (recorded 2026-12-13), so
+converting them offline buys ~1.4%, and because both types are 2 bytes per element the conversion is
+in-place on the tensor data plus the type field, with no offset changes.
 
 Confirm a feature engaged, separately from confirming its output. `test_qwen4_hc_site` compares
 against the CPU reference and passes with the fusion disabled, so a green oracle says nothing about
