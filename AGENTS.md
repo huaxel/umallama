@@ -497,6 +497,16 @@ kernel speed. It was 2141 per 1024-token chunk before the cooperative-matrix fam
 from the two MoE fusions deleting whole passes rather than from fewer launches, since it removed only
 62 dispatches per chunk (2141 -> 2079) while adding 18% throughput.
 
+Fusion *coverage* is not the gap either. This Vulkan backend has 23 fusion call sites against upstream
+CUDA's 22 in the same tree, and the hyper-connection gate chain is fused identically in both (`SCALE,
+UNARY, SCALE, DSV4_HC_POST` and the 3-node form, `fusion.cu:1192`/`1212` against
+`ggml-vulkan.cpp:17146`/`17159`), so "port upstream's hc fusion" is a no-op. `ggml_can_fuse_subgraph_ext`
+in `ggml.c:8059` is the upstream mechanism for a chain whose interior node has an outside reader: a node
+listed in `outputs` is exempt from the use-count rule, which is exactly the wall the post+norm fold hit.
+Vulkan uses it once; CUDA uses it nine times. The largest CUDA-only fusion, `ssm_conv` absorbing its
+concat and its state store (10 nodes on the replay path, 6 without rollback, non-contiguous indices, two
+outputs), is capped at `n_t <= 32` and so declines at prefill: it is a decode lever, not a prefill one.
+
 bf16 weights have no cooperative-matrix path on gfx1151, and there is no runtime dtype override to
 dodge it: `-ot` in this tree sets *buffer placement* only, so a float type there is rejected
 ("unrecognized buffer type 'f16'"). Qwen4 carries exactly 24 bf16 tensors — the ten
