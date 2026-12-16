@@ -1919,7 +1919,7 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
 
     const int32_t n_vocab = model.vocab.n_tokens();
 
-    // only the MTP graph of qwen35moe takes the list
+    // only the MTP graph of qwen35moe and of qwen4exp takes the list
     ggml_backend_dev_t dev = model.dev_output();
 
     const ggml_tensor * head = nullptr;
@@ -1927,10 +1927,14 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
         const auto & nextn = model.layers[model.hparams.n_layer()].nextn;
         head = nextn.shared_head_head ? nextn.shared_head_head : model.output;
     }
+    if (model.arch == LLM_ARCH_QWEN4EXP && model.layers.size() > (size_t) model.hparams.n_layer()) {
+        // the MTP block of qwen4exp reads the output head as it is
+        head = model.output;
+    }
 
     const char * why =
         cparams.ctx_type != LLAMA_CONTEXT_TYPE_MTP                           ? "the context is not an MTP context" :
-        model.arch != LLM_ARCH_QWEN35MOE                                     ? "only the MTP head of qwen35moe takes a row list" :
+        model.arch != LLM_ARCH_QWEN35MOE && model.arch != LLM_ARCH_QWEN4EXP   ? "only the MTP head of qwen35moe and of qwen4exp takes a row list" :
         model.devices.size() != 1 || model.devices.front().is_meta           ? "the model is not on one plain device" :
         model.has_tensor_overrides()                                         ? "tensor overrides are set (-ot, --cpu-moe)" :
         dev == nullptr || dev != model.devices.front().dev                   ? "the output head is not on the device" :
