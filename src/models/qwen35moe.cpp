@@ -1,5 +1,13 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 #include "llama-memory-recurrent.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
 void llama_model_qwen35moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
@@ -536,6 +544,53 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_ffn(ggml_tensor * cur, c
     return cur;
 }
 
+// a graph of the MTP head without outputs only stores K and V
+// such a graph is the catch-up after a target decode: nothing reads what the block computes for these tokens,
+// later graphs only need their K and V, and those do not depend on the attention or on the feed-forward
+static bool q35moe_mtpstore(const llama_cparams & cparams, const int64_t n_outputs) {
+    static const bool enabled = [] {
+        const char * p = getenv("LLAMA_QWEN35MOE_MTPSTORE");
+        return !p || strcmp(p, "0") != 0;
+    }();
+    if (!enabled || n_outputs != 0) {
+        return false;
+    }
+
+    const char * why =
+        cparams.training                                             ? "the graph is for training" :
+        cparams.cb_eval != nullptr                                   ? "an eval callback is set" :
+        cparams.embeddings                                           ? "the context outputs embeddings" :
+        cparams.embeddings_nextn && !cparams.embeddings_nextn_masked ? "the hidden rows of all tokens are read" : nullptr;
+
+    // one line when it is used, one per reason when it is not (string literals)
+    static std::atomic<const char *> logged { nullptr };
+    const char * state = why != nullptr ? why : "used";
+    if (logged.exchange(state) != state) {
+        if (why != nullptr) {
+            LLAMA_LOG_WARN("qwen35moe: MTP store-only is not used: %s\n", why);
+        } else {
+            LLAMA_LOG_INFO("qwen35moe: MTP graphs without outputs only store K and V\n");
+        }
+    }
+
+    return why == nullptr;
+}
+
+// an MTP graph that keeps the whole head although a row list is set, once per reason (a string literal) with the graph it first happens for
+static void q35moe_log_rows_off(const char * why, const int64_t n_out, const int64_t n_rows) {
+    static std::mutex mutex;
+    static std::vector<const char *> seen;
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const char * s : seen) {
+        if (s == why) {
+            return;
+        }
+    }
+    seen.push_back(why);
+    LLAMA_LOG_WARN("qwen35moe: an MTP graph with %lld outputs computes the whole output head, the logits row list (%lld rows, --spec-draft-shortlist) is not used there: %s\n",
+            (long long) n_out, (long long) n_rows, why);
+}
+
 // LLM_GRAPH_TYPE_DECODER_MTP draft head for Qwen3.5/3.6 MoE
 llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     : llm_graph_context(params) {
@@ -581,8 +636,10 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     res->add_input(std::move(inp));
 
+    const bool store_only = q35moe_mtpstore(cparams, n_outputs);
+
     ggml_tensor * inp_pos     = build_inp_pos();
-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    ggml_tensor * inp_out_ids = store_only ? nullptr : build_inp_out_ids();
 
     auto * inp_attn = build_attn_inp_kv();
 
@@ -635,6 +692,35 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
 
     Qcur = build_rope(Qcur, inp_pos, il);
     Kcur = build_rope(Kcur, inp_pos, il);
+
+    if (store_only) {
+        // the K and V nodes of build_attn() in its order, without the query and the attention
+        const auto * mctx_cur = inp_attn->mctx;
+
+        if (inp_attn->self_k_rot[il]) {
+            Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp_attn->self_k_rot[il]);
+        }
+        if (inp_attn->self_v_rot[il]) {
+            Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp_attn->self_v_rot[il]);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_k_scale(il)) {
+            Kcur = ggml_div(ctx0, Kcur, scale);
+        }
+        if (ggml_tensor * scale = mctx_cur->get_v_scale(il)) {
+            Vcur = ggml_div(ctx0, Vcur, scale);
+        }
+
+        ggml_build_forward_expand(gf, Vcur);
+        ggml_build_forward_expand(gf, Kcur);
+
+        const auto & k_idxs = inp_attn->get_k_idxs();
+        const auto & v_idxs = inp_attn->get_v_idxs();
+
+        ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, Kcur, k_idxs, il));
+        ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, Vcur, v_idxs, il));
+
+        return;
+    }
 
     const float kq_scale = hparams.f_attention_scale == 0.0f
             ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
@@ -713,7 +799,53 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     if (model.d2t) {
         GGML_ASSERT(head_w->ne[1] == model.d2t->ne[0] && "QWEN MTP: selected LM head output dimension must match d2t draft vocabulary size");
     }
-    cur = build_lora_mm(head_w, cur);
+
+    // row list (llama_set_logits_rows()): the head as one 1-row matrix per token id, the list of the output's sequence picks the rows
+    // the products of the picked rows are the ones of the whole head; the samplers map the list entries back to token ids
+    const int64_t n_out = cur->ne[1];
+    const bool head_plain = loras->empty() && hdmd == nullptr &&
+        (prec_policy.prec_acc.count(head_w) == 0 && prec_policy.prec_src1.count(head_w) == 0);
+    bool all_sampled = !samplers.empty();
+    std::vector<llama_seq_id> seq_out; // sequence of each output
+    for (uint32_t i = 0; i < ubatch.n_tokens && all_sampled; ++i) {
+        all_sampled = !ubatch.output[i] || (ubatch.n_seq_id[i] == 1 && samplers.count(ubatch.seq_id[i][0]) > 0);
+        if (all_sampled && ubatch.output[i]) {
+            seq_out.push_back(ubatch.seq_id[i][0]);
+        }
+    }
+    const bool seq_ok = logits_rows != nullptr && (int64_t) seq_out.size() == n_out &&
+        std::all_of(seq_out.begin(), seq_out.end(), [&](llama_seq_id s) { return s >= 0 && s < logits_rows->ne[1]; });
+    const char * rows_off = logits_rows == nullptr || n_out < 1 ? nullptr :
+        model.d2t != nullptr                                     ? "the model has a draft vocabulary mapping" :
+        !loras->empty()                                          ? "a LoRA adapter is in use" :
+        !head_plain                                              ? "the output head has a scale, a rotation or a precision policy" :
+        ggml_n_dims(head_w) != 2 || !ggml_is_contiguous(head_w)  ? "the output head is not a plain matrix" :
+        !all_sampled                                             ? "an output has no backend sampler" :
+        !seq_ok                                                  ? "an output has no list of its sequence" :
+        n_out > 8                                                ? "more than 8 outputs" :
+        n_out*logits_rows->ne[0] > head_w->ne[1]                 ? "outputs x rows is above the vocabulary size" : nullptr;
+    if (rows_off != nullptr) {
+        q35moe_log_rows_off(rows_off, n_out, logits_rows->ne[0]);
+    }
+    if (logits_rows != nullptr && n_out >= 1 && rows_off == nullptr) {
+        const int64_t n_rows = logits_rows->ne[0];
+
+        ggml_tensor * head_rows = ggml_reshape_3d(ctx0, head_w, head_w->ne[0], 1, head_w->ne[1]);
+
+        ggml_tensor * h_out = cur;
+        cur = nullptr;
+        for (int64_t i = 0; i < n_out; ++i) {
+            ggml_tensor * ids = ggml_view_2d(ctx0, logits_rows, n_rows, 1, logits_rows->nb[1], seq_out[i]*logits_rows->nb[1]);
+            ggml_tensor * h_i = n_out == 1 ? h_out : ggml_view_1d(ctx0, h_out, h_out->ne[0], i*h_out->nb[1]);
+            ggml_tensor * l_i = ggml_mul_mat_id(ctx0, head_rows, ggml_reshape_3d(ctx0, h_i, h_out->ne[0], 1, 1), ids);
+            l_i = ggml_reshape_2d(ctx0, l_i, n_rows, 1);
+            cur = cur == nullptr ? l_i : ggml_concat(ctx0, cur, l_i, 1);
+        }
+
+        res->t_logits_rows = logits_rows;
+    } else {
+        cur = build_lora_mm(head_w, cur);
+    }
     cb(cur, "result_output", -1);
 
     if (model.d2t) {
