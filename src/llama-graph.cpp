@@ -1635,6 +1635,7 @@ void llm_graph_result::reset() {
     t_embd_pooled = nullptr;
     t_embd_span   = nullptr;
     t_h_nextn     = nullptr;
+    t_logits_rows = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1811,6 +1812,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    logits_rows      (params.logits_rows),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -4254,7 +4256,6 @@ ggml_tensor * llm_graph_context::build_rs(
                bool   in_place,
                bool   from_cache) const {
 
-    GGML_UNUSED(rs_size);
     ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
 
     // Clear a single state which will then be copied to the other cleared states.
@@ -4294,6 +4295,21 @@ ggml_tensor * llm_graph_context::build_rs(
         ggml_cpy(ctx0,
             states_extra,
             ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
+
+    // an extra state can be a cell that find_slot() moved, its rollback snapshots must move with it
+    // snapshot k of cell c is row k*rs_size + c, and s_copy() gives the row of snapshot 0 for an extra state
+    const int64_t n_extra = n_rs - n_seqs;
+    const int64_t n_snap  = s->ne[1] / rs_size;
+    if (n_extra > 0 && n_snap > 1) {
+        ggml_tensor * extra_copy = ggml_view_1d(ctx0, state_copy, n_extra, (n_seqs - i0)*state_copy->nb[0]);
+        for (int64_t k = 1; k < n_snap; ++k) {
+            ggml_tensor * states_snap = ggml_view_2d(ctx0, states, state_size, rs_size, states->nb[1], k*rs_size*states->nb[1]);
+            ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0,
+                    ggml_get_rows(ctx0, states_snap, extra_copy),
+                    ggml_view_2d(ctx0, s, state_size, n_extra, s->nb[1], (k*rs_size + rs_head + n_seqs)*s->nb[1])));
+        }
+    }
 
     return output_states;
 }
@@ -4863,11 +4879,18 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
+            // with a row list the logits are indexed by list entry, the samplers map the entries to token ids with the list of the sequence
+            ggml_tensor * rows_seq = nullptr;
+            if (res->t_logits_rows != nullptr) {
+                GGML_ASSERT(seq_id >= 0 && seq_id < res->t_logits_rows->ne[1]);
+                rows_seq = ggml_view_1d(ctx0, res->t_logits_rows, res->t_logits_rows->ne[0], seq_id*res->t_logits_rows->nb[1]);
+            }
+
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
                 /*.probs        =*/ nullptr,
                 /*.sampled      =*/ nullptr,
-                /*.candidates   =*/ nullptr,
+                /*.candidates   =*/ rows_seq,
             };
 
             assert(sampler->iface->backend_apply);
