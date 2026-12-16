@@ -192,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --mtp-rows               Check the vocabulary row list of the MTP draft head (CPU, or -b <device>)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -329,12 +330,13 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0,
+        const uint32_t n_vocab_override = 0, const bool with_mtp = false) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
 
-    uint32_t n_vocab = 128;
+    uint32_t n_vocab = n_vocab_override > 0 ? n_vocab_override : 128;
     uint32_t n_embd  = 256;
     uint32_t n_head  = 2;
     uint32_t n_ff    = 384;
@@ -441,7 +443,11 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_CONTEXT_LENGTH,            n_ctx);
     ms.add_kv(LLM_KV_EMBEDDING_LENGTH,          n_embd);
     ms.add_kv(LLM_KV_FEATURES_LENGTH,           n_embd);
-    ms.add_kv(LLM_KV_BLOCK_COUNT,               n_layer);
+    ms.add_kv(LLM_KV_BLOCK_COUNT,               with_mtp ? n_layer + 1 : n_layer);
+    if (with_mtp) {
+        // one appended NextN block: n_layer_all counts it, n_layer() = n_layer_all - n_layer_nextn keeps the trunk
+        ms.add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,  uint32_t(1));
+    }
     ms.add_kv(LLM_KV_LEADING_DENSE_BLOCK_COUNT, uint32_t(1));
 
     if (arch == LLM_ARCH_K2_HORIZON) {
@@ -1044,10 +1050,12 @@ static llama_model_ptr get_model(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
         const llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER,
-        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false) {
+        const llama_model_tensor_buft_override * tensor_buft_overrides = nullptr, bool pos_invariant = false,
+        bool load_mtp = false) {
     GGML_ASSERT((gguf_ctx == nullptr) != (file == nullptr));
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
+    model_params.load_mtp = load_mtp;
     std::vector<ggml_backend_dev_t> devs_copy = devs;
     devs_copy.push_back(nullptr);
     model_params.devices = devs_copy.data();
@@ -2214,6 +2222,252 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// the row list of the MTP draft head (llama_set_logits_rows): the head is computed for n_rows vocabulary ids
+// instead of the whole vocabulary, and the logits of those rows must be the logits the whole head gives for
+// the same ids. Nothing else covers the graph, which is why the gate that admits a head type has no test.
+//   test-llama-archs --mtp-rows [-s seed] [-d stdev]
+static int test_mtp_rows(const size_t seed, const float stdev, const char * target_backend) {
+    // the row list takes 256 to n_vocab rows, so this fixture needs a vocabulary above that floor
+    const uint32_t n_vocab = 512;
+    const uint32_t n_rows  = 320;
+    const uint32_t n_tok   = 4;
+
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(LLM_ARCH_QWEN35MOE, true, 0, n_vocab, true);
+
+    // the row list takes one plain device with the output head on it
+    ggml_backend_dev_t dev = target_backend != nullptr
+        ? ggml_backend_dev_by_name(target_backend)
+        : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    if (dev == nullptr) {
+        LOG_ERR("%s: no device %s\n", __func__, target_backend != nullptr ? target_backend : "CPU");
+        return 1;
+    }
+
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev },
+            LLAMA_SPLIT_MODE_LAYER, nullptr, false, true);
+
+    if (llama_model_n_layer_nextn(model.get()) != 1) {
+        LOG_ERR("%s: the fixture has no NextN block (n_layer_nextn = %d)\n", __func__, llama_model_n_layer_nextn(model.get()));
+        return 1;
+    }
+
+    // the head is sampled on the backend: the row list only exists there, the logits and the token ids of
+    // the rows come back with llama_get_sampled_logits_ith() and llama_get_sampled_candidates_ith()
+    std::vector<llama_sampler_ptr> chains;
+
+    // one context per arm: top_k must not exceed the number of rows the arm computes, and the chain is fixed
+    // when the context is created
+    auto make_ctx = [&](int32_t n_rows_arm) {
+        llama_sampler_ptr chain(llama_sampler_chain_init(llama_sampler_chain_default_params()));
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(n_rows_arm));
+        llama_sampler_chain_add(chain.get(), llama_sampler_init_greedy());
+        chains.push_back(std::move(chain));
+
+        std::vector<llama_sampler_seq_config> samplers = {{0, chains.back().get()}};
+
+        llama_context_params ctx_params = llama_context_default_params();
+        ctx_params.n_ctx           = 0;
+        ctx_params.n_threads       = 4;
+        ctx_params.n_threads_batch = 4;
+        ctx_params.n_ubatch        = n_tok;
+        ctx_params.ctx_type        = LLAMA_CONTEXT_TYPE_MTP;
+        ctx_params.samplers        = samplers.data();
+        ctx_params.n_samplers      = samplers.size();
+
+        return llama_context_ptr(llama_init_from_model(model.get(), ctx_params));
+    };
+
+    llama_context_ptr lctx_ref = make_ctx((int32_t) n_vocab);
+    if (!lctx_ref) {
+        LOG_ERR("%s: failed to create the MTP context\n", __func__);
+        return 1;
+    }
+
+    const int32_t n_embd = llama_model_n_embd(model.get());
+
+    // the draft input is the target hidden state of each token; any values serve, both arms see the same ones
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0f, stdev);
+    std::vector<float> state((size_t) n_tok * n_embd);
+    for (auto & v : state) {
+        v = dist(rng);
+    }
+
+    std::vector<llama_token> tokens(n_tok);
+    for (uint32_t i = 0; i < n_tok; ++i) {
+        tokens[i] = (llama_token) (rng() % n_vocab);
+    }
+
+    // decode one arm: rows == nullptr asks the whole vocabulary, otherwise only the given ids get a row
+    std::vector<llama_token> ids;
+    std::vector<float>       logits;
+
+    auto decode = [&](llama_context * ctx, const std::vector<llama_token> * rows) {
+        ids.clear();
+        logits.clear();
+
+        if (rows == nullptr ? !llama_set_logits_rows(ctx, nullptr, 0)
+                            : !llama_set_logits_rows(ctx, rows->data(), (int32_t) rows->size())) {
+            LOG_ERR("%s: the context did not take %s\n", __func__, rows == nullptr ? "the whole vocabulary" : "the row list");
+            return false;
+        }
+
+        common_batch batch(ctx);
+        for (uint32_t i = 0; i < n_tok; ++i) {
+            const int32_t idx = batch.add(tokens[i], (llama_pos) i, 0, i + 1 == n_tok);
+            batch.set_embd_state(idx, { state.data() + (size_t) i * n_embd, 1, (size_t) n_embd });
+        }
+
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            LOG_ERR("%s: failed to decode\n", __func__);
+            return false;
+        }
+
+        const int32_t        idx  = n_tok - 1;
+        const llama_token *  cids = llama_get_sampled_candidates_ith(ctx, idx);
+        const uint32_t      n_ids = llama_get_sampled_candidates_count_ith(ctx, idx);
+        const float *        lgs  = llama_get_sampled_logits_ith(ctx, idx);
+        const uint32_t      n_lgs = llama_get_sampled_logits_count_ith(ctx, idx);
+
+        if (cids == nullptr || lgs == nullptr || n_ids == 0 || n_ids != n_lgs) {
+            LOG_ERR("%s: no backend sampled logits (%u ids, %u logits)\n", __func__, n_ids, n_lgs);
+            return false;
+        }
+
+        ids.assign(cids, cids + n_ids);
+        logits.assign(lgs, lgs + n_lgs);
+
+        return true;
+    };
+
+    // the whole vocabulary, the reference
+    if (!decode(lctx_ref.get(), nullptr)) {
+        return 1;
+    }
+    if (ids.size() != n_vocab) {
+        LOG_ERR("%s: the whole vocabulary gave %zu rows, want %u\n", __func__, ids.size(), n_vocab);
+        return 1;
+    }
+
+    const std::vector<llama_token> ref_ids    = ids;
+    const std::vector<float>       ref_logits = logits;
+
+    const auto ref_logit = [&](llama_token id) {
+        const auto it = std::find(ref_ids.begin(), ref_ids.end(), id);
+        GGML_ASSERT(it != ref_ids.end());
+        return ref_logits[it - ref_ids.begin()];
+    };
+    const auto ref_argmax = [&](const std::vector<llama_token> & of) {
+        llama_token best = of[0];
+        for (const llama_token id : of) {
+            if (ref_logit(id) > ref_logit(best)) {
+                best = id;
+            }
+        }
+        return best;
+    };
+
+    // a subset: every row carries the logit the whole head gives for the same id, and the greedy pick is the
+    // best of the subset
+    std::vector<llama_token> rows(n_rows);
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        rows[i] = (llama_token) i;
+    }
+    std::shuffle(rows.begin(), rows.end(), rng);
+
+    llama_context_ptr lctx_rows = make_ctx((int32_t) rows.size());
+    if (!lctx_rows || !decode(lctx_rows.get(), &rows)) {
+        return 1;
+    }
+    if (ids.size() != n_rows) {
+        LOG_ERR("%s: the row list gave %zu rows, want %u\n", __func__, ids.size(), n_rows);
+        return 1;
+    }
+
+    std::vector<llama_token> sorted_ids = ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+
+    std::vector<llama_token> sorted_rows = rows;
+    std::sort(sorted_rows.begin(), sorted_rows.end());
+
+    if (sorted_ids != sorted_rows) {
+        LOG_ERR("%s: the context reports other ids than the row list\n", __func__);
+        return 1;
+    }
+
+    double worst = 0.0;
+    for (uint32_t i = 0; i < n_rows; ++i) {
+        const double err = std::fabs((double) logits[i] - (double) ref_logit(ids[i]));
+        worst = std::max(worst, err);
+    }
+
+    const llama_token greedy_rows = llama_get_sampled_token_ith(lctx_rows.get(), (int32_t) n_tok - 1);
+    const llama_token greedy_ref  = ref_argmax(rows);
+
+    LOG("%s: %u of %u rows, worst |logit - logit of the whole head| = %.2e, greedy %d (want %d)\n",
+        __func__, n_rows, n_vocab, worst, greedy_rows, greedy_ref);
+
+    if (!(worst <= 1e-3)) {
+        LOG_ERR("%s: a row carries another logit than the whole head (%.2e)\n", __func__, worst);
+        return 1;
+    }
+    if (greedy_rows != greedy_ref) {
+        LOG_ERR("%s: the row list picked %d, the whole head picks %d on the same rows\n", __func__, greedy_rows, greedy_ref);
+        return 1;
+    }
+
+    // the floor the API documents: 256 rows are taken, 255 are refused
+    {
+        std::vector<llama_token> rows_min(rows.begin(), rows.begin() + 256);
+        llama_context_ptr lctx_min = make_ctx((int32_t) rows_min.size());
+        if (!lctx_min) {
+            LOG_ERR("%s: failed to create the context of the floor arm\n", __func__);
+            return 1;
+        }
+        if (llama_set_logits_rows(lctx_min.get(), rows_min.data(), 255)) {
+            LOG_ERR("%s: 255 rows were taken, the list takes 256 to n_vocab\n", __func__);
+            return 1;
+        }
+        if (!decode(lctx_min.get(), &rows_min)) {
+            return 1;
+        }
+        if (ids.size() != 256 || llama_get_sampled_token_ith(lctx_min.get(), (int32_t) n_tok - 1) != ref_argmax(rows_min)) {
+            LOG_ERR("%s: the 256 row list does not pick the best of its rows\n", __func__);
+            return 1;
+        }
+        LOG("%s: 256 rows are taken, 255 are refused, greedy %d\n", __func__,
+            llama_get_sampled_token_ith(lctx_min.get(), (int32_t) n_tok - 1));
+    }
+
+    // the same with the top id dropped: a row list that maps an index to the wrong id gives another pick
+    const llama_token top = ref_argmax(ref_ids);
+
+    std::vector<llama_token> rows_wo_top;
+    rows_wo_top.reserve(n_vocab - 1);
+    for (uint32_t i = 0; i < n_vocab; ++i) {
+        if ((llama_token) i != top) {
+            rows_wo_top.push_back((llama_token) i);
+        }
+    }
+
+    llama_context_ptr lctx_wo_top = make_ctx((int32_t) rows_wo_top.size());
+    if (!lctx_wo_top || !decode(lctx_wo_top.get(), &rows_wo_top)) {
+        return 1;
+    }
+
+    const llama_token greedy_wo_top = llama_get_sampled_token_ith(lctx_wo_top.get(), (int32_t) n_tok - 1);
+    const llama_token want_wo_top   = ref_argmax(rows_wo_top);
+
+    LOG("%s: without row %d, greedy %d (want %d)\n", __func__, top, greedy_wo_top, want_wo_top);
+
+    if (greedy_wo_top != want_wo_top) {
+        LOG_ERR("%s: without the top row the list picked %d, want %d\n", __func__, greedy_wo_top, want_wo_top);
+        return 1;
+    }
+
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2228,6 +2482,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool mtp_rows = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2307,6 +2562,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--mtp-rows") == 0) {
+            mtp_rows = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2327,6 +2584,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (mtp_rows) {
+            return test_mtp_rows(seed, stdev, target_backend);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
