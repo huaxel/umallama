@@ -1893,6 +1893,7 @@ static bool logits_rows_form(const char * backend, ggml_type type, int64_t n_voc
     if (std::strcmp(backend, "ROCm") == 0 || std::strcmp(backend, "Vulkan") == 0) {
         return true;
     }
+
     // ggml-cpu plans one 8-byte row mapping per expert and requested row, so the mapping table alone is
     // n_vocab * n_rows * 8: 8 MiB for a test-sized 1024-token vocabulary, 2 GiB for a 248k one. Admit the
     // small case and decline the large one rather than letting the row list ask for gigabytes of work space.
@@ -1942,6 +1943,11 @@ bool llama_context::set_logits_rows(llama_seq_id seq_id, const llama_token * row
         head == nullptr                                                      ? "the model has no MTP head" :
         !logits_rows_form(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), head->type, n_vocab, n_rows)
                                                                              ? "the backend or the head type cannot take 1-row experts" :
+        // the row product dispatches one workgroup per row on the y axis, and Vulkan caps that count
+        // (maxComputeWorkGroupCount[1] is 65535 at least, which is what this device reports): above it the
+        // dispatch aborts rather than declining - measured on a 65536-row list, (1, 65536, 1) against a
+        // (4294967295, 65535, 65535) limit, while 65535 rows loads
+        n_rows > 65535                                                       ? "more than 65535 rows, the row product dispatches one workgroup per row" :
         rows == nullptr || n_rows < 256 || n_rows > n_vocab                  ? "the list must have 256 to n_vocab rows" :
         seq_id >= (llama_seq_id) cparams.n_seq_max                           ? "the sequence id is out of range" :
         seq_id >= 0 && (logits_rows == nullptr || logits_rows->ne[0] != n_rows) ? "no list of all sequences with this number of rows is set" : nullptr;
