@@ -281,6 +281,30 @@ static int ggml_cuda_parse_id(const char * devName) {
 }
 #endif // defined(GGML_USE_HIP)
 
+#if defined(GGML_USE_HIP)
+// HIP's default auto scheduling still busy-waits in the runtime while the GPU
+// runs, burning a core per stream; blocking sync waits in the kernel instead.
+// Measured on gfx1151: same prefill/decode throughput, about half the host
+// CPU time per request. GGML_CUDA_SCHED selects auto, blocking, yield or spin.
+static unsigned ggml_cuda_hip_sched_flags() {
+    const char * env = getenv("GGML_CUDA_SCHED");
+    if (env == nullptr || strcmp(env, "blocking") == 0) {
+        return hipDeviceScheduleBlockingSync;
+    }
+    if (strcmp(env, "auto") == 0) {
+        return 0;
+    }
+    if (strcmp(env, "yield") == 0) {
+        return hipDeviceScheduleYield;
+    }
+    if (strcmp(env, "spin") == 0) {
+        return hipDeviceScheduleSpin;
+    }
+    GGML_LOG_WARN("%s: unknown GGML_CUDA_SCHED='%s', using blocking\n", __func__, env);
+    return hipDeviceScheduleBlockingSync;
+}
+#endif
+
 static ggml_cuda_device_info ggml_cuda_init() {
     ggml_cuda_device_info info = {};
 
@@ -311,6 +335,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
                       __func__, info.device_count, GGML_CUDA_MAX_DEVICES);
         info.device_count = GGML_CUDA_MAX_DEVICES;
     }
+
+#if defined(GGML_USE_HIP)
+    const unsigned sched_flags = ggml_cuda_hip_sched_flags();
+    if (sched_flags != 0) {
+        int current_device = 0;
+        CUDA_CHECK(cudaGetDevice(&current_device));
+        for (int id = 0; id < info.physical_device_count; ++id) {
+            CUDA_CHECK(cudaSetDevice(id));
+            const hipError_t err_flags = hipSetDeviceFlags(sched_flags);
+            if (err_flags != hipSuccess) {
+                GGML_LOG_WARN("%s: hipSetDeviceFlags(%u) failed for device %d: %s\n", __func__, sched_flags, id,
+                              hipGetErrorString(err_flags));
+            }
+        }
+        CUDA_CHECK(cudaSetDevice(current_device));
+    }
+#endif
 
     // map each (virtual) device to a backing physical device (round-robin), assign each its index
     // among the (virtual) devices sharing that physical GPU, and store the per-physical share count
