@@ -872,6 +872,10 @@ void process_shaders() {
         string_to_spv("lightning_indexer_f32", "lightning_indexer.comp", li_dict, fp16);
     }
 
+    // prefill indexer on subgroup matrices, f32 keys of 128; the device must expose
+    // VK_KHR_cooperative_matrix for the pipeline to be created, the shader is always generated
+    string_to_spv("lightning_indexer_f32", "lightning_indexer_cm1.comp", {}, true, true);
+
     string_to_spv("rwkv_wkv7_f32", "wkv7.comp", merge_maps(base_dict, {{"A_TYPE", "float"}}));
 
     string_to_spv("gated_delta_net_f32", "gated_delta_net.comp", merge_maps(base_dict, {{"FLOAT_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}, {"USE_SUBGROUP_CLUSTERED", "1"}}));
