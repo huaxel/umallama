@@ -422,8 +422,11 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   release, and none of the four under `/opt/halo-box/releases` has `--spec-draft-shortlist` at all
   (`--help | grep -c` is 0 on each), so the flag exists only in this tree. Turning it on in
   production means moving the served engine to umallama's Vulkan build, which buys the +12..+19%
-  decode above and costs about 27% of prefill (1440-1655 against halo-box's 2152-2266 on the same
-  file and flags). That is a trade to make deliberately, not a flag to add; the shortlist pays off
+  decode above and costs about 27% of prefill on Qwen4 (1440-1655 against halo-box's 2152-2266 on the
+  same file and flags). On the served Qwen3.6-35B-A3B UD-Q4_K_M the prefill cost is only ~6%: pp4096
+  `-ub 1024 -fa 1`, q8_0 KV, rounds 2-4 interleaved (round 1 cold, discarded), halo-box `37eb4b27b`
+  2577.6 / 2611.4 / 2622.3 against umallama `6652de7ad` 2410.2 / 2476.3 / 2472.5 (0.94), tg64 at
+  parity (66-67 both). Qwen3.6 has no hc block, which was the largest Qwen4 prefill gap. That is a trade to make deliberately, not a flag to add; the shortlist pays off
   once this build is the served one for other reasons.
 - **65535 rows is the ceiling, and it used to be a crash.** The row product dispatches one workgroup
   per row on the y axis, so `--spec-draft-shortlist-n 65536` asked for (1, 65536, 1) workgroups on a
@@ -431,37 +434,21 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   `set_logits_rows()` now declines above 65535 with a warning and keeps the whole head. The abort also
   names the pipeline and both grids now, instead of a bare assert: that is what produced those numbers,
   and it needed `pipeline->name.c_str()` because the assert is printf-style.
-- **N-gram drafting is the biggest decode win on this box, and it composes with the shortlist.**
-  `--spec-type` takes a comma list, and the n-gram drafters cost no weight reads at all. Master's
-  binary, Qwen3.6-35B-A3B UD-Q4_K_M, `-ub 1024 -fa 1`, q8_0 KV and draft KV, `n_max 3`, `p_min 0.3`,
-  temperature 0, second pass of each prompt, two interleaved rounds, mean tok/s:
-
-  | config | code | prose | json | math |
-  |---|---:|---:|---:|---:|
-  | `draft-mtp` + 32768 list | 122.7 | 109.9 | 121.2 | 135.0 |
-  | `draft-mtp,ngram-mod` | 203.0 | 142.6 | 140.1 | 476.1 |
-  | `ngram-mod` alone | 421.2 | 88.0 | 104.6 | 384.9 |
-  | `draft-mtp,ngram-mod` + list | **214.8** | **161.1** | **153.9** | **483.1** |
-
-  at 200 output tokens. Over 500 tokens the advantage persists but shrinks as the text becomes novel:
-  `draft-mtp` + list 125.3 / 104.8 / 125.9 / 141.0 against `draft-mtp,ngram-mod` + list **141.0 /
-  137.5 / 140.5 / 267.8**, i.e. +11 to +90%, mean +38%. The gain tracks repetition, so it is largest
-  where the output restates structure (step-by-step maths, thinking scaffolds, code boilerplate) and
-  smallest on fresh prose.
-- **It is not degenerate copying, and on maths it is text-exact.** The 200-token maths arm produced the
-  **same continuation as plain MTP** (`sha 035d289916` in all four configs) at 40 tokens per step
-  against MTP's 3.39, which is also the strongest correctness evidence available: 195 drafts were
-  accepted with no token divergence from the non-ngram baseline. Code at 200 tokens with the list
-  reproduced master's MTP text exactly (`92d107af80`). Prose and JSON continuations differ from the
-  MTP-only text; read at 500 tokens they are equally coherent (2.0-2.1 kB, same structure, no loops,
-  no verbatim prompt reuse). Do not claim exactness for n-gram: it is a different, valid continuation
-  on everything except the maths case.
-- **Combining is not a pure fallback, which a source read got wrong.** `common_speculative_draft()`
-  loops the impls in `--spec-type` order and stops at the first non-empty draft, so the n-gram drafter
-  only drafts when MTP's `p_min 0.3` truncation returns nothing. In practice that is common and its
-  drafts are far longer: at 500 tokens `draft-mtp,ngram-mod` proposes 532 drafts to MTP's 462 and
-  reaches 3.8-4.3 tokens per step, and on maths it reaches 16.7. The order still matters, since
-  `ngram-mod,draft-mtp` would let the n-gram take every step it can fill.
+- **N-gram drafting is not a decode win on novel requests; the earlier 2-5x was replay.** `ngram-mod`
+  keeps its table across requests in one server, and the harness asked every prompt twice (warm-up,
+  then the measured pass) at temperature 0, so the measured pass was proposed its own earlier output.
+  First requests on a fresh server, Qwen3.6-35B-A3B UD-Q4_K_M, `n_max 3`, `p_min 0.3`, tg (accepted):
+  umallama `draft-mtp` prose 96.2 (130/193) and `draft-mtp,ngram-mod` 94.1 (130/193), identical
+  drafting; the same prompt again on that server reads 139.1, then 170.8, and code 97.9 then 341.9.
+  The served halo-box release behaves the same (prose 86.3, then 323.9). So `ngram-mod` pays only when
+  a request repeats text the server already generated (regeneration, rewrite-the-file edits); it is
+  not a general speedup, and the earlier table (203/476 tok/s, "+38% at 500 tokens", "text-exact on
+  maths") is withdrawn. The served release already ships `--spec-type draft-mtp,ngram-mod`
+  (`--help` lists it), so if repeated-output traffic matters it is a preset edit, not an engine move.
+  Rule: any cross-request drafter state invalidates warm-up-then-measure; measure first requests on a
+  fresh server, or vary the prompt between passes. The shortlist has no such state (repeat requests
+  read 108.9/111.0 on prose) and keeps +21% on first requests: prose 108.9 vs 96.2, code 123.9 vs
+  98.8, JSON 122.4 vs 97.4.
 - **32768 rows is the width peak on the served model too, and wider is worse.** The width curve had
   only ever been measured on Qwen4. On the production quant (Qwen3.6-35B-A3B-MTP UD-Q4_K_M), master's
   binary, `n_max 3`, `p_min 0.3`, two interleaved rounds of 200 tokens over code/prose/JSON, second
