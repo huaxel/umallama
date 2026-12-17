@@ -553,6 +553,31 @@ step decomposition has to come from wall clock and bytes instead.
 Pin the sampler before using text as an oracle. `llama-cli` samples by default, so two runs of one
 binary differ; with `--temp 0` the same binary is bit-identical across runs.
 
+The perf logger does not time the matmuls, so its totals are a fragment of the wall clock. It writes a
+`Vulkan Timings:` table to stderr per submission (`name: N x mean us = total us`), and on a decode
+request those tables sum to ~3.3 ms/token where the wall clock is ~18 ms/token, with no `MUL_MAT` row
+at all. So a per-op table describes only the non-matmul work, and "this op is 16% of the chunk" cannot
+come from it. Two practical traps: the tables are written on the submission and the process must exit
+cleanly, so a `SIGTERM` loses everything buffered (wrap the binary in `stdbuf -oL -eL`), and the
+logger's own header must be matched, not a guessed row regex.
+
+Separate "GPU busy" from "waiting between submissions" by differencing, not by a
+busy counter: `wall/token - logged GPU/token` over `submissions/token` gives the idle per submission.
+This localised a 17% decode regression to host-side wait rather than GPU work, with GPU/token and
+submissions/token identical across the two arms (3.25 vs 3.33 ms, 1.83 both).
+
+Upstream's generated epilogue planner (`ggml-vulkan-codegen.cpp`, `#33412`) costs ~17% of MTP decode on
+this box, and it is off by one env var. Qwen3.6-35B-A3B UD-Q4_K_XL, `-ub 1024 -fa 1`, q8_0 KV,
+`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.3`, 300 greedy tokens, interleaved
+rounds on one binary: 69.4 t/s with epilogues against 81.6 with `GGML_VK_DISABLE_CODEGEN=1` (+17.6%,
+both rounds agreeing), and on Qwen4-35B-A3B 61.6 against 71.8 (+15.9%). The same switch is a small win
+for the other two phases, so this is a trade, not a bug to revert blindly: AR decode 55.59 vs 53.87
+(+3.2%) and prefill 1722 vs 1711 (+0.7%), interleaved medians of three rounds each. Refusing one anchor
+class at a time recovers at most ~2% (mat-vec anchors alone +1.7%), so the cost is diffuse rather than
+one bad pattern, and the planner re-derives its plan far more often in an MTP step than in AR decode —
+1683 vs 256 replans per token, across 76 vs 4 distinct graph uids — which is a candidate mechanism, not
+a proven one.
+
 ---
 
 ## Commit Format
