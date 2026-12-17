@@ -436,6 +436,19 @@ machine, and a sequential A/B has produced both signs on the same pair of binari
 prefill read 1584 t/s in one order and 1437 in the other. Alternate the arms on one binary, report a
 paired ratio with its range, and treat anything under ~2% as nothing.
 
+A timing instrument must agree with its own counters, or it is measuring nothing. A wall-clock timer
+around the epilogue pipeline lookup read 2.3-3.2 ms per token, while the same patch's hit/compile
+counters recorded only ~551 resolutions across 65,569 timed calls - so the cost was being attributed to
+calls that early-return on a pointer compare. Likewise plan derivation, which the same patch timed
+separately, is 0.6-4.5 us per call and is not the cost. Discard such an instrument rather than
+interpreting the number.
+
+Graph shape is not a usable selector for backend work. `ggml_cgraph` on this base has no `n_tokens`
+field, and the output tensor's `ne[1]` reports 8192 for 14 graphs of a 150-token request, so rules keyed
+on it skip the wrong graphs. A census has to come from the graph loop itself:
+`GGML_VK_CODEGEN_TRACE`-style logging showed one MTP request running 11 graphs of ~5250 nodes with 4
+tokens plus 37 small graphs with 10 tokens, against 42 graphs of ~4000 nodes with 1 token for plain AR.
+
 The Vulkan perf logger cannot price an op. Its rows carry queue latency and can double-count
 (`GGML_VK_PERF_LOGGER_CONCURRENT` has produced per-op sums above the wall time): it has inflated
 `REPEAT` 178x, `RMS_NORM` 60x, the thin-M GEMM 2.1x and the HC up-mix 1.9x, and flipped the sign on
