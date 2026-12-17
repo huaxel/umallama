@@ -93,3 +93,46 @@ of MTP decode on `Qwen3.6-35B-A3B`.
 `spec-draft-n-max = 3`), set `GGML_VK_DISABLE_CODEGEN=1` in that service's environment. Recovering the
 loss while keeping the mechanism needs a fix inside the planner, not a graph-shape test, and that is
 unproven ground.
+
+## Mechanism found (2026-12-17): it is shaderc compile time, not runtime
+
+`GGML_VK_CODEGEN_VERBOSE=1` prints the shaderc and driver split per generated pipeline, and that
+settles it. One MTP request (10 tokens, served-model flags) produced **61 generated pipelines and
+1,451 ms of compilation, of which 1,407 ms is shaderc**; the driver link is 0.2-1.8 ms. Per-pipeline
+cost is 4-71 ms, e.g.
+
+```
+mul_mat_vec_f32_f32_f32_ep38   71.0 ms (shaderc 70.7)
+mul_mat_vec_id_q5_k_q8_1_f32_ep9 59.7 ms (shaderc 58.9)
+rms_norm_f32_256_ep14          12.8 ms (shaderc 12.5)
+```
+
+The variants repeat per shape: `mul_mat_vec_f32_f32_f32` compiled **10** times, `mul_mat_vec_q8_0_q8_1_f32`
+13, `rms_norm_f32_256` 8, `rms_norm_f32_512` 7. That is the signature churn - the cache is keyed on a
+byte signature that includes each epilogue tensor's `ne` and `nb`, so every new shape is a new
+compilation.
+
+So the cost is exactly what the graph census explains: plain AR and prefill see one stable shape, pay
+these compiles once and amortise them; an MTP step runs draft graphs, verify graphs and a 20-node
+`SET_ROWS [512,8192]` graph whose shapes vary, so the compiles land inside the measured decode window.
+For scale: 1.4 s of compile against a 2.9 s generation is the 13-18% gap, and it also explains why the
+earlier run showed codegen deleting 140 ms of recorded GPU passes while costing 10% of wall - the cost
+never was on the GPU.
+
+This also corrects the earlier note in this item that the cost was "diffuse across anchor classes": it
+is diffuse because every anchor class contributes its own per-shape compiles.
+
+**Recommended fix, in order:**
+1. **Warm the variants.** The set of shapes an MTP step uses is small and known (verify width 1..n_max+1,
+   the draft width, the fixed SET_ROWS graph). Compiling those variants at model load, rather than the
+   first time a shape appears inside a request, would remove the 13-18% without giving up any epilogue.
+   `ggml_vk_codegen_epilogue_pipeline` is already the single choke point.
+2. Otherwise disable epilogues for the MTP service (measured +13-18% decode, -1% prefill, -2% AR decode
+   on `Qwen3.6-35B-A3B`).
+
+**Retraction:** the shape-skip sweep earlier in this file is not usable as evidence. Its arms were
+listed in a fixed order and every arm was faster than the one before it (68.4, 74.8, 81.3, 82.5, 81.8),
+which is the ordering signature this project has been bitten by before; a later interleaved run put the
+same `SKIP_MIN_TOK` arm *below* baseline. Only the direction (off > on for MTP) survives, and that one
+was reproduced at 300 and 200 tokens in earlier turns. The large-token graph identification above comes
+from the trace and the compile log, which do not depend on load.
