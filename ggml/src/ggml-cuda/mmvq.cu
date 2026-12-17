@@ -1338,6 +1338,111 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// RDNA 3.5, many short Q8_0 rows (n = 1): a fixed 4*nsm x 8-warp grid that stages the block_q8_1 input in shared
+// memory once per block and double-buffers the weight rows, so the input is not re-read for every row.
+#define MMVQ_Q8_0_ROWS_PF            2
+#define MMVQ_Q8_0_ROWS_MAX_K         512
+#define MMVQ_Q8_0_ROWS_MIN_ROWS      4096
+#define MMVQ_Q8_0_ROWS_NWARPS        8
+#define MMVQ_Q8_0_ROWS_BLOCKS_PER_SM 4
+
+static_assert(MMVQ_Q8_0_ROWS_PF * (VDR_Q8_0_Q8_1_MMVQ * 32 / QI8_0) * QK8_0 >= MMVQ_Q8_0_ROWS_MAX_K,
+    "mul_mat_vec_q8_0_rows loads a whole row in one chunk");
+
+template <int pf>
+struct mmvq_q8_0_chunk {
+    int  qs[pf][VDR_Q8_0_Q8_1_MMVQ];
+    half d[pf];
+};
+
+template <int pf>
+static __device__ __forceinline__ void mmvq_q8_0_load(
+        mmvq_q8_0_chunk<pf> & c, const block_q8_0 * GGML_CUDA_RESTRICT x,
+        const int kbx0, const int kqs, const int blocks_per_row_x) {
+    constexpr int blocks_per_iter = VDR_Q8_0_Q8_1_MMVQ * ggml_cuda_get_physical_warp_size() / QI8_0;
+#pragma unroll
+    for (int i = 0; i < pf; ++i) {
+        const int kbx = kbx0 + i*blocks_per_iter;
+        if (kbx < blocks_per_row_x) {
+#pragma unroll
+            for (int j = 0; j < VDR_Q8_0_Q8_1_MMVQ; ++j) {
+                c.qs[i][j] = get_int_b2(x[kbx].qs, kqs + j);
+            }
+            c.d[i] = x[kbx].d;
+        }
+    }
+}
+
+template <int pf>
+static __device__ __forceinline__ void mmvq_q8_0_dot(
+        float & tmp, const mmvq_q8_0_chunk<pf> & c, const block_q8_1 * y,
+        const int kbx0, const int kqs, const int blocks_per_row_x) {
+    constexpr int blocks_per_iter = VDR_Q8_0_Q8_1_MMVQ * ggml_cuda_get_physical_warp_size() / QI8_0;
+#pragma unroll
+    for (int i = 0; i < pf; ++i) {
+        const int kbx = kbx0 + i*blocks_per_iter;
+        if (kbx < blocks_per_row_x) {
+            const block_q8_1 * bq8_1 = &y[kbx];
+            int u[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+            for (int j = 0; j < VDR_Q8_0_Q8_1_MMVQ; ++j) {
+                u[j] = get_int_b4(bq8_1->qs, kqs + j);
+            }
+            tmp += vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(c.qs[i], u, c.d[i], __low2half(bq8_1->ds));
+        }
+    }
+}
+
+template <int nwarps>
+__launch_bounds__(nwarps * ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q8_0_rows(
+        const void * GGML_CUDA_RESTRICT vx, const void * GGML_CUDA_RESTRICT vy, float * GGML_CUDA_RESTRICT dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x) {
+    constexpr int qi  = QI8_0;
+    constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    extern __shared__ char mmvq_rows_smem[];
+    block_q8_1 * y_q8 = (block_q8_1 *) mmvq_rows_smem;
+
+    const int lane = threadIdx.x;
+    const int tid  = warp_size*threadIdx.y + lane;
+
+    const int blocks_per_row_x = ncols_x / QK8_0;
+    const int kqs  = vdr * (lane % (qi/vdr));
+    const int kbx0 = lane / (qi/vdr);
+    const int row_step = gridDim.x*nwarps;
+
+    int row = blockIdx.x*nwarps + threadIdx.y;
+    mmvq_q8_0_chunk<MMVQ_Q8_0_ROWS_PF> cx;
+    if (row < nrows_x) {
+        mmvq_q8_0_load(cx, (const block_q8_0 *) vx + (size_t) row*stride_row_x, kbx0, kqs, blocks_per_row_x);
+    }
+
+    const int nby_ints = (ncols_x / QK8_1) * (int) (sizeof(block_q8_1) / sizeof(int));
+    const int * y_src = (const int *) vy;
+    int * y_dst = (int *) y_q8;
+    for (int i = tid; i < nby_ints; i += nwarps*warp_size) {
+        y_dst[i] = y_src[i];
+    }
+    __syncthreads();
+
+    for (; row < nrows_x; row += row_step) {
+        const int next = row + row_step;
+        mmvq_q8_0_chunk<MMVQ_Q8_0_ROWS_PF> nx;
+        if (next < nrows_x) {
+            mmvq_q8_0_load(nx, (const block_q8_0 *) vx + (size_t) next*stride_row_x, kbx0, kqs, blocks_per_row_x);
+        }
+        float tmp = 0.0f;
+        mmvq_q8_0_dot(tmp, cx, y_q8, kbx0, kqs, blocks_per_row_x);
+        tmp = warp_reduce_sum<warp_size>(tmp);
+        if (lane == 0) {
+            dst[row] = tmp;
+        }
+        cx = nx;
+    }
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1440,6 +1545,27 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     switch (ncols_dst) {
         case 1: {
+            if constexpr (type == GGML_TYPE_Q8_0) {
+                const bool plain = fusion.gate == nullptr && fusion.x_bias == nullptr &&
+                    fusion.gate_bias == nullptr && fusion.x_scale == nullptr &&
+                    fusion.gate_scale == nullptr && fusion.shared_up == nullptr;
+                if (plain && !has_ids && type_dst == GGML_TYPE_F32 &&
+                        nchannels_dst == 1 && nsamples_dst == 1 && warp_size == 32 &&
+                        GGML_CUDA_CC_IS_RDNA3_5(cc) &&
+                        ncols_x <= MMVQ_Q8_0_ROWS_MAX_K && nrows_x >= MMVQ_Q8_0_ROWS_MIN_ROWS) {
+                    const int nsm = ggml_cuda_info().devices[device].nsm;
+                    const int nblocks = std::min(
+                        (nrows_x + MMVQ_Q8_0_ROWS_NWARPS - 1) / MMVQ_Q8_0_ROWS_NWARPS,
+                        MMVQ_Q8_0_ROWS_BLOCKS_PER_SM * nsm);
+                    const dim3 block_nums(nblocks, 1, 1);
+                    const dim3 block_dims(warp_size, MMVQ_Q8_0_ROWS_NWARPS, 1);
+                    const size_t smem = (ncols_x / QK8_1) * sizeof(block_q8_1);
+                    mul_mat_vec_q8_0_rows<MMVQ_Q8_0_ROWS_NWARPS><<<block_nums, block_dims, smem, stream>>>(
+                        vx, vy, (float *) dst, ncols_x, nrows_x, stride_row_x);
+                    return;
+                }
+            }
+
             // static, else MSVC lambda capture breaks the constexpr uses below
             static constexpr int c_ncols_dst = 1;
 
