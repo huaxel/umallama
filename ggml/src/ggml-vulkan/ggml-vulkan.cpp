@@ -9423,7 +9423,8 @@ static bool ggml_vk_mmv_wide(const ggml_backend_vk_context * ctx, const ggml_ten
     if (device->vendor_id != VK_VENDOR_ID_AMD || device->properties.deviceID != 0x1586 ||
         dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(device) || dst->ne[1] > mul_mat_vec_pipeline_cols ||
         src1->ne[2] * src1->ne[3] != 1 || src1->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || ctx->num_additional_fused_ops != 0) {
+        !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) || ctx->num_additional_fused_ops != 0 ||
+        ctx->epilogue != nullptr) {
         return false;
     }
     // RADV gfx1151, 2026-11-19: one pass only inside an (m, k) region where it was at least 3% faster than the stock path
@@ -9522,7 +9523,7 @@ vk_mul_mat_path ggml_vk_mul_mat_path(const ggml_backend_vk_context * ctx, const 
     }
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    if ((ggml_vk_use_mul_mat_vec(ctx->device, dst, ctx->num_additional_fused_ops == 0) || ggml_vk_mmv_wide(ctx, src0, src1, dst)) &&
+    if (ggml_vk_use_mul_mat_vec(ctx->device, dst, ctx->num_additional_fused_ops == 0) &&
         (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
         return VK_MUL_MAT_VEC;
     }
@@ -9536,6 +9537,19 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
     bool folded = false;
+
+    if (ggml_vk_mmv_wide(ctx, src0, src1, dst)) {
+        // Nine to sixteen columns: one mat-vec pass reads the weights once. Taken here rather than in
+        // ggml_vk_mul_mat_path because the epilogue planner predicts its anchor from that function, and a
+        // plan made for a mat-vec anchor cannot be dispatched as MMQ without dropping the epilogue;
+        // ggml_vk_mmv_wide declines whenever anything is fused into the node.
+        ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
+        folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
+        if (dst->src[2] != nullptr && !folded) {
+            ggml_vk_mul_mat_scale(ctx, subctx, dst);
+        }
+        return;
+    }
 
     switch (ggml_vk_mul_mat_path(ctx, dst)) {
         case VK_MUL_MAT_SPLIT_M: {
