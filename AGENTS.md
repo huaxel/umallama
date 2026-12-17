@@ -384,12 +384,16 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   (0.73x) and gains decode, by more than the 0.974 x 1.14 = 1.11x this bullet first carried. Measured
   properly, warmed, three prompts, two rounds, the MTP flags the preset actually runs, mean tok/s over
   code/prose/JSON: halo-box release 84.0 (35.6 ms/step), umallama master 93.0 (31.7), master + 32768
-  rows **109.1** (26.3), slim 83.4 (34.0), slim + rows 102.1 (27.1). So the served engine's own MTP
-  path is already 10.7% behind this tree before the list and 29.9% behind with it, and the list is
-  worth +17.3% here (it was +14.3% when measured on cold requests). Total generation time is then
-  `P/0.73 + D/1.30` against `P/1 + D/1`, so umallama wins while `P/D < 0.57`, a much wider band than
+  rows **109.1** (26.3), slim 83.4 (34.0), slim + rows 102.1 (27.1). The same protocol on the quant the
+  preset actually loads (UD-Q4_K_M, the catalog file, no slim arm): halo-box release 88.7 t/s at
+  33.8 ms/step, umallama master 97.1 at 30.2, master + 32768 rows **118.2** at 25.6. So the served
+  engine's own MTP path is 9.5% behind this tree before the list and 33.2% behind with it, and the list
+  is worth +17.3% on the XL file and +21.7% on the production one (it was +14.3% when measured on cold
+  requests). It raises tokens per step on that quant rather than spending them: code 2.941 to 3.125,
+  JSON 2.985 to 3.125, prose 2.857 to 2.817. Total generation time is then `P/0.73 + D/1.33` against
+  `P/1 + D/1`, so umallama wins while `P/D < 0.55`, a much wider band than
   the 0.27 the cold measurements implied, and with prompt caching the effective `P` is the uncached
-  delta. That is arithmetic on two measured ratios, not a measurement of a workload, so treat 0.57 as
+  delta. That is arithmetic on two measured ratios, not a measurement of a workload, so treat 0.55 as
   the break-even to test against real traffic rather than a fixed rule.
 - **Do not disable the codegen epilogues to recover MTP.** `GGML_VK_DISABLE_CODEGEN=1` reads +17% on a
   single cold request and exactly nothing on the second request of the same shape (86.0-86.7 with
