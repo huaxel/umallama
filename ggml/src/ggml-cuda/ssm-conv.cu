@@ -16,7 +16,6 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
     const float * GGML_CUDA_RESTRICT src1 = src1_ptr;
     const float * GGML_CUDA_RESTRICT bias = bias_ptr;
     T           * GGML_CUDA_RESTRICT dst  = dst_ptr;
-    GGML_UNUSED(src0_nb0);
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
@@ -26,6 +25,7 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
     T *           y_block = (T *) ((char *) dst + bidx * dst_nb2 + bidy * split_d_inner * dst_nb0);
 
     const int stride_x = src0_nb1 / sizeof(T);
+    const int stride_t = src0_nb0 / sizeof(T); // 1 for a contiguous window, the token stride of a transposed one
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
 
@@ -45,10 +45,10 @@ static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
 
         if (i == 0) {
             for (size_t j = 0; j < d_conv; j++) {
-                x[j] = ggml_cuda_cast<float>(x_block[tid * stride_x + j]);
+                x[j] = ggml_cuda_cast<float>(x_block[tid * stride_x + j * stride_t]);
             }
         } else {
-            x[(i - 1) % d_conv] = ggml_cuda_cast<float>(x_block[tid * stride_x + i + d_conv - 1]);
+            x[(i - 1) % d_conv] = ggml_cuda_cast<float>(x_block[tid * stride_x + (i + d_conv - 1) * stride_t]);
         }
 
 #pragma unroll
@@ -78,6 +78,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
         (T *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
 
     const int stride_x = src0_nb1 / sizeof(T);
+    const int stride_t = src0_nb0 / sizeof(T); // 1 for a contiguous window, the token stride of a transposed one
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
 
@@ -93,7 +94,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 #pragma unroll
     for (int idx = 0; idx < total_elems; idx += split_d_inner) {
         if (row < (int)split_d_inner) {
-            smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_x + col]);
+            smem[row * n_cols + col] = ggml_cuda_cast<float>(x_block[row * stride_x + col * stride_t]);
         }
 
         col += split_d_inner;
@@ -270,9 +271,10 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     const int64_t n_s = out->ne[2];                 // number of sequences in the batch
 
     GGML_ASSERT(out->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == ggml_element_size(src0));
+    // The window is read as channels at nb[1] and taps at nb[0], which covers both a contiguous window and the
+    // transposed view build_conv_state_replay hands us (channels adjacent, taps nb[0] apart), so neither stride
+    // is required to be dense.
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0] * ggml_element_size(src0));
 
     const float * src1_d = (const float *) src1->data;
     const float * bias_d = fuse_bias ? (const float *) bias->data : nullptr;
