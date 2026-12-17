@@ -381,13 +381,21 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   Text drifted on prose here (1184 characters against 1093) and held on math, so on this model the
   exactness claim is depth-independent but not prompt-independent.
 - **Where that trade flips.** Serving umallama instead of the pinned halo-box release costs prefill
-  (0.73x) and gains decode once the list is on (0.974 x 1.14 = 1.11x). Total generation time is
-  `P/0.73 + D/1.11` against `P/1 + D/1` for a workload with `P` prompt and `D` output tokens, so
-  umallama only wins when `P/D < 0.27` - long outputs against a short or cache-reused prompt. A chat
-  turn that sends a long document and gets 300 tokens back belongs to halo-box; a code generation that
-  emits thousands of tokens behind a cached prefix belongs to umallama plus the list. That is
-  arithmetic on two measured ratios, not a measurement of a workload, so treat the 0.27 as the
-  break-even to test against real traffic rather than a fixed rule.
+  (0.73x) and gains decode, by more than the 0.974 x 1.14 = 1.11x this bullet first carried. Measured
+  properly, warmed, three prompts, two rounds, the MTP flags the preset actually runs, mean tok/s over
+  code/prose/JSON: halo-box release 84.0 (35.6 ms/step), umallama master 93.0 (31.7), master + 32768
+  rows **109.1** (26.3), slim 83.4 (34.0), slim + rows 102.1 (27.1). So the served engine's own MTP
+  path is already 10.7% behind this tree before the list and 29.9% behind with it, and the list is
+  worth +17.3% here (it was +14.3% when measured on cold requests). Total generation time is then
+  `P/0.73 + D/1.30` against `P/1 + D/1`, so umallama wins while `P/D < 0.57`, a much wider band than
+  the 0.27 the cold measurements implied, and with prompt caching the effective `P` is the uncached
+  delta. That is arithmetic on two measured ratios, not a measurement of a workload, so treat 0.57 as
+  the break-even to test against real traffic rather than a fixed rule.
+- **Do not disable the codegen epilogues to recover MTP.** `GGML_VK_DISABLE_CODEGEN=1` reads +17% on a
+  single cold request and exactly nothing on the second request of the same shape (86.0-86.7 with
+  epilogues against 87.2-87.4 without, over 1000 tokens); the cost is shaderc compiles paid once per
+  shape per process. The one thing worth doing with it is warming: a discarded first request, or a
+  warm-up request from the router after a model load, moves that 1.4 s out of the first user turn.
 - **The ranking file is worth ~3 points of the ~17, and 16k rows already carries nearly all of it.**
   Same pytest task: whole head 66.4 t/s; 32768 rows ranked on a Python repo (`strata`) 78.2; the same
   width ranked on C++ (`umallama`) 76.3; and 16384 rows of the Python list 78.2 as well. The reason is
@@ -576,20 +584,30 @@ logger's own header must be matched, not a guessed row regex.
 
 Separate "GPU busy" from "waiting between submissions" by differencing, not by a
 busy counter: `wall/token - logged GPU/token` over `submissions/token` gives the idle per submission.
-This localised a 17% decode regression to host-side wait rather than GPU work, with GPU/token and
-submissions/token identical across the two arms (3.25 vs 3.33 ms, 1.83 both).
+Treat the result with suspicion until the same measurement is repeated on a warmed process: the 1.2 ms
+gap this first reported between two builds was the shader compiles below, which land inside the first
+request and look exactly like host wait.
 
-Upstream's generated epilogue planner (`ggml-vulkan-codegen.cpp`, `#33412`) costs ~17% of MTP decode on
-this box, and it is off by one env var. Qwen3.6-35B-A3B UD-Q4_K_XL, `-ub 1024 -fa 1`, q8_0 KV,
-`--spec-type draft-mtp --spec-draft-n-max 3 --spec-draft-p-min 0.3`, 300 greedy tokens, interleaved
-rounds on one binary: 69.4 t/s with epilogues against 81.6 with `GGML_VK_DISABLE_CODEGEN=1` (+17.6%,
-both rounds agreeing), and on Qwen4-35B-A3B 61.6 against 71.8 (+15.9%). The same switch is a small win
-for the other two phases, so this is a trade, not a bug to revert blindly: AR decode 55.59 vs 53.87
-(+3.2%) and prefill 1722 vs 1711 (+0.7%), interleaved medians of three rounds each. Refusing one anchor
-class at a time recovers at most ~2% (mat-vec anchors alone +1.7%), so the cost is diffuse rather than
-one bad pattern, and the planner re-derives its plan far more often in an MTP step than in AR decode —
-1683 vs 256 replans per token, across 76 vs 4 distinct graph uids — which is a candidate mechanism, not
-a proven one.
+Discard a warm-up request before timing MTP decode. On this box the first request in a process pays a
+cold page-fault pass and, on any tree that carries upstream's codegen epilogues, ~1.4 s of shader
+compiles. One binary, Qwen3.6-35B-A3B UD-Q4_K_XL, `-ub 1024 -fa 1`, q8_0 KV, MTP `n_max 3 p_min 0.3`,
+three requests in one process: 69-71 t/s on the first, 93-95 on the second and third. `llama-bench`
+pp/tg numbers are immune because it warms up internally; hand-rolled MTP A/Bs are not. Every MTP
+comparison in this file before 2026-12-17 was one cold request per arm, so they read up to 20% low,
+which is why the same pair of builds was reported as 15-18% apart, then reversed, then level.
+
+Upstream's generated epilogue planner (`ggml-vulkan-codegen.cpp`, `#33412`) costs a *startup*, not a
+step. Same file and flags, requests 1 and 2 of identical shape in one process: 69.0/70.7 t/s with
+epilogues against 80.7/81.8 with `GGML_VK_DISABLE_CODEGEN=1` on request 1, then 82.6/85.3 against
+84.1/82.8 on request 2, and 86.0/86.7 against 87.2/87.4 over a 1000-token request 3. So the env var
+buys one first request and nothing after it, and it is not a serving fix: the earlier "+17% of MTP
+decode" reading was that startup cost measured on the only request the process ran. The cost is
+shaderc: `GGML_VK_CODEGEN_VERBOSE=1` reports 61 generated pipelines and 1451 ms of compilation
+(1407 ms shaderc, 4-71 ms each) for one MTP request, because the pipeline signature embeds each
+epilogue tensor's `ne` and `nb`, so every new shape is a new compile. `find_or_compile_pipeline`
+dedupes in-process by (anchor, generated GLSL) and by (anchor, signature), so each is paid once per
+shape per process; a new prompt length can legitimately add a few, which is why the first request at a
+new length reads 38.0 ms/step against 33.3 for the repeat at the same length.
 
 ---
 
