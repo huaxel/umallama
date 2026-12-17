@@ -2,6 +2,9 @@
 #include "moe-weighted-reduction.cuh"
 #include "convert.cuh"
 
+#include <cstdint>
+#include <type_traits>
+
 // T: type of the experts and of dst (float or nv_bfloat16), the sum is F32
 template <typename T>
 static __global__ void moe_weighted_reduction(const T *     __restrict__ experts,
@@ -28,6 +31,44 @@ static __global__ void moe_weighted_reduction(const T *     __restrict__ experts
     dst[token * n_embd + col] = ggml_cuda_cast<T>(sum);
 }
 
+// float4 variant: 4 consecutive columns per thread, same per-element accumulation order as the scalar kernel
+// (bit-identical). Only used for an F32 destination where n_embd is a multiple of 4 and both operands are
+// 16-byte aligned.
+static __global__ void moe_weighted_reduction_f32_v4(const float * __restrict__ experts,
+                                                     const float * __restrict__ expert_scale,
+                                                     const float * __restrict__ weights,
+                                                     float * __restrict__       dst,
+                                                     const int64_t n_embd,
+                                                     const int     n_expert_used) {
+    const int64_t token = blockIdx.x;
+    const int64_t col4  = ((int64_t) blockIdx.y * blockDim.x + threadIdx.x) * 4;
+    if (col4 >= n_embd) {
+        return;
+    }
+
+    const uint64_t first_row   = (uint64_t) token * n_expert_used;
+    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+    const float    w0          = weights[first_row];
+    const float4   e0          = *(const float4 *) (experts + first_row * n_embd + col4);
+    float4 sum;
+    sum.x = (e0.x * first_scale) * w0;
+    sum.y = (e0.y * first_scale) * w0;
+    sum.z = (e0.z * first_scale) * w0;
+    sum.w = (e0.w * first_scale) * w0;
+
+    for (int expert = 1; expert < n_expert_used; ++expert) {
+        const uint64_t row   = first_row + expert;
+        const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+        const float    w     = weights[row];
+        const float4   e     = *(const float4 *) (experts + row * n_embd + col4);
+        sum.x += (e.x * scale) * w;
+        sum.y += (e.y * scale) * w;
+        sum.z += (e.z * scale) * w;
+        sum.w += (e.w * scale) * w;
+    }
+    *(float4 *) (dst + token * n_embd + col4) = sum;
+}
+
 template <typename T>
 static void launch_moe_weighted_reduction(const T *     experts,
                                           const float * expert_scale,
@@ -38,6 +79,15 @@ static void launch_moe_weighted_reduction(const T *     experts,
                                           int           n_expert_used,
                                           cudaStream_t  stream) {
     constexpr int threads = 256;
+    if constexpr (std::is_same_v<T, float>) {
+        if (n_embd % 4 == 0 && ((uintptr_t) experts % 16) == 0 && ((uintptr_t) dst % 16) == 0 &&
+                ((uintptr_t) weights % 4) == 0) {
+            const dim3 blocks_v4(n_tokens, (n_embd / 4 + threads - 1) / threads, 1);
+            moe_weighted_reduction_f32_v4<<<blocks_v4, threads, 0, stream>>>(
+                (const float *) experts, expert_scale, weights, (float *) dst, n_embd, n_expert_used);
+            return;
+        }
+    }
     const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
     moe_weighted_reduction<T>
         <<<blocks, threads, 0, stream>>>(experts, expert_scale, weights, dst, n_embd, n_expert_used);
