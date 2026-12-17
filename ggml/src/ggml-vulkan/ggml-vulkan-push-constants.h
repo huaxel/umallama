@@ -924,7 +924,7 @@ struct vk_op_ssm_scan_push_constants {
 };
 
 struct vk_op_ssm_conv_push_constants {
-    uint32_t nb01, nb02;
+    uint32_t nb00, nb01, nb02;   // nb00 is the tap stride: 4 for a contiguous window, the channel stride for a transposed view
     uint32_t nb11;
     uint32_t dst_nb0, dst_nb1, dst_nb2;
     uint32_t nc, ncs, nr, n_t, n_s;

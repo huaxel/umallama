@@ -120,6 +120,45 @@ static llm_graph_type ctx_type_to_graph_type(llama_context_type ctx_type) {
     throw std::runtime_error("Unsupported ctx type");
 }
 
+// ssm_conv can read the conv window through the transposed view of its channels-first concat, which
+// removes a full transpose pass per conv layer (30 copies of [1027, 8192] per 1024-token Qwen4 chunk).
+// Only the backends that implement that read are listed: the others index the taps with a stride of one
+// and would silently read the wrong elements, so they keep the materialised copy.
+static bool llm_conv_strided_supported(ggml_backend_dev_t dev) {
+    if (dev == nullptr) {
+        return false;
+    }
+
+    // opt-out for bisecting a conv result against the materialised copy
+    const char * env = getenv("LLAMA_CONV_STRIDED");
+    if (env != nullptr && strcmp(env, "0") == 0) {
+        return false;
+    }
+
+    const char * name = ggml_backend_dev_name(dev);
+    if (strncmp(name, "Vulkan", 6) != 0 && strncmp(name, "CPU", 3) != 0) {
+        return false;
+    }
+
+    // and the device must accept the op on that layout, not only on the contiguous one
+    ggml_init_params params = {
+        /*.mem_size   =*/ 64*1024,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context * ctx = ggml_init(params);
+
+    ggml_tensor * cols = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 7, 1);   // [channels, window]
+    ggml_tensor * sx   = ggml_transpose(ctx, cols);                          // [window, channels]
+    ggml_tensor * knl  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 64);      // [d_conv, d_inner]
+    ggml_tensor * conv = ggml_ssm_conv(ctx, sx, knl);
+
+    const bool supported = ggml_backend_dev_supports_op(dev, conv);
+
+    ggml_free(ctx);
+    return supported;
+}
+
 struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
@@ -362,6 +401,21 @@ llama_context::llama_context(
     cparams.fused_conv_2d_dw = true;
     cparams.auto_fcdw        = hparams.ple_conv_kernel > 0;
 
+    // the strided conv read is taken only when every device that owns a layer implements it
+    cparams.conv_strided = true;
+    {
+        std::vector<ggml_backend_dev_t> conv_devs;
+        for (uint32_t il = 0; il < hparams.n_layer() && cparams.conv_strided; ++il) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            if (dev == nullptr ||
+                std::find(conv_devs.begin(), conv_devs.end(), dev) != conv_devs.end()) {
+                continue;
+            }
+            conv_devs.push_back(dev);
+            cparams.conv_strided = llm_conv_strided_supported(dev);
+        }
+    }
+
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
@@ -471,6 +525,7 @@ llama_context::llama_context(
     LLAMA_LOG_INFO("%s: freq_scale            = %g\n",   __func__, cparams.rope_freq_scale);
     LLAMA_LOG_INFO("%s: n_rs_seq              = %u\n",   __func__, cparams.n_rs_seq);
     LLAMA_LOG_INFO("%s: rs_replay             = %s\n",   __func__, cparams.rs_replay ? "true" : "false");
+    LLAMA_LOG_INFO("%s: conv_strided          = %s\n",   __func__, cparams.conv_strided ? "true" : "false");
     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
 

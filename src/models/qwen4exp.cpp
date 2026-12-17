@@ -1433,7 +1433,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
+            conv_kernel_size - 1, conv_channels, il, cparams.conv_strided);
 
     ggml_tensor * state = nullptr;
     if (inp) {
@@ -1686,7 +1686,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         ggml_tensor *        x,
         int64_t              state_cols,
         int64_t              channels,
-        int                  il) {
+        int                  il,
+        bool                 strided) {
     // without memory, the history is zero
     if (inp == nullptr) {
         ggml_tensor * state = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, state_cols, channels, x->ne[2]), 0.0f);
@@ -1694,7 +1695,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
     }
 
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, strided);
     }
 
     const int64_t n_seqs    = ubatch.n_seqs;
@@ -1795,9 +1796,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seq_tokens = inp ? ubatch.n_seq_tokens : ubatch.n_tokens;
 
     // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+    // the PLE conv reshapes this window, which a transposed view cannot satisfy, so it is always materialised
     ggml_tensor * padded = build_conv_state_at(inp, inp ? inp->mctx->get_p_l(il) : nullptr,
             ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
+            hist, hc_dim, il, false);
 
     ggml_tensor * w = model.layers[il].ple_conv1d;
 

@@ -10084,7 +10084,6 @@ static void ggml_compute_forward_ssm_conv_t(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
@@ -10092,9 +10091,12 @@ static void ggml_compute_forward_ssm_conv_t(
     GGML_ASSERT( dst->ne[0] == nr);
     GGML_ASSERT( dst->type == src0->type);
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
-    GGML_ASSERT(src0->nb[0] == sizeof(T));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(T));
+    // the window may be handed over as a channels-first tensor read through its transposed view,
+    // so the tap and channel strides come from the tensor rather than from its shape
+    GGML_ASSERT(src0->nb[0] % sizeof(T) == 0 && src0->nb[1] % sizeof(T) == 0);
+    const int64_t nb0 = src0->nb[0] / sizeof(T);
+    const int64_t nb1 = src0->nb[1] / sizeof(T);
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10121,7 +10123,7 @@ static void ggml_compute_forward_ssm_conv_t(
 
                 // d_conv
                 for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += type_conversion_table<T>::to_f32(s[i0 + i1*ncs]) * c[i0 + i1*nc];
+                    sumf += type_conversion_table<T>::to_f32(s[i0*nb0 + i1*nb1]) * c[i0 + i1*nc];
                 }
                 x[i1] = type_conversion_table<T>::from_f32(sumf);
             }
