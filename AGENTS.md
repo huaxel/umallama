@@ -431,6 +431,30 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   `set_logits_rows()` now declines above 65535 with a warning and keeps the whole head. The abort also
   names the pipeline and both grids now, instead of a bare assert: that is what produced those numbers,
   and it needed `pipeline->name.c_str()` because the assert is printf-style.
+- **32768 rows is the width peak on the served model too, and wider is worse.** The width curve had
+  only ever been measured on Qwen4. On the production quant (Qwen3.6-35B-A3B-MTP UD-Q4_K_M), master's
+  binary, `n_max 3`, `p_min 0.3`, two interleaved rounds of 200 tokens over code/prose/JSON, second
+  pass of each prompt reported: mean tok/s whole head **97.1**, 8192 101.1, 16384 109.5, **32768
+  119.8**, 49152 118.0, 65535 114.3. Tokens per step say why: at 32768 the draft accepts 136 of 185 on
+  code against the whole head's 132 of 186, and step time falls 29.7 to 25.3 ms. Past 32768 the step
+  costs more (25.3 to 26.2 to 26.5 ms) and acceptance does not improve, so the head read is pure loss.
+  Text is not preserved: code matched the halo-box continuation at 32768, prose and JSON did not.
+- **The slim branch is 5% behind master on the served model, not the 10% the Qwen4 file suggested.**
+  Three engines, same file and flags, four interleaved rounds, warm (the second pass of each prompt):
+  master **97.6** tok/s, slim 92.5, the halo-box release serving traffic today **89.4**. So the
+  17-commit branch is +3.5% over the served engine and only 2% behind master with the list (slim+32768
+  117.0 against master+32768 119.8). The gap is not a missing Qwen4 carry: it is the codegen epilogue
+  numerics plus about 1 ms a step. With `GGML_VK_DISABLE_CODEGEN=1` warm, slim's code prompt goes from
+  91.5 to **101.7** (tokens per step 2.778 to 3.125, the same text halo-box produces) while prose and
+  JSON give up 2-3%, netting 97.5, still short of master. So the epilogues change which token the
+  drafter proposes on code, and neither setting dominates.
+- **A fresh pipeline cache reads 35 tok/s on the new base.** The first run of slim's server on this
+  model, ever, loaded in 57 s and generated at 35.2/35.7/37.2 tok/s with normal acceptance; the same
+  binary one round later read 88-97. That is the shaderc compile set landing inside the requests, and
+  it is why a measurement arm's first round must be discarded rather than averaged.
+- **Per-step cost from server timings.** `ms/step = 1000 * (predicted_n / (predicted_n - accepted)) /
+  predicted_per_second`. My harness first printed `total_ms / tokens_per_step`, which understates it by
+  that factor; every ms/step figure quoted before this bullet was computed the second way.
 - **Backend env knobs are already at their best setting.** Swept the feature toggles that could
   plausibly move this model (pp1024, one binary, `-r 2`): at d=16K, base 1311 t/s against
   `GGML_VK_MMID_PAIR_GLU=0` 1283, `GGML_VK_MMID_DOWN_STREAM=0` 1251, `GGML_VK_DISABLE_FA_FLIP` 1194,
