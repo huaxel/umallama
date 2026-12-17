@@ -359,8 +359,11 @@ Measured facts and rejected tuning levers on this box (all Qwen4-35B-A3B, Vulkan
   Qwen4 table, which would cost ~4% on this one.
 - **Draft depth changes the generated text; the row list usually does not.** At fixed depth the
   32768-row list reproduced the whole-head continuation exactly on the pytest prompt and on a
-  2618-token prompt, but diverged by 2 characters on the code prompt at `n_max 3` - it caps which
-  tokens the sampler can select, so exactness holds only while the argmax stays inside the list.
+  2618-token prompt, but diverged by 2 characters on the code prompt at `n_max 3`. That is not the
+  list capping the output: it is only ever set on the draft context (`common/speculative.cpp` calls
+  `llama_set_logits_rows*` on `ctx_dft` alone), so every accepted token is the target's own
+  whole-vocabulary choice; a different acceptance pattern changes the verify batch shapes, and the
+  drift is those numerics, the same mechanism as the depth change below.
   Depth differs by construction: verifying 3 columns instead of 4 changes the matmul shapes, so the
   same prompt gives 663 characters at `n_max 2` against 671 at `n_max 3`, both valid greedy
   continuations. Treat both as numerics-level changes, not behaviour-preserving ones.
