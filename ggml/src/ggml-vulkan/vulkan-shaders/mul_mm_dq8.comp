@@ -69,7 +69,11 @@ layout(push_constant) uniform parameter {
 #ifdef HC_EPI
 // HC_UP_MIX: qwen4exp hc up GEMM with the gated hc pre in its epilogue. A tile covers BM / 4 channels
 // x 4 streams (stream-major per wave, see a_row_dw); D (binding 2) is the mixed stream [n_embd, N]. Tile 0 only (WM = 64).
+#ifdef HC_X_F16
+layout(binding = 3) readonly buffer X { float16_t data_x[]; };
+#else
 layout(binding = 3) readonly buffer X { float data_x[]; };
+#endif
 #endif
 
 // BK 64: a thread dequantises one whole q8_0 block per step (9 dwords). BK 32: one half block (16 qs) per step.
@@ -254,7 +258,7 @@ void main() {
                     float result = 0.0f;
                     [[unroll]] for (uint ih = 0; ih < 4; ++ih) {
                         const float wv = 1.0f / (1.0f + exp(-acc[j * TMF + ih][e]));
-                        result = fma(data_x[xb + ih * p.hc_x_s1], wv, result);
+                        result = fma(float(data_x[xb + ih * p.hc_x_s1]), wv, result);
                     }
                     data_d[p.hc_d_offset + i0 + col_g * p.hc_d_s1] = p.hc_scale * result;
                 }

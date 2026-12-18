@@ -1168,7 +1168,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
         const int64_t n_group = inp_kpool->n_group;
-        const int64_t n_res   = llm_graph_input_kpool::n_sel_rows(inp_kpool->n_sel, n_group);
+        // bound the group's cell list by the pools that can actually be live, not by n_group * n_sel:
+        // at shallow depth the union of the group's picks is clipped by n_pool, so the flash attention
+        // list is much shorter than the worst-case deep-context bound (n_group=8 * 2304 = 18432 at pp4096)
+        const int64_t n_res_min = std::min<int64_t>(n_pool, n_group * n_top_pool) * kpool + n_group * (kpool - 1);
+        const int64_t n_res = GGML_PAD(n_res_min, 256);
 
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]

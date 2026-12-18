@@ -999,6 +999,7 @@ void process_shaders() {
     string_to_spv("matmul_dq8_q8_0_f16", "mul_mm_dq8.comp", {}, true, true, false);
     string_to_spv("matmul_dq8_f32_f16", "mul_mm_dq8.comp", {{"A_F32", "1"}}, true, true, false);
     string_to_spv("matmul_dq8_q8_0_f16_hcmix", "mul_mm_dq8.comp", {{"HC_EPI", "1"}}, true, true, false);
+    string_to_spv("matmul_dq8_q8_0_f16_hcmix_f16x", "mul_mm_dq8.comp", {{"HC_EPI", "1"}, {"HC_X_F16", "1"}}, true, true, false);
 
 }
 

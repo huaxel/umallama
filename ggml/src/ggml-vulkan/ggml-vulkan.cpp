@@ -3364,8 +3364,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                             { t[1], t[2], 1 }, spec, 1, false, true, 32);
                 }
                 if (c == 0 && rdna3) {
-                    ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8_hcmix, "matmul_dq8_q8_0_f16_hcmix",
+                    ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8_hcmix[0], "matmul_dq8_q8_0_f16_hcmix",
                                             matmul_dq8_q8_0_f16_hcmix_cm1_len, matmul_dq8_q8_0_f16_hcmix_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                                            { t[1], t[2], 1 }, spec, 1, false, true, 32);
+                    ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8_hcmix[1], "matmul_dq8_q8_0_f16_hcmix_f16x",
+                                            matmul_dq8_q8_0_f16_hcmix_f16x_cm1_len, matmul_dq8_q8_0_f16_hcmix_f16x_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
                                             { t[1], t[2], 1 }, spec, 1, false, true, 32);
                 }
             }
@@ -8302,8 +8305,9 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
                             ggml_nbytes(src0) <= limits.maxStorageBufferRange;
     const bool dq8_fewrow = ne01 <= 384 && ne10 >= 4096;
     const bool dq8_b_is_f16 = src1->type == GGML_TYPE_F16;
-    const bool hc_dq8 = dq8_common && dq8_b_is_f16 && hc_mix != nullptr && src0->type == GGML_TYPE_Q8_0 &&
-                        dq8_src0_off % 4 == 0 && ctx->device->pipeline_matmul_dq8_hcmix != nullptr;
+    const bool hc_x_f16 = hc_mix != nullptr && hc_mix->src[0]->type == GGML_TYPE_F16;
+    const bool hc_dq8 = dq8_common && hc_mix != nullptr && src0->type == GGML_TYPE_Q8_0 &&
+                        dq8_src0_off % 4 == 0 && ctx->device->pipeline_matmul_dq8_hcmix[hc_x_f16 ? 1 : 0] != nullptr;
     // With f32 B, converting B to f16 pays off only when M is large enough to amortize the reformat
     // (m >= 2048, k <= 2048); with native f16 B, few-row long-k and wider shapes also win.
     const vk_pipeline dq8_dense_pipe = (dq8_common && hc_mix == nullptr && src0->type == GGML_TYPE_Q8_0 &&
@@ -8396,13 +8400,12 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (hc_mix != nullptr) {
         if (hc_dq8) {
             GGML_ASSERT(!qx_needs_dequant && y_kernel_type == GGML_TYPE_F16);
-            pipeline = ctx->device->pipeline_matmul_dq8_hcmix;
+            pipeline = ctx->device->pipeline_matmul_dq8_hcmix[hc_x_f16 ? 1 : 0];
             use_dq8 = true;
         } else {
             // HC_UP_MIX: the epilogue folds the gated hc pre into the store, so only that variant applies. It
             // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
             // hc pre while never writing the mixed stream.
-            const bool hc_x_f16 = hc_mix->src[0]->type == GGML_TYPE_F16;
             const std::vector<vk_matmul_pipeline_pair> * hc_map =
                 ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, true, hc_x_f16);
             GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
@@ -19303,8 +19306,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                         if (!src || src->op == GGML_OP_NONE) {
                             continue;
                         }
-                        // ggml_cast sets cpy->src[1] = cpy (self-reference to destination)
-                        if (src == cgraph->nodes[i + k] && cgraph->nodes[i + k]->op == GGML_OP_CPY) {
+                        // A CPY writes its own destination (src[1]); that overlap with the CPY output is intentional
+                        // (ggml_cast sets src[1] to the destination, padded cpys point at the destination view).
+                        if (cgraph->nodes[i + k]->op == GGML_OP_CPY && (s == 1 || src == cgraph->nodes[i + k])) {
                             continue;
                         }
                         if (ggml_vk_tensors_overlap(src, dst, op_srcs_fused_elementwise[k])) {
