@@ -48,8 +48,12 @@ layout (binding = 2) writeonly buffer D4 {vec4 data_d4[];};
 // HC_UP_MIX: the hc up GEMM with the gated hc pre in its epilogue. The hc norm
 // output x [n_embd, hc, N] is read here; binding 2 receives the mixed stream
 // [n_embd, N], and the gate [hc*n_embd, N] is never written.
+#ifdef HC_X_F16
+layout (binding = 3) readonly buffer X {float16_t data_x[];};
+#else
 layout (binding = 3) readonly buffer X {float data_x[];};
 layout (binding = 3) readonly buffer X4 {vec4 data_x4[];};
+#endif
 #endif
 
 #ifdef MUL_MAT_ID
@@ -597,7 +601,7 @@ void main() {
                         // guaranteed 16-byte aligned. The locality that made this fast comes from the
                         // four element groups being consecutive addresses, not from the vector width.
                         const uint xf = p.hc_x_offset + i0_base + col_g * p.hc_x_s2 + ih * p.hc_x_s1 + 4u * r;
-                        const vec4 xv = vec4(data_x[xf], data_x[xf + 1u], data_x[xf + 2u], data_x[xf + 3u]);
+                        const vec4 xv = vec4(float(data_x[xf]), float(data_x[xf + 1u]), float(data_x[xf + 2u]), float(data_x[xf + 3u]));
                         res[r] = fma(xv, sig, res[r]);
                     }
                 }

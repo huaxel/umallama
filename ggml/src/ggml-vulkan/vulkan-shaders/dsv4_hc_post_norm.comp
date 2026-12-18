@@ -3,6 +3,10 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#if defined(OUT_F16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 // qwen4exp hyper-connection combine (identity mixing) followed by the next mix's grouped RMS norm,
 // in one pass over the residual:
@@ -22,7 +26,11 @@ layout(binding = 1, std430) readonly  buffer RBuf { vec4  data_r[]; };
 layout(binding = 2, std430) readonly  buffer PBuf { float data_p[]; };
 layout(binding = 3, std430) readonly  buffer GBuf { vec4  data_g[]; };
 layout(binding = 4, std430) writeonly buffer OBuf { vec4  data_o[]; };
-layout(binding = 5, std430) writeonly buffer NBuf { vec4  data_n[]; };
+#if defined(OUT_F16)
+layout(binding = 5, std430) writeonly buffer NBuf { f16vec4 data_n[]; };
+#else
+layout(binding = 5, std430) writeonly buffer NBuf { vec4    data_n[]; };
+#endif
 
 layout(push_constant) uniform parameter {
     uint  n_embd;
@@ -89,7 +97,12 @@ void main() {
     [[unroll]] for (uint k = 0; k < MAX_V4; ++k) {
         const uint i4 = tid + k * BLOCK;
         if (i4 < nv4) {
-            data_n[nb + i4] = v[k] * scale * data_g[gb + i4];
+            const vec4 n = v[k] * scale * data_g[gb + i4];
+#if defined(OUT_F16)
+            data_n[nb + i4] = f16vec4(n);
+#else
+            data_n[nb + i4] = n;
+#endif
         }
     }
 }

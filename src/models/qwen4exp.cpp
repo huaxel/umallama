@@ -380,6 +380,15 @@ llama_model_qwen4exp::graph::build_hc_mix(
     // "norm" keeps the first op of the layer on the layer's device, so only the residual crosses a device boundary
     cb(xn, "norm", il);
     xn = ggml_mul(ctx0, xn, w_norm);
+    // prefill: store grouped norm output xn as f16 (cast right after MUL so HC_POST_SIGMOID_GATE_NORM_CPY
+    // writes f16 directly, halving DRAM traffic and feeding hc_down_inject in-place f16 B for dq8)
+    static const bool hc_norm_f16 = [] {
+        const char * e = getenv("LLAMA_HC_NORM_F16");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    if (hc_norm_f16 && cparams.fused_dsv4_hc_pre && il >= 0 && nt >= 32 && loras->empty()) {
+        xn = ggml_cast(ctx0, xn, GGML_TYPE_F16);
+    }
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 

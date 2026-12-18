@@ -303,10 +303,11 @@ struct vk_matmul_pipeline_key {
     bool f16acc;
     bool stream_k = false;
     bool hc_epi   = false;
+    bool hc_x_f16 = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, hc_epi)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.hc_epi);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, hc_epi, hc_x_f16)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.hc_epi, o.hc_x_f16);
     }
 };
 
@@ -654,6 +655,17 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_
     { 2, 2, 1 }, // hc_post->src[2]  == scale (post)
     { 3, 0, 2 }, // rms_norm->src[0] == hc_post
     { 4, 0, 3 }, // mul->src[0]      == rms_norm
+};
+
+// scale_out*sigmoid(x) -> hc_post -> rms_norm -> mul -> cpy(f16)
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_norm_cpy_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_CPY };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_norm_cpy_edges {
+    { 1, 0, 0 }, // scale->src[0]    == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2]  == scale (post)
+    { 3, 0, 2 }, // rms_norm->src[0] == hc_post
+    { 4, 0, 3 }, // mul->src[0]      == rms_norm
+    { 5, 0, 4 }, // cpy->src[0]      == mul
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
@@ -1081,9 +1093,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
+    vk_pipeline pipeline_dsv4_hc_pre_gated_f16;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_dsv4_hc_post_norm_f32;
+    vk_pipeline pipeline_dsv4_hc_post_norm_f16;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
