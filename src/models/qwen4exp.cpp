@@ -1035,6 +1035,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+
+    // when the cache holds no more cells than the top-k selection budget (indexer_top_k + kpool - 1),
+    // every visible cell is selected, so skip indexer scoring / top-k / mask building and attend dense.
+    // LLAMA_QSA_DENSE_SHORTCUT=0 disables the shortcut for validation.
+    static const bool qsa_dense_shortcut = [] {
+        const char * env = getenv("LLAMA_QSA_DENSE_SHORTCUT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    if (qsa_dense_shortcut && inp_kpool->n_kv <= hparams.indexer_top_k + (uint32_t) kpool - 1) {
+        return nullptr;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
