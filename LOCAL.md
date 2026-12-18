@@ -124,3 +124,57 @@ still 15-30% behind Vulkan on this APU and is not a candidate to serve from.
 Two limits on that claim: it is HIP at these flags (`-fa 1`, q8_0 KV) with no
 ROCm-specific tuning, and the Vulkan Qwen4 prefill reading varied 2071-2402
 between rounds, so treat the Qwen4 ratios as a range.
+
+## Where the Qwen4 prefill gap actually is (measured 2026-12-18)
+
+Both engines profiled on the same file with the same flags
+(`-p 4096 -b 2048 -ub 2048 -fa 1 -ctk q8_0 -ctv q8_0`, warm rep,
+`GGML_VK_PERF_LOGGER=1`), one 2048-token chunk each, using
+`~/bench36/profile.py` (`PROFILE_SRC` picks the tree):
+
+| | this branch | halo-box | delta |
+|---|---:|---:|---:|
+| per-chunk total | 904.6 ms | 829.7 ms | +75 (+9.0%) |
+| QSA attention (+ their `FA_SEL_KV_DEQUANT`) | 113.4 | 65.0 | +48 |
+| GDN + conv | 64.8 | 43.6 | +21 |
+| MoE epilogue group (our hc-post + 8-way ADD; their `HC_MOE_EPI_SE` + `HC_POST_GATE_NORM_CPY`) | 100.5 | 83.8 | +17 |
+| stray elementwise (`UNARY+MUL`, `MUL`) | 24.2 | 7.4 | +17 |
+| MoE streaming GEMMs | 206.8 | 193.8 | +13 |
+| bf16 GEMM `m=8192 k=2048` | 11.5 | 6.0 (f16) | +6 |
+| norms | 22.4 | 17.2 | +5 |
+| dense q8_0 GEMMs | 243.4 | 288.3 | **-45 (we win)** |
+| small-`m` `k=8192` GEMM (ours `m=260`, theirs `m=4`) | 26.3 | 50.5 | **-24 (we win)** |
+
+Read this before choosing the next optimisation: the aggregate is 75 ms, not
+the ~250 ms the older dispatcher-level profiles implied, and it is dominated by
+one structural item. Everything except attention is under 2.5% of the pass and
+none of it is a flag:
+
+- **attention (+48)** needs a per-query-key kernel. Theirs puts the GQA heads in
+  the tile columns, so a per-query list costs them nothing; our row-list path
+  empties the query axis when the list is per-token (measured: 19.0 ms/call at
+  `n_group=1` vs 13.5 at 8, which is why the group is derived from the head
+  ratio instead and cannot go below 2).
+- **GDN (+21)** needs conv+SiLU inside the chunked prefill kernel; we spend it
+  as a separate `CONCAT_SSM_CONV_SILU` (19.5 ms).
+- **MoE epilogue (+17)** is where the 8-way routed sum happens: theirs folds it
+  into the expert epilogue, we spend a 144 MB read-modify-write per layer.
+  Vectorising our `multi_add` is worth at most ~10 ms of that; the rest is the
+  fold, and an earlier attempt at folding it (`HC_MOE_POST_NORM`) regressed by
+  extending the routed-slot lifetime.
+- **bf16 (+6)** is emulation: those two GGUF weights are bf16 and RDNA3 has no
+  bf16 matmul. halo converts them to f16.
+
+## A release A/B must discard the first big request
+
+Comparing two builds through `llama-server` end to end, the first large prompt
+on a fresh process pays shaderc compiles for that shape. Reading it directly
+made 4k prefill look 25% slow for the *same* build (1691 vs 2280 tok/s). Send
+each prompt once, throw it away, then measure. Decode also needs more than one
+sample: single-request decode spread was 77.9-96.0 tok/s on identical flags,
+because MTP acceptance depends on the generated text.
+
+And start any long measurement with `setsid`: two A/B runs launched with a plain
+`&` died with their tool shell (the second also left a server up), and two that
+did complete were contaminated by concurrent host load - decode fell to
+40-58 tok/s - and had to be discarded rather than reported.
