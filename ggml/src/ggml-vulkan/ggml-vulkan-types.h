@@ -1110,6 +1110,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_f32;
     vk_pipeline pipeline_ssm_conv_silu_f32;
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
+    vk_pipeline pipeline_ssm_conv_direct_silu_f32;
+    vk_pipeline pipeline_ssm_conv_tail_f32;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1498,6 +1500,24 @@ struct ggml_backend_vk_context {
     ggml_tensor * fused_hc_up_mix_skip {};
     // the up GEMM that stores fused_hc_up_mix_skip's output early, for the barrier tracking
     const ggml_tensor * fused_hc_up_mix_gemm {};
+
+    // Direct GDN conv (CONCAT_TAIL + direct SSM_CONV+SILU reading x and state without materialising concat)
+    struct ssm_conv_direct_match {
+        ggml_tensor * concat;
+        const ggml_tensor * state;
+        const ggml_tensor * x;
+        const ggml_tensor * kern;
+        ggml_tensor * out;
+        int conv_idx;
+        int axis;
+        size_t x_nb1;
+        size_t x_nb2;
+        int64_t tail_from;
+    };
+    std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
+    int fused_concat_tail {-1};
+    int fused_ssm_conv_direct {-1};
+    std::array<const ggml_tensor *, 2> fused_extra_srcs {};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

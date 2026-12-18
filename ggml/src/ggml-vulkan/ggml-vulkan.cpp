@@ -4948,6 +4948,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_f32,           "ssm_conv_f32",           ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 0}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_silu_f32,      "ssm_conv_silu_f32",      ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 0, 1}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_bias_silu_f32, "ssm_conv_bias_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {32, 16, 1}, {32, 16, 1, 1}, 1);
+    // direct conv: 64 channels x 4 token groups of 8 tokens per workgroup; tail: 256 (channel, column) pairs
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_direct_silu_f32, "ssm_conv_direct_silu_f32", ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {64, 32, 1}, {64, 4, 0, 1, 1, 8}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_ssm_conv_tail_f32,        "ssm_conv_tail_f32",        ssm_conv_f32_len, ssm_conv_f32_data, "main", 4, sizeof(vk_op_ssm_conv_push_constants), {256, 1, 1}, {256, 1, 0, 0, 2, 1}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_opt_step_adamw_f32, "opt_step_adamw_f32", opt_step_adamw_f32_len, opt_step_adamw_f32_data, "main", 5, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
@@ -14011,7 +14014,64 @@ void ggml_vk_ssm_scan(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
         pc, elements);
 }
 
+// direct conv + SiLU (see ggml_vk_ssm_conv_direct_check): x [C, T, S] and the state ([3, C, S] or [C, 3, S]) in place of the concat
+static void ggml_vk_ssm_conv_direct(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_backend_vk_context::ssm_conv_direct_match & m) {
+    const uint32_t C = (uint32_t) m.kern->ne[1];
+    const uint32_t T = (uint32_t) m.out->ne[1];
+    const uint32_t S = (uint32_t) m.out->ne[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_ssm_conv_direct_silu_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_op_ssm_conv_push_constants pc = {
+        (uint32_t) (m.axis == 0 ? sizeof(float) : C * sizeof(float)),
+        (uint32_t) m.x_nb1, (uint32_t) m.x_nb2,
+        (uint32_t) m.kern->nb[1],
+        (uint32_t) m.out->nb[0], (uint32_t) m.out->nb[1], (uint32_t) m.out->nb[2],
+        (uint32_t) m.kern->ne[0],
+        3u,
+        C, T, S,
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, m.x), ggml_vk_tensor_subbuffer(ctx, m.kern),
+          ggml_vk_tensor_subbuffer(ctx, m.concat), ggml_vk_tensor_subbuffer(ctx, m.out) },
+        pc, { C, T, S });
+}
+
+// write head columns [0, 3) (old state saved for direct conv) and tail columns [tail_from, T + 3) (for conv-state copies)
+static void ggml_vk_concat_tail(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_backend_vk_context::ssm_conv_direct_match & m) {
+    const ggml_tensor * cc = m.concat;
+    const uint32_t C = (uint32_t) (m.axis == 0 ? cc->ne[1] : cc->ne[0]);
+    const uint32_t T = (uint32_t) (m.axis == 0 ? cc->ne[0] - 3 : cc->ne[1] - 3);
+    const uint32_t S = (uint32_t) cc->ne[2];
+    const uint32_t tail_start = (uint32_t) std::max<int64_t>(3, m.tail_from);
+    const uint32_t ncols = 3u + ((T + 3u) - tail_start);
+
+    vk_pipeline pipeline = ctx->device->pipeline_ssm_conv_tail_f32;
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_op_ssm_conv_push_constants pc = {
+        (uint32_t) (m.axis == 0 ? sizeof(float) : C * sizeof(float)),
+        (uint32_t) m.x_nb1, (uint32_t) m.x_nb2,
+        0,
+        (uint32_t) cc->nb[0], (uint32_t) cc->nb[1], (uint32_t) cc->nb[2],
+        tail_start,
+        3u,
+        C, T, S,
+    };
+    // binding 1 is unused in this mode
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, m.x), ggml_vk_tensor_subbuffer(ctx, m.state),
+          ggml_vk_tensor_subbuffer(ctx, m.state), ggml_vk_tensor_subbuffer(ctx, cc) },
+        pc, { ncols * C, S, 1 });
+}
+
 void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (ctx->fused_ssm_conv_direct >= 0) {
+        GGML_ASSERT(ctx->num_additional_fused_ops == 1);
+        ggml_vk_ssm_conv_direct(ctx, subctx, ctx->ssm_conv_direct_matches[ctx->fused_ssm_conv_direct]);
+        return;
+    }
     ggml_tensor * conv = cgraph->nodes[node_idx];
     const ggml_tensor * src0 = conv->src[0];
     const ggml_tensor * src1 = conv->src[1];
@@ -16031,6 +16091,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                         ggml_vk_overlaps_unsynced(hc_pre, ctx->unsynced_nodes_written) ||
                         ggml_vk_overlaps_unsynced(hc_pre->src[0], ctx->unsynced_nodes_written);
         }
+        // tensors a fused kernel reads that are not srcs of its nodes (the direct conv reads x and the state)
+        for (const ggml_tensor * extra : ctx->fused_extra_srcs) {
+            if (extra && !need_sync && ggml_vk_overlaps_unsynced(extra, ctx->unsynced_nodes_written)) {
+                need_sync = true;
+            }
+        }
 
         if (need_sync) {
             if (vk_enable_sync_logger) {
@@ -16071,6 +16137,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         if (hc_pre) {
             ctx->unsynced_nodes_written.push_back(hc_pre);
             ctx->unsynced_nodes_read.push_back(hc_pre->src[0]);
+        }
+        for (const ggml_tensor * extra : ctx->fused_extra_srcs) {
+            if (extra) {
+                ctx->unsynced_nodes_read.push_back(extra);
+            }
         }
     }
     if (vk_enable_sync_logger) {
@@ -16148,7 +16219,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_CONCAT:
-        ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        if (ctx->fused_concat_tail >= 0) {
+            ggml_vk_concat_tail(ctx, compute_ctx, ctx->ssm_conv_direct_matches[ctx->fused_concat_tail]);
+        } else {
+            ggml_vk_concat(ctx, compute_ctx, src0, src1, node);
+        }
 
         break;
     case GGML_OP_UPSCALE:
@@ -17564,6 +17639,249 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
     return true;
 }
 
+// Direct GDN conv: CONCAT(state [3, C, S], transpose(x [C, T, S]), dim 0) -> SSM_CONV(width 4) -> SILU.
+// The concat only writes the tail columns read by conv-state copies; the conv reads x (coalesced) and state directly.
+static constexpr int64_t ssm_conv_direct_min_tokens = 8;
+
+static bool ggml_vk_ssm_conv_direct_enabled() {
+    static const bool on = [] {
+        const char * e = getenv("GGML_VK_SSM_CONV_DIRECT");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    return on;
+}
+
+static bool ggml_vk_node_reads_root(const ggml_tensor * t, const ggml_tensor * root) {
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (t->src[s] && (t->src[s] == root || t->src[s]->view_src == root)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int64_t ggml_vk_conv_tail_view_col(const ggml_tensor * t, const ggml_tensor * cc, int64_t H, int axis) {
+    if (t->op != GGML_OP_VIEW || t->view_src != cc || t->type != GGML_TYPE_F32 ||
+        t->ne[2] != cc->ne[2] || t->ne[3] != 1 || t->nb[1] != cc->nb[1] || t->nb[2] != cc->nb[2]) {
+        return -1;
+    }
+    if (axis == 0) {
+        if (t->ne[0] != H || t->ne[1] != cc->ne[1] || t->view_offs % sizeof(float) != 0) {
+            return -1;
+        }
+        const int64_t col = (int64_t) (t->view_offs / sizeof(float));
+        return (col >= 0 && col + H <= cc->ne[0]) ? col : -1;
+    } else {
+        if (t->ne[0] != cc->ne[0] || t->ne[1] <= 0 || t->ne[1] > cc->ne[1] || t->view_offs % cc->nb[1] != 0) {
+            return -1;
+        }
+        const int64_t row = (int64_t) (t->view_offs / cc->nb[1]);
+        return (row >= 0 && row + t->ne[1] <= cc->ne[1]) ? row : -1;
+    }
+}
+
+static bool ggml_vk_conv_tail_reader(const ggml_tensor * t, const ggml_tensor * cc, int64_t H, int axis, int64_t & tail_from) {
+    const ggml_tensor * v = nullptr;
+    if (t->op == GGML_OP_VIEW) {
+        v = t;
+    } else if (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) {
+        v = t->src[0];
+        if (v && t->op == GGML_OP_CPY && v->op == GGML_OP_CONT) {
+            v = v->src[0];
+        }
+    }
+    const int64_t col = v ? ggml_vk_conv_tail_view_col(v, cc, H, axis) : -1;
+    if (col < 0) {
+        return false;
+    }
+    tail_from = std::min(tail_from, col);
+    return true;
+}
+
+static bool ggml_vk_conv_whole(const ggml_tensor * s, const ggml_tensor * cc, int axis) {
+    if (axis == 0) {
+        return s == cc || (s && s->view_src == cc && s->view_offs == 0 && ggml_nelements(s) == ggml_nelements(cc) && ggml_is_contiguous(s));
+    }
+    return s && s->op == GGML_OP_TRANSPOSE && s->view_src == cc && s->view_offs == 0 &&
+           s->ne[0] == cc->ne[1] && s->ne[1] == cc->ne[0] && s->ne[2] == cc->ne[2] && s->ne[3] == 1 &&
+           s->nb[0] == cc->nb[1] && s->nb[1] == cc->nb[0] && s->nb[2] == cc->nb[2];
+}
+
+static bool ggml_vk_ssm_conv_direct_check(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i,
+                                          ggml_backend_vk_context::ssm_conv_direct_match & m, bool runtime) {
+    if (!ggml_vk_ssm_conv_direct_enabled()) {
+        return false;
+    }
+    ggml_tensor * cc = cgraph->nodes[i];
+    if (cc->op != GGML_OP_CONCAT || cc->type != GGML_TYPE_F32 || (cc->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    const int axis = ggml_get_op_params_i32(cc, 0);
+    if (axis != 0 && axis != 1) {
+        return false;
+    }
+    const ggml_tensor * st = cc->src[0];
+    const ggml_tensor * s1 = cc->src[1];
+    if (!st || !s1 || st->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    int64_t C = 0, T = 0, S = 0;
+    const ggml_tensor * x = nullptr;
+    size_t x_nb1 = 0, x_nb2 = 0;
+
+    if (axis == 0) {
+        if (s1->op != GGML_OP_TRANSPOSE || !s1->view_src || s1->view_offs != 0 || s1->ne[3] != 1) {
+            return false;
+        }
+        T = s1->ne[0];
+        C = s1->ne[1];
+        S = s1->ne[2];
+        x = s1->view_src;
+        x_nb1 = s1->nb[0];
+        x_nb2 = s1->nb[2];
+        if (x->type != GGML_TYPE_F32 || s1->nb[1] != sizeof(float) ||
+            x_nb1 < (size_t) C * sizeof(float) || x_nb1 % sizeof(float) != 0 ||
+            x_nb2 < (size_t) T * x_nb1 || x_nb2 % sizeof(float) != 0) {
+            return false;
+        }
+        if (st->ne[0] != 3 || st->ne[1] != C || st->ne[2] != S || st->ne[3] != 1 || !ggml_is_contiguous(st)) {
+            return false;
+        }
+        if (cc->ne[0] != T + 3 || cc->ne[1] != C || cc->ne[2] != S || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) {
+            return false;
+        }
+    } else {
+        C = s1->ne[0];
+        T = s1->ne[1];
+        S = s1->ne[2];
+        x = s1;
+        x_nb1 = x->nb[1];
+        x_nb2 = x->nb[2];
+        if (x->ne[3] != 1 || x->nb[0] != sizeof(float) ||
+            x_nb1 < (size_t) C * sizeof(float) || x_nb1 % sizeof(float) != 0 ||
+            x_nb2 < (size_t) T * x_nb1 || x_nb2 % sizeof(float) != 0) {
+            return false;
+        }
+        if (st->ne[0] != C || st->ne[1] != 3 || st->ne[2] != S || st->ne[3] != 1 || !ggml_is_contiguous(st)) {
+            return false;
+        }
+        if (cc->ne[0] != C || cc->ne[1] != T + 3 || cc->ne[2] != S || cc->ne[3] != 1 || !ggml_is_contiguous(cc)) {
+            return false;
+        }
+    }
+
+    if (runtime && T < ssm_conv_direct_min_tokens) {
+        return false;
+    }
+
+    int64_t tail_from = T + 3;
+    int conv = -1;
+    for (int n = i + 1; n < cgraph->n_nodes; ++n) {
+        const ggml_tensor * t = cgraph->nodes[n];
+        if (!ggml_vk_node_reads_root(t, cc)) {
+            continue;
+        }
+        if (t->op == GGML_OP_SSM_CONV && ggml_vk_conv_whole(t->src[0], cc, axis)) {
+            if (conv >= 0) {
+                return false;
+            }
+            conv = n;
+            continue;
+        }
+        if ((t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || (axis == 1 && t->op == GGML_OP_TRANSPOSE)) &&
+            ggml_vk_conv_whole(t, cc, axis)) {
+            continue;
+        }
+        if (!ggml_vk_conv_tail_reader(t, cc, 3, axis, tail_from)) {
+            return false;
+        }
+    }
+    if (conv < 0 || conv + 1 >= cgraph->n_nodes) {
+        return false;
+    }
+    const ggml_tensor * cv = cgraph->nodes[conv];
+    const ggml_tensor * w  = cv->src[1];
+    if (cv->type != GGML_TYPE_F32 || !w || w->type != GGML_TYPE_F32 || w->ne[0] != 4 || w->ne[1] != C || !ggml_is_contiguous(w) ||
+        cv->ne[0] != C || cv->ne[1] != T || cv->ne[2] != S || cv->ne[3] != 1 || (cv->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    ggml_tensor * su = cgraph->nodes[conv + 1];
+    if (su->op != GGML_OP_UNARY || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU || su->src[0] != cv || su->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(su) || !ggml_are_same_shape(su, cv) || (cv->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ||
+        (su->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return false;
+    }
+    for (int n = conv + 2; n < cgraph->n_nodes; ++n) {
+        if (ggml_vk_node_reads_root(cgraph->nodes[n], cv)) {
+            return false;
+        }
+    }
+
+    if (runtime) {
+        for (const ggml_tensor * t : { (const ggml_tensor *) x, st, w, (const ggml_tensor *) cc, (const ggml_tensor *) su }) {
+            if (!t->buffer || get_misalign_bytes(ctx, t) != 0) {
+                return false;
+            }
+        }
+        for (const ggml_tensor * t : { (const ggml_tensor *) x, w, (const ggml_tensor *) cc }) {
+            if (ggml_vk_tensors_overlap(t, su, false)) {
+                return false;
+            }
+        }
+        // x and cc (which holds the saved head state [0..2]) are read at conv; nothing between concat and conv may overwrite them
+        for (int n = i + 1; n <= conv; ++n) {
+            const ggml_tensor * t = cgraph->nodes[n];
+            if (t->buffer == nullptr || t->op == GGML_OP_NONE || ggml_op_is_empty(t->op) || ggml_is_empty(t)) {
+                continue;
+            }
+            if (ggml_vk_tensors_overlap(t, x, false) || ggml_vk_tensors_overlap(t, cc, false)) {
+                return false;
+            }
+        }
+    }
+
+    m.concat    = cc;
+    m.state     = st;
+    m.x         = x;
+    m.kern      = w;
+    m.out       = su;
+    m.conv_idx  = conv;
+    m.axis      = axis;
+    m.x_nb1     = x_nb1;
+    m.x_nb2     = x_nb2;
+    m.tail_from = std::max<int64_t>(0, tail_from);
+    return true;
+}
+
+static bool ggml_vk_ssm_conv_direct_at_concat(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_CONCAT) {
+        return false;
+    }
+    ggml_backend_vk_context::ssm_conv_direct_match m;
+    if (!ggml_vk_ssm_conv_direct_check(ctx, cgraph, i, m, true)) {
+        return false;
+    }
+    ctx->ssm_conv_direct_matches.push_back(m);
+    ctx->fused_concat_tail = (int) ctx->ssm_conv_direct_matches.size() - 1;
+    return true;
+}
+
+static bool ggml_vk_ssm_conv_direct_at_conv(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_SSM_CONV) {
+        return false;
+    }
+    for (size_t k = 0; k < ctx->ssm_conv_direct_matches.size(); ++k) {
+        const auto & m = ctx->ssm_conv_direct_matches[k];
+        if (m.conv_idx == i && ggml_vk_conv_whole(cgraph->nodes[i]->src[0], m.concat, m.axis)) {
+            ctx->fused_ssm_conv_direct = (int) k;
+            ctx->fused_extra_srcs[0] = m.x;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, int num_extra) {
     const ggml_tensor * conv = cgraph->nodes[node_idx];
@@ -18384,6 +18702,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     ctx->fused_hc_up_mix_skip = nullptr;
     ctx->fused_hc_up_mix_gemm = nullptr;
+    ctx->ssm_conv_direct_matches.clear();
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (ctx->fused_hc_up_mix_skip == cgraph->nodes[i]) {
@@ -18430,13 +18749,28 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_mmid_pair_glu_f32 = false;
         ctx->fused_mmid_down_stream = false;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
+        ctx->fused_concat_tail = -1;
+        ctx->fused_ssm_conv_direct = -1;
+        ctx->fused_extra_srcs = {};
         const char *fusion_string {};
         ctx->epilogue = nullptr;
         if (!ctx->device->disable_fusion) {
+            // Direct GDN conv must run before epilogue planning: CONCAT_TAIL already committed to skipping the concat body.
+            const bool direct_conv   = ggml_vk_ssm_conv_direct_at_conv(ctx, cgraph, i);
+            const bool concat_tail   = !direct_conv && ggml_vk_ssm_conv_direct_at_concat(ctx, cgraph, i);
             // Generated epilogues take precedence over the hand-written fusions they overlap with.
-            const bool fused_epilogue = ggml_vk_fuse_epilogue(ctx, cgraph, i);
-            uint32_t num_adds = fused_epilogue ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
-            if (fused_epilogue) {
+            const bool fused_epilogue = (!direct_conv && !concat_tail) && ggml_vk_fuse_epilogue(ctx, cgraph, i);
+            uint32_t num_adds = (direct_conv || concat_tail || fused_epilogue) ? 0 : ggml_vk_fuse_multi_add(ctx, cgraph, i);
+            if (direct_conv) {
+                ctx->num_additional_fused_ops = 1;
+                fusion_string = "CONCAT_SSM_CONV_SILU";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = true;
+            } else if (concat_tail) {
+                ctx->num_additional_fused_ops = 0;
+                fusion_string = "CONCAT_TAIL";
+                op_srcs_fused_elementwise[0] = false;
+            } else if (fused_epilogue) {
                 const vk_epilogue & epilogue = *ctx->epilogue;
                 fusion_string = (vk_perf_logger_enabled || ctx->device->fusion_stats_enabled.load(std::memory_order_relaxed)) ?
                                 ggml_vk_codegen_name(cgraph->nodes[i], epilogue) : "EPILOGUE";
@@ -19257,6 +19591,18 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
+    }
+
+    // Direct GDN conv: x is read at the conv, after the concat that names it, and while the
+    // SiLU output is written; keep it allocated through the SiLU (the runtime match re-checks addresses).
+    if (!ctx->device->disable_fusion && params && params->add_alloc_dep) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            ggml_backend_vk_context::ssm_conv_direct_match m;
+            if (graph->nodes[i]->op == GGML_OP_CONCAT && ggml_vk_ssm_conv_direct_check(ctx, graph, i, m, false)) {
+                auto * root = const_cast<ggml_tensor *>(m.x->view_src ? m.x->view_src : m.x);
+                params->add_alloc_dep(params->user_data, root, m.out);
+            }
+        }
     }
 }
 
