@@ -85,6 +85,18 @@ is serving.
   `content` truthiness reported 288 of 288 requests as failures when every one
   had generated tokens and the server logged no error. Count
   `usage.completion_tokens > 0` and a `finish_reason` of `stop`/`length` instead.
+- **A wall-clock "prefill speed" is not prefill if the prefix was cached.** A
+  125,550-token prompt came back in 21.7 s (5,776 tok/s) and the server had
+  processed only 14,931 of those tokens — the rest was restored from the prompt
+  cache, which is on by default with `cache-disk`. Always read the server's
+  `prompt eval time = … / N tokens` and compare N against `usage.prompt_tokens`;
+  if N is smaller, the measurement is a cache hit. Size and salt long prompts so
+  they share no prefix with earlier requests.
+- **Token density varies with content, so size long prompts adaptively.** The
+  same source gave 3.67 chars/token in one file and 3.0 in a shuffled one; a
+  fixed multiplier overflowed the context twice. The `exceed_context_size_error`
+  body reports `n_prompt_tokens` before any prefill happens, so resize from that
+  and only measure the accepted attempt.
 - **A short prompt proves nothing about the sparse path.** Qwen4's QSA attention
   attends densely below `indexer_top_k`, so a greedy comparison under ~2 k tokens
   never exercises the selection. Use `llama-perplexity` at `c=4096` and a prompt
