@@ -53,6 +53,13 @@ name allowlist that omits it silently disables the port.
   arm goes first.
 - **Parse JSON, never column positions.** This tree's `-o json` is a *top-level
   array*, not `{"results": …}`; positional parsing has invalidated a round here.
+- **Streams go to stderr.** `llama-perplexity`'s `Final estimate: PPL = …` is a log
+  line, so `2>/dev/null` silently empties the result and looks like a failed arm.
+- **Check for live traffic immediately before every arm, not only at the start.**
+  The router loads models on demand, so an idle box becomes busy mid-run; on
+  2026-12-18 that got a 39 GiB `llama-bench` OOM-killed while production served a
+  128 k-token prompt. `~/bench36/gpu_guard.sh` now exits 8 with
+  `TRAFFIC -- halo-box served N request(s)` unless `TRAFFIC_OK=1`.
 - **A short prompt proves nothing about the sparse path.** Qwen4's QSA attention
   attends densely below `indexer_top_k`, so a greedy comparison under ~2 k tokens
   never exercises the selection. Use `llama-perplexity` at `c=4096` and a prompt
