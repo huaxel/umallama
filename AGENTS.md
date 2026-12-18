@@ -262,3 +262,10 @@ Chat template and parser:
 
 Testing:
 - [Slice model](skills/slice-model/SKILL.md) - build a small slice (few layers/experts) of a big HF model without downloading the full weights, to test conversion and inference
+
+## Local to this fork
+
+[LOCAL.md](LOCAL.md) records how to verify work on this machine: shaders compile
+at runtime so validate them offline, backend-agnostic graph changes need a
+`GGML_VULKAN=OFF` run, and the measurement and GPU-recovery rules that go with
+Strix Halo / gfx1151. Read it before benchmarking or touching a backend gate.
