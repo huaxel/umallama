@@ -136,7 +136,9 @@ static bool llm_conv_strided_supported(ggml_backend_dev_t dev) {
     }
 
     const char * name = ggml_backend_dev_name(dev);
-    if (strncmp(name, "Vulkan", 6) != 0 && strncmp(name, "CPU", 3) != 0) {
+    // HIP reports "ROCm0"/"ROCm1", the CUDA build reports "CUDA0"; both use the same conv kernel
+    if (strncmp(name, "Vulkan", 6) != 0 && strncmp(name, "CPU", 3) != 0 &&
+        strncmp(name, "ROCm", 4) != 0 && strncmp(name, "CUDA", 4) != 0) {
         return false;
     }
 
