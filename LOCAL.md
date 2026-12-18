@@ -132,6 +132,14 @@ is serving.
   does not wait can leave the service with nothing resident. Poll `/models` until
   the old id leaves `loaded`, add a few seconds, then load. Measured swap:
   Qwen3.6 → Qwen4 → Qwen3.6, both directions clean.
+- **A pending router *load* lands 30-45 s later and silently ruins the next
+  run.** After a benchmark script asks the router to restore the served model and
+  exits, that load completes while the next experiment is already on the GPU:
+  GTT jumped to 43 of 44 GiB and Qwen4 decode fell from 60 to 31 tok/s with
+  *identical* acceptance counts and output, which is the tell — drafting did not
+  change, the machine did. Guard: unload, wait until `/models` is empty, then
+  re-check it is still empty ~45 s later before starting an arm.
+
 
 ## Backend choice: Vulkan, not ROCm (measured 2026-12-18)
 
@@ -149,6 +157,24 @@ still 15-30% behind Vulkan on this APU and is not a candidate to serve from.
 Two limits on that claim: it is HIP at these flags (`-fa 1`, q8_0 KV) with no
 ROCm-specific tuning, and the Vulkan Qwen4 prefill reading varied 2071-2402
 between rounds, so treat the Qwen4 ratios as a range.
+
+## Qwen4 draft threshold: 0.15 beats the default 0.3 (measured 2026-12-18)
+
+`spec-draft-p-min` was tuned on Qwen3.6 and Qwen4's preset still carried 0.3.
+Two rounds x 8 prompts x 200 tokens, one server per arm, rotated order, clean box
+(no resident model, no pending load):
+
+| | mean tok/s | median |
+|---|---:|---:|
+| p_min 0.30 | 61.3 | 59.3 |
+| **p_min 0.15** | **65.6** | **65.6** |
+
+Paired per prompt: mean **+4.3**, median +1.7, **13 of 16 positive**. The gain is
+concentrated in structured output — JSON +20.6 and +20.5, SQL +8.3 and +9.3 —
+and neutral on code (+0.1, -2.4). On the three prompts where the emitted text is
+byte-identical between arms, speed is within +2.3/1.7, so the flag mostly changes
+draft acceptance on structured content rather than the text. Applied to the Qwen4
+preset only (`/etc/halo-box/models.ini`, backup `models.ini.before-pmin-qwen4`).
 
 ## Where the Qwen4 prefill gap actually is (measured 2026-12-18)
 
