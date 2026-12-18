@@ -178,3 +178,39 @@ And start any long measurement with `setsid`: two A/B runs launched with a plain
 `&` died with their tool shell (the second also left a server up), and two that
 did complete were contaminated by concurrent host load - decode fell to
 40-58 tok/s - and had to be discarded rather than reported.
+
+## Fork surface: most of this branch belongs upstream (audited 2026-12-18)
+
+Distance to `ggml-org/llama.cpp`: base `4e3b93a4`, upstream `b4db4ebf8`, **91 commits
+behind**, of which 21 touch files we patch. Grepping that upstream range for our
+feature areas returns nothing of ours: the only collision is
+`1c22f13f1 model: merge qkv_gate and ssm_beta_alpha for qwen35moe`. So no commit
+here is superseded by upstream, and the entire cost is carry, not duplication.
+
+The 57 commits over the base split three ways:
+
+**Generic, benefits any model and argues for upstream (about 21).** `ggml-alloc`
+growable chunk list and its spacing fix; RDNA3 J=32 vec-dot loop; Vulkan batched
+copy staging size; `copy_transpose` 64x64; cm1 MMQ vec4 epilogue; ADD+RMS_NORM
+partials sizing; the wave32 `dq8` GEMM for dense q8_0 and the f32 router; the
+9-16 column mat-vec and its dispatch fix; radix-select `top_k`; the strided conv
+window read on Vulkan (with the graph, ROCm/CUDA allowlist and probe-shape fix
+that make it reachable); the direct GDN conv — note this one also serves
+`qwen35moe`, so it is not Qwen4-only; `im2col` depthwise threading; the subgroup
+matrix lightning indexer (DSA-family models); the k-quant MoE streaming fusions;
+and the ten `ggml-cuda` RDNA3 ports.
+
+**The MTP draft row list / shortlist (9), already prepared as one PR** on
+`pr/mtp-draft-rows` rebased onto current master, CPU-verified in
+`~/projects/oss-repos/llama.cpp-pr-rows`.
+
+**Qwen4exp/dsv4-local (about 11), which is all that would remain.** The hc
+up-mix fold and its path gate, the hc post/norm fusion, the f16 `xn` stream with
+its padded stride and the cross-backend completion, the QSA dense shortcut, the
+QSA prompt-group sizing, the shared-expert pre-expansion, and their tests.
+
+Read that as the maintenance budget: every fork-only commit is a future sync
+conflict, and the Qwen4 group is where it should end up, not the other 46.
+Before adding another local optimisation, ask whether it is generic — the
+answer for most of the last two days of work was yes, and those should be PRs,
+not carries.
