@@ -15228,15 +15228,20 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // The tournament emits k candidates per workgroup per pass and needs a pass per
+    // halving, so it wins for small k over a long row (MoE routing). When k is a
+    // large fraction of the row (QSA cell selection: 512 of 1088, measured 13.5x
+    // faster) the halving barely shrinks the row and radix-select wins instead.
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    const bool k_is_wide = k * 8 >= ncols;
+    static const int force_radix = [] {
+        const char * e = getenv("GGML_VK_TOPK_RADIX");
+        return e != nullptr ? atoi(e) : -1;
+    }();
+    if (force_radix > 0 || (force_radix < 0 && k_is_wide) ||
+        k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
-
-        if (ctx->prealloc_x_need_sync) {
-            ggml_vk_sync_buffers(ctx, subctx);
-        }
 
         vk_op_topk_radix_push_constants pc { ncols, k, nrows, 0, 0, 0 };
         std::array<uint32_t, 3> elements {
