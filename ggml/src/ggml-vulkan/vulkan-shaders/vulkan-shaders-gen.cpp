@@ -303,6 +303,12 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
             string_to_spv(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}), fp16, coopmat, coopmat2, f16acc);
         }
 
+        // HC_UP_MIX: the same int8 MMQ GEMM with the gated hc pre folded into its epilogue, so the
+        // gate is never written. q8_0 only (the hc up projection), RDNA3/3.5 wave32 at dispatch.
+        if (!f16acc && coopmat && !coopmat2 && tname == "q8_0") {
+            string_to_spv(shader_name + "_" + tname + "_q8_1_hc", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}, {"HC_EPI", "1"}}), fp16, coopmat, coopmat2, f16acc);
+        }
+
         if (is_lut_quant(tname)) {
             std::string lva = lut_load_vec_a(tname);
 
