@@ -824,6 +824,10 @@ void process_shaders() {
     string_to_spv("mul_mm_id_glu_q5_k_f32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"B_F32", "1"}});
     string_to_spv("mul_mm_id_glu_q5_k_f16_o32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"OUT_F32", "1"}});
     string_to_spv("mul_mm_id_glu_q5_k_f32_o32", "mul_mm_id_glu.comp", {{"A_Q5_K", "1"}, {"B_F32", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_iq4_xs_f16", "mul_mm_id_glu.comp", {{"A_IQ4_XS", "1"}});
+    string_to_spv("mul_mm_id_glu_iq4_xs_f32", "mul_mm_id_glu.comp", {{"A_IQ4_XS", "1"}, {"B_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_iq4_xs_f16_o32", "mul_mm_id_glu.comp", {{"A_IQ4_XS", "1"}, {"OUT_F32", "1"}});
+    string_to_spv("mul_mm_id_glu_iq4_xs_f32_o32", "mul_mm_id_glu.comp", {{"A_IQ4_XS", "1"}, {"B_F32", "1"}, {"OUT_F32", "1"}});
     // streaming q5_K / q6_K MUL_MAT_ID(+MUL) down, register-direct weights (RDNA3 fragment layout, wave32)
     string_to_spv("mul_mm_id_down_q5_k_f16_o32", "mul_mm_id_down.comp", {{"OUT_F32", "1"}});
     string_to_spv("mul_mm_id_down_q5_k_f32_o32", "mul_mm_id_down.comp", {{"B_F32", "1"}, {"OUT_F32", "1"}});

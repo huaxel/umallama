@@ -51,6 +51,10 @@ layout(push_constant) uniform parameter {
 // iq3_s blocks are 110 bytes (2-byte aligned): read as uint, a row starts on a uint (host: K % 512 == 0)
 layout(binding = 0) readonly buffer WG { uint data_g[]; };
 layout(binding = 1) readonly buffer WU { uint data_u[]; };
+#elif defined(A_IQ4_XS)
+// iq4_xs blocks are 136 bytes (17 uvec2): 8-byte aligned vectorized loads
+layout(binding = 0) readonly buffer WG { uvec2 data_g[]; };
+layout(binding = 1) readonly buffer WU { uvec2 data_u[]; };
 #else
 layout(binding = 0) readonly buffer WG { uvec4 data_g[]; };
 layout(binding = 1) readonly buffer WU { uvec4 data_u[]; };
@@ -72,6 +76,8 @@ layout(binding = 4) readonly buffer E  { uint data_e[]; };   // count_experts: [
 #define BN 64            // tokens per tile (the count_experts row tile)
 #if defined(A_IQ3_S)
 #define BU 0             // unused: rows are addressed in bytes
+#elif defined(A_IQ4_XS)
+#define BU 17            // uvec2 per 256-K superblock: header (1), qs (16)
 #elif defined(A_Q5_K)
 #define BU 11            // uvec4 per 256-K superblock: header (d, dmin, 12 scale bytes), qh (32 bytes), qs (128 bytes)
 #else
@@ -82,6 +88,12 @@ layout(binding = 4) readonly buffer E  { uint data_e[]; };   // count_experts: [
 
 shared uint buf_b[2][BN * SB];
 shared uint s_rid[BN];
+#if defined(A_IQ4_XS)
+const float kvalues_iq4nl_const[16] = {
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+    1.0, 13.0, 25.0, 38.0, 53.0, 69.0, 89.0, 113.0
+};
+#endif
 
 // q4_K (get_scale_min_k4): 6-bit scale and min of sub-block j from the 12 scale bytes
 // (hdr.x = d, dmin; hdr.y, hdr.z, hdr.w = scale bytes 0..3, 4..7, 8..11)
@@ -128,6 +140,20 @@ void iq3s_frag(const uint q, const uint qh, const uint sg, const float db, out u
         o[2 * j + 1] = packFloat2x16(f16vec2((s & 4u) != 0 ? -v.z : v.z, (s & 8u) != 0 ? -v.w : v.w));
     }
 }
+#elif defined(A_IQ4_XS)
+// 16 K values (bytes of q, nibble half sh) of this lane's row -> 8 packed f16 pairs: f16(dl * kvalues_iq4nl[nibble])
+void iq4xs_frag(const uvec4 q, const uint sh, const float dl, const float lut, out uint o[8]) {
+    [[unroll]] for (uint w = 0; w < 4; w++) {
+        const uint nb = (q[w] >> sh) & 0x0F0F0F0Fu;
+        const vec4 v = dl * vec4(
+            subgroupShuffle(lut, nb & 0xFu),
+            subgroupShuffle(lut, (nb >> 8) & 0xFu),
+            subgroupShuffle(lut, (nb >> 16) & 0xFu),
+            subgroupShuffle(lut, (nb >> 24) & 0xFu));
+        o[2 * w]     = packFloat2x16(f16vec2(v.x, v.y));
+        o[2 * w + 1] = packFloat2x16(f16vec2(v.z, v.w));
+    }
+}
 #endif
 
 // the unfused chain stores each projection as f16 (CPY) and the SWIGLU reads them back. RADV's NIR optimiser folds a bare
@@ -165,6 +191,8 @@ void main() {
 
 #if defined(A_IQ3_S)
     init_iq_shmem(gl_WorkGroupSize);
+#elif defined(A_IQ4_XS)
+    const float iq4nl_lut = kvalues_iq4nl_const[lane & 15u];
 #endif
     if (tid < BN) {
         // rows past nrows reuse row 0, so the B gather stays in bounds; their results are not stored
@@ -222,6 +250,13 @@ void main() {
                    ((A[a_row + hb / 4] >> ((hb & 2u) * 8)) & 0xFFFFu) | (((A[a_row + cb / 4] >> ((cb & 3u) * 8)) & 0xFFu) << 16), \
                    (A[a_row + s0 / 4] >> ((s0 & 2u) * 8)) & 0xFFFFu); }
 #define LOAD_A(st, h, q0, q1, h0, h1) { h = uvec4(0); if (lo) LOAD_A_IQ3S(data_g, st, q0, q1) else LOAD_A_IQ3S(data_u, st, q0, q1) }
+#elif defined(A_IQ4_XS)
+    // stage g of a superblock: header uvec2 0 (d|scales_h, scales_l), qs uvec2s 1 + 4g .. 1 + 4g + 3 (sub-blocks 2g and 2g+1)
+#define LOAD_A_IQ4XS(A, st, h, q0, q1) { const uint sb = (st) / 4, g = (st) % 4, ai = a_row + sb * BU, qi = ai + 1 + 4 * g; \
+        h = uvec4(A[ai], 0u, 0u); \
+        q0 = uvec4(A[qi], A[qi + 1]); \
+        q1 = uvec4(A[qi + 2], A[qi + 3]); }
+#define LOAD_A(st, h, q0, q1, h0, h1) { if (lo) LOAD_A_IQ4XS(data_g, st, h, q0, q1) else LOAD_A_IQ4XS(data_u, st, h, q0, q1) }
 #elif defined(A_Q5_K)
     // stage g of a superblock: qs bytes 32 g .. 32 g + 31 (uvec4 3 + 2 g, 4 + 2 g), and all 32 qh bytes (bits 2 g, 2 g + 1)
 #define LOAD_A(st, h, q0, q1, h0, h1) { const uint sb = (st) / 4, g = (st) % 4, ai = a_row + sb * BU; \
@@ -265,6 +300,18 @@ void main() {
         [[unroll]] for (uint ks = 0; ks < 4; ks++) {
             uint own[8];
             iq3s_frag(aq0[ks], aq1.z >> (8 * (ks / 2) + 4 * (ks & 1)), aq1[ks / 2] >> (16 * (ks & 1)), ks < 2 ? db0 : db1, own);
+#elif defined(A_IQ4_XS)
+        const uint g = st % 4;
+        const float dd = unpackHalf2x16(ah.x).x;
+        const uint ib0 = 2 * g;
+        const uint ib1 = ib0 + 1;
+        const uint ls0 = ((ah.y >> (4 * ib0)) & 0xFu) | (((ah.x >> (16 + 2 * ib0)) & 3u) << 4);
+        const uint ls1 = ((ah.y >> (4 * ib1)) & 0xFu) | (((ah.x >> (16 + 2 * ib1)) & 3u) << 4);
+        const float dl0 = dd * float(int(ls0) - 32);
+        const float dl1 = dd * float(int(ls1) - 32);
+        [[unroll]] for (uint ks = 0; ks < 4; ks++) {
+            uint own[8];
+            iq4xs_frag(ks < 2 ? aq0 : aq1, (ks & 1) == 0 ? 0u : 4u, ks < 2 ? dl0 : dl1, iq4nl_lut, own);
 #else
         const uint g = st % 4;
         const vec2 dm = unpackHalf2x16(ah.x);

@@ -4659,6 +4659,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             mul_mm_id_glu_ ## tn ## _f32_o32_data, "main", 5, sizeof(vk_op_mmid_glu_push_constants), {128, 1, 1}, {}, 1, true, true, 32);
         CREATE_MMID_GLU(0, q4_k)
         CREATE_MMID_GLU(1, q5_k)
+        CREATE_MMID_GLU(2, iq4_xs)
 #undef CREATE_MMID_GLU
         // streaming MUL_MAT_ID(+MUL) down (used only after the fragment layout probe passed): 256 features per workgroup in x
         ggml_vk_create_pipeline(device, device->pipeline_mmid_down[0][0], "mul_mm_id_down_q5_k_f16_o32", mul_mm_id_down_q5_k_f16_o32_len,
@@ -10499,9 +10500,10 @@ static constexpr uint32_t mmid_pair_glu_bn = 64;   // the shader's token tile (B
 
 static int ggml_vk_mmid_glu_type_idx(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q4_K: return 0;
-        case GGML_TYPE_Q5_K: return 1;
-        default:             return -1;
+        case GGML_TYPE_Q4_K:   return 0;
+        case GGML_TYPE_Q5_K:   return 1;
+        case GGML_TYPE_IQ4_XS: return 2;
+        default:               return -1;
     }
 }
 
@@ -10565,11 +10567,12 @@ static void ggml_vk_mmid_pair_glu(ggml_backend_vk_context * ctx, vk_context& sub
     ctx->prealloc_split_k_need_sync = true;
     ggml_vk_sync_buffers(ctx, subctx);
 
+    const uint32_t wu = w_g->type == GGML_TYPE_IQ4_XS ? 8 : 16;   // weight binding element size (uvec2 vs uvec4)
     const uint32_t xs = x->type == GGML_TYPE_F32 ? 4 : 8;   // B elements per uvec4
     const vk_op_mmid_glu_push_constants pc = {
         M, K,
-        (uint32_t) (get_misalign_bytes(ctx, w_g) / 16), (uint32_t) (get_misalign_bytes(ctx, w_u) / 16),
-        (uint32_t) (w_g->nb[2] / 16),
+        (uint32_t) (get_misalign_bytes(ctx, w_g) / wu), (uint32_t) (get_misalign_bytes(ctx, w_u) / wu),
+        (uint32_t) (w_g->nb[2] / wu),
         (uint32_t) (get_misalign_bytes(ctx, x) / 16),
         (uint32_t) (x->nb[1] / ggml_type_size(x->type) / xs),
         (uint32_t) (x->nb[2] / ggml_type_size(x->type) / xs),
@@ -18200,7 +18203,8 @@ static bool ggml_vk_can_fuse_mmid_pair_glu(ggml_backend_vk_context * ctx, const 
         (glu->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return false;
     }
-    if (get_misalign_bytes(ctx, w_a) % 16 != 0 || get_misalign_bytes(ctx, w_b) % 16 != 0 || get_misalign_bytes(ctx, x) % 16 != 0 ||
+    const uint32_t wu = w_a->type == GGML_TYPE_IQ4_XS ? 8 : 16;
+    if (get_misalign_bytes(ctx, w_a) % wu != 0 || get_misalign_bytes(ctx, w_b) % wu != 0 || get_misalign_bytes(ctx, x) % 16 != 0 ||
         get_misalign_bytes(ctx, glu) % (f32 ? 16 : 8) != 0) {
         return false;
     }
