@@ -9704,6 +9704,15 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         mm->ne[2] != 1 || mm->ne[3] != 1 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
+    // The epilogue lives on the int8 mat-mat kernel, so the matcher has to require the path the dispatch
+    // will actually take. ggml_vk_mul_mat tries the wide mat-vec first and ggml_vk_mul_mat_path picks the
+    // mat-vec kernel for a single column and for the small batched cases; forcing either through the fused
+    // mat-mat measured 8% slower decode (tg64 49.0 against 53.4). Returning 0 here also keeps the skip
+    // from being planned for a node the mat-vec path will run, which would drop the hc pre uncomputed.
+    if (ggml_vk_mmv_wide(ctx, mm->src[0], mm->src[1], mm) ||
+        ggml_vk_use_mul_mat_vec(ctx->device, mm, ctx->num_additional_fused_ops == 0)) {
+        return 0;
+    }
 
     for (int k = 2; k <= 8; ++k) {
         if (node_idx + k >= cgraph->n_nodes) {
