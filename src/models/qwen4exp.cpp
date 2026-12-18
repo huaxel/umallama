@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -883,7 +884,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, prompt_group);
 
         return res;
     }
@@ -897,15 +898,36 @@ public:
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
     // sequences of a unified cache cost nothing
-    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per 8 tokens,
-    // the query tile of the flash attention kernels
+    // with few tokens per sequence (decode, drafts) each token has its own list, a prompt shares one list per
+    // prompt_group tokens (see prompt_group_for)
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t prompt_group) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : prompt_group;
+    }
+
+    // tokens per prompt cell list: the flash attention kernels fold the GQA heads of a K/V head into the 16 query rows
+    // of a tile, so a tile holds 16/gqa tokens. a group of that size scans its own union, where a larger group makes
+    // every tile scan the union of the whole group. measured on Vulkan, Qwen4 (gqa 8) pp2048: group 2 against 8 halves
+    // the flash attention time at 16K-32K depth (+16% / +25% prefill) and cuts it 17% at 4K, PPL unchanged.
+    // LLAMA_QSA_GROUP overrides it for measurement
+    static uint32_t prompt_group_for(const llama_hparams & hparams) {
+        if (const char * e = std::getenv("LLAMA_QSA_GROUP")) {
+            const int v = atoi(e);
+            if (v >= 1 && v <= 32) {
+                return (uint32_t) v;
+            }
+        }
+        uint32_t gqa = 0;
+        for (uint32_t il = 0; il < hparams.n_layer(); ++il) {
+            if (hparams.dsv4_compress_ratios[il] > 0 && hparams.n_head_kv(il) > 0) {
+                gqa = std::max(gqa, hparams.n_head(il) / hparams.n_head_kv(il));
+            }
+        }
+        return gqa == 0 ? 8u : std::clamp<uint32_t>(16 / gqa, 1, 8);
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -924,6 +946,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    uint32_t prompt_group = 8; // see prompt_group_for
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -955,7 +978,8 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->prompt_group = llm_graph_input_kpool::prompt_group_for(hparams);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->prompt_group);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
