@@ -150,11 +150,19 @@ the ~250 ms the older dispatcher-level profiles implied, and it is dominated by
 one structural item. Everything except attention is under 2.5% of the pass and
 none of it is a flag:
 
-- **attention (+48)** needs a per-query-key kernel. Theirs puts the GQA heads in
-  the tile columns, so a per-query list costs them nothing; our row-list path
-  empties the query axis when the list is per-token (measured: 19.0 ms/call at
-  `n_group=1` vs 13.5 at 8, which is why the group is derived from the head
-  ratio instead and cannot go below 2).
+- **attention (+48)** needs a per-query-key kernel, and the cheap route is now
+  ruled out by reading the writer rather than by measuring. `top_k_rows.comp`
+  marks each pick with a per-token bitmask (`atomicOr(data_r[r_base + p], 1u << j)`)
+  and a compaction pass emits every distinct pick once, so the list has no
+  duplicates to remove: our 4352-entry list for a 2-token group means the two
+  tokens' picks are essentially disjoint, ~2176 each. Sharing the union makes
+  each token read the other token's ~2176 keys and mask them out, which is
+  exactly the 1.7-2x we measure (11.34 ms/call against 6.6 maskless). Per-token
+  lists would cut that traffic in half but leave one query row in the tile,
+  which is why `n_group=1` measured *slower* (19.0 vs 13.5 ms/call). halo's
+  `flash_attn_sel_cm` escapes the trade by putting the GQA heads in the tile
+  columns, so one query fills the tile and its list is per-query for free.
+  Porting that layout, not tuning this one, is the only route to the 48 ms.
 - **GDN (+21)** needs conv+SiLU inside the chunked prefill kernel; we spend it
   as a separate `CONCAT_SSM_CONV_SILU` (19.5 ms).
 - **MoE epilogue (+17)** is where the 8-way routed sum happens: theirs folds it
