@@ -42,6 +42,25 @@ unlisted backend must keep the portable path.
 Note that HIP builds report `ROCm` while the code path is `ggml-cuda`; a device
 name allowlist that omits it silently disables the port.
 
+Server-side capability gates are the exception: they ask the device itself with
+`ggml_backend_dev_supports_op`, so the device name is the right key there. Ask
+before trusting the answer, though: **the probe op must be shaped so that every
+allowlisted backend accepts it**, or the gate answers for a shape the kernel
+never runs on. `llm_conv_strided_supported()` probed a transposed `ssm_conv` at
+64 channels while `ggml-cuda` declines anything whose `src0->ne[1] % 128 != 0`,
+so ROCm reported the op unsupported and the port stayed dead behind a widened
+allowlist, with no symptom. Probe shapes can be checked host side without any
+device work:
+
+```cpp
+// build the probe tensors, then, for each backend:
+for (size_t i = 0; i < ggml_backend_dev_count(); ++i)
+    ggml_backend_dev_supports_op(ggml_backend_dev_get(i), conv);
+```
+
+Device enumeration needs no context and no memory, so this is safe while a model
+is serving.
+
 ## Measuring
 
 - **First requests only, on a fresh server**, for anything speculative. Drafters
