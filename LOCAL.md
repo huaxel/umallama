@@ -125,6 +125,13 @@ is serving.
   `build-*/CMakeCache.txt`. A ROCm build additionally needs
   `LIBRARY_PATH=<clr>/lib` or the link fails with `-lamdhip64` missing, which is
   not a compile error.
+- **The router allows one model load at a time and the unload is asynchronous.**
+  `POST /models/load` right after `POST /models/unload` returns
+  `500 model limit reached, try again later` while the old process is still
+  exiting — and the model you asked for stays unloaded, so a swap script that
+  does not wait can leave the service with nothing resident. Poll `/models` until
+  the old id leaves `loaded`, add a few seconds, then load. Measured swap:
+  Qwen3.6 → Qwen4 → Qwen3.6, both directions clean.
 
 ## Backend choice: Vulkan, not ROCm (measured 2026-12-18)
 
