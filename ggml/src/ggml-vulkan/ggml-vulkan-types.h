@@ -915,6 +915,10 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_matmul_split_k_reduce;
     vk_pipeline pipeline_matmul_stream_k_fixup;
+    // dense q8_0 / f32 x f16 wave32 KHR coopmat GEMM (mul_mm_dq8.comp): tile 0 (128x256), tile 1 (64x128)
+    vk_pipeline pipeline_matmul_dq8[2];
+    vk_pipeline pipeline_matmul_dq8_f32;
+    vk_pipeline pipeline_matmul_dq8_hcmix;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;

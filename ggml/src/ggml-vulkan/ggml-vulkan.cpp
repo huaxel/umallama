@@ -3336,6 +3336,37 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, false}, tc_mmq, "matmul_f8_e4m3_f32", matmul_f8_e4m3_f32_cm1_len, matmul_f8_e4m3_f32_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F16, false, false}, tc_mmq, "matmul_f8_e4m3_f16", matmul_f8_e4m3_f16_cm1_len, matmul_f8_e4m3_f16_cm1_data, sizeof(vk_mat_mat_push_constants), 3);
         }
+        if (device->coopmat_acc_f32_support && device->fp16 && device->subgroup_size_control &&
+            device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32) {
+            // Dense q8_0 / f32 x f16 wave32 KHR coopmat GEMM tiles (mul_mm_dq8.comp): { BLOCK_SIZE, BM, BN, WM, WN, BK }
+            // 0 = 128 x 256, 64 x 64 waves, BK 64 (55296 B LDS)
+            // 1 = 64 x 128, 32 x 64 waves, BK 64 (27648 B LDS): few-row long-k (e.g. hc down m=260 k=8192) & MoE router
+            static const uint32_t dq8_cfgs[2][6] = {
+                { 256, 128, 256, 64, 64, 64 },
+                { 128,  64, 128, 32, 64, 64 },
+            };
+            for (uint32_t c = 0; c < 2; ++c) {
+                const uint32_t * t = dq8_cfgs[c];
+                const uint32_t lds = (t[1] + t[2]) * (t[5] + 8) * 2;
+                if (lds > device->properties.limits.maxComputeSharedMemorySize) {
+                    continue;
+                }
+                const std::vector<uint32_t> spec = { t[0], t[1], t[2], t[3], t[4], t[5] };
+                ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8[c], ("matmul_dq8_q8_0_f16_" + std::to_string(c)).c_str(),
+                                        matmul_dq8_q8_0_f16_cm1_len, matmul_dq8_q8_0_f16_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                                        { t[1], t[2], 1 }, spec, 1, false, true, 32);
+                if (c == 1) {
+                    ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8_f32, "matmul_dq8_f32_f16_1",
+                                            matmul_dq8_f32_f16_cm1_len, matmul_dq8_f32_f16_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                                            { t[1], t[2], 1 }, spec, 1, false, true, 32);
+                }
+                if (c == 0 && rdna3) {
+                    ggml_vk_create_pipeline(device, device->pipeline_matmul_dq8_hcmix, "matmul_dq8_q8_0_f16_hcmix",
+                                            matmul_dq8_q8_0_f16_hcmix_cm1_len, matmul_dq8_q8_0_f16_hcmix_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                                            { t[1], t[2], 1 }, spec, 1, false, true, 32);
+                }
+            }
+        }
 
         GGML_ASSERT(device->subgroup_ballot);
 
@@ -8219,8 +8250,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool disable_split_k = split_m;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
-                                src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
+    bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
+                          src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
     const ggml_tensor * input_scale = ggml_get_src_scale(dst, 1);
     const auto & limits = ctx->device->properties.limits;
@@ -8229,11 +8260,45 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const uint64_t fp8_stride = fp8_quant.stride;
     const uint32_t fp8_a_index_size = fp8_quant.a_index_size;
     const vk_pipeline & to_fp8 = fp8_quant.pipeline;
+
+    // Dense q8_0 / f32 x f16 wave32 KHR coopmat GEMM (mul_mm_dq8.comp). GGML_VK_DENSE_DQ8=0 disables for A/B testing.
+    static const bool dq8_enabled = [] {
+        const char * e = getenv("GGML_VK_DENSE_DQ8");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const uint64_t dq8_src0_off = src0_uma ? qx_buf_offset : (vk_tensor_offset(src0) + src0->view_offs);
+    const uint64_t dq8_src1_off = src1_uma ? qy_buf_offset : (vk_tensor_offset(src1) + src1->view_offs);
+    const bool dq8_b_ok = src1->type == GGML_TYPE_F32 ||
+                          (src1->type == GGML_TYPE_F16 && ggml_vk_dim01_contiguous(src1) && src1->nb[1] % 16 == 0 && dq8_src1_off % 16 == 0);
+    const bool dq8_common = dq8_enabled && !to_fp8 && !x_non_contig && ne02 * ne03 == 1 && ne12 * ne13 == 1 &&
+                            ne10 % 64 == 0 && ne01 >= 128 && ne11 >= 64 && dq8_b_ok &&
+                            ggml_nbytes(src0) <= limits.maxStorageBufferRange;
+    const bool dq8_fewrow = ne01 <= 384 && ne10 >= 4096;
+    const bool dq8_b_is_f16 = src1->type == GGML_TYPE_F16;
+    const bool hc_dq8 = dq8_common && dq8_b_is_f16 && hc_mix != nullptr && src0->type == GGML_TYPE_Q8_0 &&
+                        dq8_src0_off % 4 == 0 && ctx->device->pipeline_matmul_dq8_hcmix != nullptr;
+    // With f32 B, converting B to f16 pays off only when M is large enough to amortize the reformat
+    // (m >= 2048, k <= 2048); with native f16 B, few-row long-k and wider shapes also win.
+    const vk_pipeline dq8_dense_pipe = (dq8_common && hc_mix == nullptr && src0->type == GGML_TYPE_Q8_0 &&
+                        dq8_src0_off % 4 == 0 &&
+                        (dq8_b_is_f16
+                         ? ((dq8_fewrow && ne11 >= 1024) ||
+                            (ne10 <= 4096 && ne11 >= 256 &&
+                             CEIL_DIV(ne01, 128) * CEIL_DIV(ne11, 256) >= 3 * ctx->device->shader_core_count / 4))
+                         : (ne01 >= 2048 && ne10 <= 2048 && ne11 >= 256)))
+                        ? ctx->device->pipeline_matmul_dq8[dq8_b_is_f16 && dq8_fewrow ? 1 : 0] : nullptr;
+    const bool router_dq8 = dq8_common && hc_mix == nullptr && src0->type == GGML_TYPE_F32 &&
+                            dq8_src0_off % 16 == 0 && ne11 >= 256 && ne10 <= 4096 &&
+                            ctx->device->pipeline_matmul_dq8_f32 != nullptr;
+    if (hc_dq8 || dq8_dense_pipe != nullptr) {
+        can_quantize_y = false;
+    }
+
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+    const bool prefer_f16_b = is_coopmat && (ggml_is_quantized(src0->type) || router_dq8) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+    const ggml_type y_kernel_type = router_dq8 ? GGML_TYPE_F16 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, quantize_type, prefer_f16_b);
 
     const bool quantize_y_fp8   = y_kernel_type == GGML_TYPE_F8_E4M3;
@@ -8298,20 +8363,32 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     };
     vk_pipeline pipeline = select_pipeline(*mmp_map);
 
+    bool use_dq8 = false;
     if (hc_mix != nullptr) {
-        // HC_UP_MIX: the epilogue folds the gated hc pre into the store, so only that variant applies. It
-        // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
-        // hc pre while never writing the mixed stream.
-        const std::vector<vk_matmul_pipeline_pair> * hc_map =
-            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, true);
-        GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
-        if (hc_map != nullptr) {
-            // Same tile selection as the stock path. Picking [0] unconditionally changes the k-loop grouping
-            // at large m, which is one avoidable source of drift; it is not the only one, because the epilogue
-            // applies the gate and the reduction in registers where the graph stores the gate and reduces it
-            // in a second kernel.
-            pipeline = select_pipeline(*hc_map);
+        if (hc_dq8) {
+            GGML_ASSERT(!qx_needs_dequant && y_kernel_type == GGML_TYPE_F16);
+            pipeline = ctx->device->pipeline_matmul_dq8_hcmix;
+            use_dq8 = true;
+        } else {
+            // HC_UP_MIX: the epilogue folds the gated hc pre into the store, so only that variant applies. It
+            // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
+            // hc pre while never writing the mixed stream.
+            const std::vector<vk_matmul_pipeline_pair> * hc_map =
+                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, true);
+            GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
+            if (hc_map != nullptr) {
+                pipeline = select_pipeline(*hc_map);
+            }
         }
+    } else if (dq8_dense_pipe != nullptr && y_kernel_type == GGML_TYPE_F16 && !qx_needs_dequant) {
+        pipeline = dq8_dense_pipe;
+        use_dq8 = true;
+    } else if (router_dq8 && y_kernel_type == GGML_TYPE_F16 && !qx_needs_dequant) {
+        pipeline = ctx->device->pipeline_matmul_dq8_f32;
+        use_dq8 = true;
+    }
+    if (use_dq8) {
+        use_stream_k = false;
     }
 
     const bool narrow_n = narrow_fp8 || (mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max);
@@ -8326,7 +8403,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             narrow_max_split_k = tiles_m <= sm_count ? 4 : std::min<int64_t>(4, 2 * tile_n / ne11);
         }
     }
-    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, narrow_max_split_k);
+    uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k || use_dq8, pipeline, narrow_n, narrow_max_split_k);
     if (quantize_y_fp8 && (split_k * ggml_nbytes(dst) > limits.maxStorageBufferRange ||
         split_k * CEIL_DIV(ne01, pipeline->wg_denoms[0]) > limits.maxComputeWorkGroupCount[0] ||
         CEIL_DIV(ne11, pipeline->wg_denoms[1]) > limits.maxComputeWorkGroupCount[1] ||
