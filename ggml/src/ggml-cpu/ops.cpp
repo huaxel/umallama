@@ -11728,15 +11728,15 @@ void ggml_compute_forward_dsv4_hc_comb(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-template <typename T>
+// x, weights and dst need not share a type: the f16 hc stream feeds f32 gate weights
+// and produces f32, which is the only pairing the caller below admits beyond the
+// same-type cases.
+template <typename TX, typename TW, typename TD>
 static void ggml_compute_forward_dsv4_hc_pre_t(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
-
-    GGML_ASSERT(x->type == dst->type);
-    GGML_ASSERT(weights->type == dst->type);
 
     const int64_t n_embd   = x->ne[0];
     const int64_t hc       = x->ne[1];
@@ -11774,18 +11774,18 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
 
         float sum = 0.0f;
         for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
+            const float xv = type_conversion_table<TX>::to_f32(*(const TX *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2));
             float wv;
             if (gated) {
-                const float gv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
+                const float gv = type_conversion_table<TW>::to_f32(*(const TW *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2));
                 wv = 1.0f / (1.0f + expf(-gv));
             } else {
-                wv = type_conversion_table<T>::to_f32(*(const T *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
+                wv = type_conversion_table<TW>::to_f32(*(const TW *) ((const char *) weights->data + ih*nbw0 + it*nbw1));
             }
             sum += xv * wv;
         }
 
-        *(T *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<T>::from_f32(scale * sum);
+        *(TD *) ((char *) dst->data + i0*nbd0 + it*nbd1) = type_conversion_table<TD>::from_f32(scale * sum);
     }
 }
 
@@ -11794,19 +11794,16 @@ void ggml_compute_forward_dsv4_hc_pre(
         ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
-    switch (src0->type) {
-        case GGML_TYPE_F32:
-            {
-                ggml_compute_forward_dsv4_hc_pre_t<float>(params, dst);
-            } break;
-        case GGML_TYPE_BF16:
-            {
-                ggml_compute_forward_dsv4_hc_pre_t<ggml_bf16_t>(params, dst);
-            } break;
-        default:
-            {
-                GGML_ABORT("fatal error");
-            }
+    const ggml_tensor * weights = dst->src[1];
+    if (src0->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        ggml_compute_forward_dsv4_hc_pre_t<float, float, float>(params, dst);
+    } else if (src0->type == GGML_TYPE_BF16 && weights->type == GGML_TYPE_BF16 && dst->type == GGML_TYPE_BF16) {
+        ggml_compute_forward_dsv4_hc_pre_t<ggml_bf16_t, ggml_bf16_t, ggml_bf16_t>(params, dst);
+    } else if (src0->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+        // the f16 hc stream (LLAMA_HC_NORM_F16): f16 activations, f32 gate, f32 output
+        ggml_compute_forward_dsv4_hc_pre_t<ggml_fp16_t, float, float>(params, dst);
+    } else {
+        GGML_ABORT("fatal error");
     }
 }
 
