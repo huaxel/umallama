@@ -107,3 +107,20 @@ is serving.
   `build-*/CMakeCache.txt`. A ROCm build additionally needs
   `LIBRARY_PATH=<clr>/lib` or the link fails with `-lamdhip64` missing, which is
   not a compile error.
+
+## Backend choice: Vulkan, not ROCm (measured 2026-12-18)
+
+Like-for-like at `bb373fc70`, same flags on both engines
+(`-p 4096 -n 0` / `-n 64`, `-b 2048 -ub 2048 -fa 1 -ctk q8_0 -ctv q8_0 -ngl 99`,
+`r=3`, two interleaved rounds, `~/bench36/rocm-vs-vulkan.log`):
+
+| model | pp4096 ROCm / Vulkan | tg64 ROCm / Vulkan |
+|---|---|---|
+| Qwen3.6-35B-A3B (served) | 2056 / 2078 vs **2926 / 2921** (0.71x) | 57.7 / 58.8 vs **68.4 / 68.0** (0.86x) |
+| Qwen4-35B-A3B | 1507 / 1475 vs **2071 / 2402** (0.63-0.72x) | 43.8 / 43.8 vs **57.0 / 56.2** (0.78x) |
+
+So the ROCm/HIP ports pay off relative to where ROCm was, but the backend is
+still 15-30% behind Vulkan on this APU and is not a candidate to serve from.
+Two limits on that claim: it is HIP at these flags (`-fa 1`, q8_0 KV) with no
+ROCm-specific tuning, and the Vulkan Qwen4 prefill reading varied 2071-2402
+between rounds, so treat the Qwen4 ratios as a range.
