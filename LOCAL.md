@@ -162,8 +162,13 @@ none of it is a flag:
   Vectorising our `multi_add` is worth at most ~10 ms of that; the rest is the
   fold, and an earlier attempt at folding it (`HC_MOE_POST_NORM`) regressed by
   extending the routed-slot lifetime.
-- **bf16 (+6)** is emulation: those two GGUF weights are bf16 and RDNA3 has no
-  bf16 matmul. halo converts them to f16.
+- **bf16 (+6)** is emulation, but the origin is unresolved and my first
+  explanation was wrong. I claimed those two weights are bf16 in the GGUF; a
+  parse of both shards says otherwise - 911 + 1 tensors, **zero** BF16 -
+  and the perf logger names a matmul by `src0->type`, so the bf16 operand is
+  not a GGUF weight. halo reads the same shape as `MUL_MAT f16` at 11.4
+  TFLOPS against our 6.0. Do not start here without first naming the tensor:
+  it is a 6 ms item and the last two attempts to explain it were guesses.
 
 ## A release A/B must discard the first big request
 
