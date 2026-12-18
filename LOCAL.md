@@ -79,6 +79,12 @@ is serving.
   2026-12-18 that got a 39 GiB `llama-bench` OOM-killed while production served a
   128 k-token prompt. `~/bench36/gpu_guard.sh` now exits 8 with
   `TRAFFIC -- halo-box served N request(s)` unless `TRAFFIC_OK=1`.
+- **A reasoning model returns an empty `content` while it thinks.** Qwen3.6 puts
+  its chain into `reasoning_content`, so with a small `max_tokens` the reply is
+  `content: ""` and `finish_reason: length`. Judging a load test by
+  `content` truthiness reported 288 of 288 requests as failures when every one
+  had generated tokens and the server logged no error. Count
+  `usage.completion_tokens > 0` and a `finish_reason` of `stop`/`length` instead.
 - **A short prompt proves nothing about the sparse path.** Qwen4's QSA attention
   attends densely below `indexer_top_k`, so a greedy comparison under ~2 k tokens
   never exercises the selection. Use `llama-perplexity` at `c=4096` and a prompt
