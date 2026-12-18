@@ -150,9 +150,12 @@ static bool llm_conv_strided_supported(ggml_backend_dev_t dev) {
     };
     ggml_context * ctx = ggml_init(params);
 
-    ggml_tensor * cols = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 64, 7, 1);   // [channels, window]
+    // the shape must satisfy every allowlisted backend's own constraints, or the probe answers for a shape
+    // the kernel never runs on: ggml-cuda declines d_inner that is not a multiple of 128, so 64 channels
+    // reported the op unsupported on ROCm and kept the materialised window there
+    ggml_tensor * cols = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 7, 1);  // [channels, window]
     ggml_tensor * sx   = ggml_transpose(ctx, cols);                          // [window, channels]
-    ggml_tensor * knl  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 64);      // [d_conv, d_inner]
+    ggml_tensor * knl  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 128);     // [d_conv, d_inner]
     ggml_tensor * conv = ggml_ssm_conv(ctx, sx, knl);
 
     const bool supported = ggml_backend_dev_supports_op(dev, conv);
