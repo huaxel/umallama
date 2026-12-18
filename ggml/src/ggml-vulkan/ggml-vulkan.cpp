@@ -7829,6 +7829,13 @@ bool ggml_vk_dim01_contiguous(const ggml_tensor * tensor) {
         (tensor->ne[3] == 1 || tensor->nb[3] == tensor->nb[2]*tensor->ne[2]);
 }
 
+// F16 B with a row stride wider than K (e.g. a row-padded f16 activation tensor)
+static bool ggml_vk_f16_rowstride(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_F16 && t->nb[0] == sizeof(ggml_fp16_t) && t->ne[2] == 1 && t->ne[3] == 1 &&
+           !ggml_vk_dim01_contiguous(t) && t->nb[1] >= (size_t) t->ne[0] * sizeof(ggml_fp16_t) &&
+           t->nb[1] % 16 == 0 && t->ne[0] % 4 == 0;
+}
+
 // Batch stride in elements of a tensor read in place.
 static uint32_t ggml_vk_batch_stride(const ggml_tensor * tensor) {
     return (uint32_t)(tensor->nb[2] / ggml_type_size(tensor->type) * ggml_blck_size(tensor->type));
@@ -8286,8 +8293,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }();
     const uint64_t dq8_src0_off = src0_uma ? qx_buf_offset : (vk_tensor_offset(src0) + src0->view_offs);
     const uint64_t dq8_src1_off = src1_uma ? qy_buf_offset : (vk_tensor_offset(src1) + src1->view_offs);
+    const bool y_rowstride = src0->type != GGML_TYPE_BF16 && !ctx->device->coopmat2 && ggml_vk_f16_rowstride(src1);
     const bool dq8_b_ok = src1->type == GGML_TYPE_F32 ||
-                          (src1->type == GGML_TYPE_F16 && ggml_vk_dim01_contiguous(src1) && src1->nb[1] % 16 == 0 && dq8_src1_off % 16 == 0);
+                          (src1->type == GGML_TYPE_F16 && (ggml_vk_dim01_contiguous(src1) || y_rowstride) &&
+                           src1->nb[1] % 16 == 0 && dq8_src1_off % 16 == 0);
     const bool dq8_common = dq8_enabled && !to_fp8 && !x_non_contig && ne02 * ne03 == 1 && ne12 * ne13 == 1 &&
                             ne10 % 64 == 0 && ne01 >= 128 && ne11 >= 64 && dq8_b_ok &&
                             ggml_nbytes(src0) <= limits.maxStorageBufferRange;
@@ -8322,7 +8331,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool quantize_y_fp8   = y_kernel_type == GGML_TYPE_F8_E4M3;
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1 || quantize_y_fp8;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
-    const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
+    const bool y_needs_reformat = !quantize_y && ((!ggml_vk_dim01_contiguous(src1) && !y_rowstride) || y_kernel_type != src1->type);
 
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
@@ -8352,7 +8361,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
-    const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : ne10;
+    const uint32_t stride_y = quantize_y_fp8 ? fp8_stride : (y_rowstride && y_kernel_type == src1->type ? (uint32_t) (src1->nb[1] / ggml_type_size(src1->type)) : ne10);
     uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? stride_y*ne11 : ggml_vk_batch_stride(src1);
 
     // The aligned F16 coopmat1 shader indexes each batch in vectors of up to eight elements.
@@ -8361,8 +8370,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
          (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
     const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false));
-    const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
+    const uint32_t kalign = quantize_y ? 1 : ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, ne11, false);
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, kalign);
+    const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
+                         (can_align && ne10 == kpad && (!y_rowstride || (src1->nb[1] / sizeof(ggml_fp16_t)) % kalign == 0));
     const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     // Keep using the smaller tile if a column of large tiles would leave SMs idle.
@@ -9875,7 +9886,12 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         const ggml_tensor * x = pre->src[0];
         if (x == nullptr || (x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_F16) || x->ne[1] != 4 || x->ne[3] != 1 ||
             x->nb[0] != ggml_type_size(x->type) || !ggml_is_contiguous(x)) {
-            continue;
+            // row-padded f16 x (hc_xn_pad) is also accepted: nb[1] is one stream row, nb[2] >= 4 * nb[1]
+            if (x == nullptr || x->type != GGML_TYPE_F16 || x->ne[1] != 4 || x->ne[3] != 1 ||
+                x->nb[0] != sizeof(ggml_fp16_t) || x->nb[1] != (size_t) x->ne[0] * sizeof(ggml_fp16_t) ||
+                x->nb[2] < 4 * x->nb[1] || x->nb[2] % 16 != 0) {
+                continue;
+            }
         }
         const int64_t n_embd = x->ne[0];
         const int64_t nt     = x->ne[2];

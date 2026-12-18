@@ -386,10 +386,37 @@ llama_model_qwen4exp::graph::build_hc_mix(
         const char * e = getenv("LLAMA_HC_NORM_F16");
         return e == nullptr || atoi(e) != 0;
     }();
+    static const int64_t hc_xn_pad = [] {
+        const char * e = getenv("LLAMA_HC_XN_PAD");
+        return e ? (int64_t) (std::clamp(atoi(e), 0, 4096) & ~7) : (int64_t) 128;
+    }();
+    ggml_tensor * xn_3d = nullptr;
     if (hc_norm_f16 && cparams.fused_dsv4_hc_pre && il >= 0 && nt >= 32 && loras->empty()) {
-        xn = ggml_cast(ctx0, xn, GGML_TYPE_F16);
+        if (hc_xn_pad > 0) {
+            // row-padded f16 xn (hc_dim + pad elements per token): breaks the power-of-two
+            // 16 KB row stride (8192 f16 elements) that aliases cache sets in the q8_0 m=260 k=8192 GEMM
+            ggml_tensor * buf = hc_xn_pad_buf;
+            if (buf == nullptr || buf->ne[0] != hc_dim + hc_xn_pad || buf->ne[1] != nt) {
+                buf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, hc_dim + hc_xn_pad, nt);
+                ggml_set_name(buf, "hc_xn_pad");
+                hc_xn_pad_buf = buf;
+            }
+            ggml_tensor * dst = ggml_view_3d(ctx0, buf, n_embd, hc, nt, n_embd * ggml_element_size(buf), buf->nb[1], 0);
+            // expand the VIEW ahead of the MUL/CPY so those stay adjacent for HC_POST_SIGMOID_GATE_NORM_F16
+            ggml_build_forward_expand(gf, dst);
+            xn_3d = ggml_cpy(ctx0, xn, dst);
+            xn = ggml_view_2d(ctx0, xn_3d, hc_dim, nt, xn_3d->nb[2], 0);
+        } else {
+            xn = ggml_cast(ctx0, xn, GGML_TYPE_F16);
+            xn_3d = xn;
+        }
+    } else {
+        xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     }
-    xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+    if (xn->ne[0] != hc_dim) {
+        // padded path already returns the 2D view; unpadded path needs the reshape
+        xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
+    }
     cb(xn, "hc_norm", il);
 
     ggml_tensor * lo = nullptr;
@@ -414,7 +441,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (cparams.fused_dsv4_hc_pre && il >= 0) {
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
-                ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
+                xn_3d != nullptr ? xn_3d : ggml_reshape_3d(ctx0, xn, n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
