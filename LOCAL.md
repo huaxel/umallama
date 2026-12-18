@@ -139,6 +139,14 @@ is serving.
   *identical* acceptance counts and output, which is the tell — drafting did not
   change, the machine did. Guard: unload, wait until `/models` is empty, then
   re-check it is still empty ~45 s later before starting an arm.
+- **The router parses `models.ini` once at startup, so editing the file is a
+  no-op until it restarts.** I changed Qwen4's `spec-draft-p-min` to 0.15, loaded
+  the model, and the launched argv still said `--draft-p-min 0.3`; the router's
+  own `/models` entry reported the cached preset too. After
+  `systemctl restart halo-box` the live argv carried 0.15. So: edit, restart the
+  service, then read `status.args` of the *loaded* model — that is the only
+  proof the change took effect.
+
 
 
 ## Backend choice: Vulkan, not ROCm (measured 2026-12-18)
@@ -174,7 +182,10 @@ concentrated in structured output — JSON +20.6 and +20.5, SQL +8.3 and +9.3 �
 and neutral on code (+0.1, -2.4). On the three prompts where the emitted text is
 byte-identical between arms, speed is within +2.3/1.7, so the flag mostly changes
 draft acceptance on structured content rather than the text. Applied to the Qwen4
-preset only (`/etc/halo-box/models.ini`, backup `models.ini.before-pmin-qwen4`).
+preset only (`/etc/halo-box/models.ini`, backup `models.ini.before-pmin-qwen4`), then
+the router was restarted and the live Qwen4 argv confirmed `--draft-p-min 0.15`.
+Rollback: `sudo cp /etc/halo-box/models.ini.before-pmin-qwen4 /etc/halo-box/models.ini
+&& sudo systemctl restart halo-box`.
 
 ## Where the Qwen4 prefill gap actually is (measured 2026-12-18)
 
