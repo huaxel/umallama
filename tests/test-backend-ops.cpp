@@ -5396,7 +5396,7 @@ struct test_dsv4_hc : public test_case {
                 continue;
             }
 
-            GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16);
+            GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16);
             std::mt19937 rng(tensor_seed(t));
             std::uniform_real_distribution<float> dist(lo, hi);
             std::vector<float> data(ggml_nelements(t));
@@ -5407,6 +5407,10 @@ struct test_dsv4_hc : public test_case {
                 std::vector<ggml_bf16_t> data_bf16(data.size());
                 ggml_fp32_to_bf16_row(data.data(), data_bf16.data(), data.size());
                 ggml_backend_tensor_set(t, data_bf16.data(), 0, data_bf16.size()*sizeof(ggml_bf16_t));
+            } else if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> data_f16(data.size());
+                ggml_fp32_to_fp16_row(data.data(), data_f16.data(), data.size());
+                ggml_backend_tensor_set(t, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
             } else {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             }
@@ -5453,6 +5457,9 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    gated;
     const ggml_type type;
+    // the gated form accepts an f16 x against an f32 gate, which is what the
+    // Vulkan hc stream emits; the other forms require x and weights to match
+    const bool    x_f16;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5460,14 +5467,17 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, n_embd, n_hc, n_tokens, gated);
+        return VARS_TO_STR6(type, n_embd, n_hc, n_tokens, gated, x_f16);
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type) {}
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32, bool x_f16 = false)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type), x_f16(x_f16) {
+        GGML_ASSERT(!x_f16 || gated);
+        GGML_ASSERT(!x_f16 || type == GGML_TYPE_F32);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, x_f16 ? GGML_TYPE_F16 : type, n_embd, n_hc, n_tokens);
         ggml_set_name(x, "x");
 
         if (gated) {
@@ -14002,6 +14012,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
+    // f16 x against an f32 gate: the shape the Vulkan hc stream emits, and the one whose
+    // cpu kernel and shader both need a dedicated read path
+    test_cases.emplace_back(new test_dsv4_hc_pre(31,   4, 17, true, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1,  true, GGML_TYPE_F32, true)); // decode
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 64, true, GGML_TYPE_F32, true)); // prefill
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
