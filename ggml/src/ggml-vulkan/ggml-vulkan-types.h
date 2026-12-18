@@ -646,6 +646,16 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_
     { 2, 2, 1 }, // hc_post->src[2] == scale (post)
 };
 
+// scale_out*sigmoid(x) -> hc_post -> rms_norm -> mul (qwen4exp combine + next mix grouped RMS norm)
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_gate_norm_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_gate_norm_edges {
+    { 1, 0, 0 }, // scale->src[0]    == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2]  == scale (post)
+    { 3, 0, 2 }, // rms_norm->src[0] == hc_post
+    { 4, 0, 3 }, // mul->src[0]      == rms_norm
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -1073,6 +1083,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
+    vk_pipeline pipeline_dsv4_hc_post_norm_f32;
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
@@ -1495,6 +1506,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_post_norm {};
     bool fused_mmid_pair_glu {};      // MUL_MAT_ID+CPY(f16) x 2 + SWIGLU: gate, up and SwiGLU in one weight-streaming launch
     bool fused_mmid_pair_glu_f32 {};  // ... its f32 chain: MUL_MAT_ID x 2 + an f32 SWIGLU
     bool fused_mmid_down_stream {};   // streaming MUL_MAT_ID + MUL(router weights) down projection

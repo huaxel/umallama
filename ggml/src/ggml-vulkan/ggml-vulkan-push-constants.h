@@ -293,6 +293,22 @@ struct vk_op_dsv4_hc_post_push_constants {
     float    gate_scale_out;
 };
 
+struct vk_op_dsv4_hc_post_norm_push_constants {
+    uint32_t n_embd;
+    uint32_t hc;
+    uint32_t n_tokens;
+    uint32_t sx1;
+    uint32_t sr1; uint32_t sr2;
+    uint32_t sp0; uint32_t sp1;
+    uint32_t sg1;
+    uint32_t so1; uint32_t so2;
+    uint32_t sn1; uint32_t sn2;
+    float    eps;
+    uint32_t gate;
+    float    gate_in;
+    float    gate_out;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;
