@@ -1062,3 +1062,92 @@ Check the engagement count, not the pass/fail line: the unfused path passes the 
 passing suite proves nothing about whether the fusion ran. `GGML_CUDA_LOG_MMQ_FUSION=1` prints one
 line per fused launch — 23 in the op test, 0 in the arch suite either way (the synthetic arch models
 never reach the tile-efficiency gate).
+
+### This box's measurement floor, measured instead of assumed
+
+`opab.py --aa` runs the *same* backend and binary as both arms, so every ratio it reports is noise
+by construction. Five repeats over the 16 `MUL_MAT_ID` q4_K cases, arms adjacent:
+
+| | |
+|---|---|
+| median \|ratio - 1\| | **2.10%** |
+| worst case | ~4% |
+| direction | 9 above 1, 8 below (a coin flip, as it must be) |
+
+That is the same floor the model-level harness hit (2.4%), so it is a property of the machine, not
+of either instrument: ambient tenants move GPU time by a couple of percent between invocations
+~50 s apart, and no amount of pairing removes drift on that timescale. Consequences:
+
+- Any claim under ~5% needs an idle box. The fused-MMQ pair (+2.6%) and the expected conv gain
+  (1.5-2%) are both inside this floor and stay unproven; that is why the MMQ default is now opt-in.
+- A claim **larger than ~10% is still measurable under load**, which is what makes the 30% ROCm
+  prefill deficit a legitimate target right now rather than another thing to defer.
+- Verdicts must quote the floor next to the effect, or a 2% "win" will be mistaken for a result.
+
+Two parser defects the self-test did not catch, both silent-zero in kind: the console prints
+`MFLOP/run ... GFLOPS` for math-bound cases where the regex demanded `kB/run ... GB/s`, and it
+colourises the trailing metric, so the ANSI escapes sat where a number was expected. Either bug
+alone made every matmul case parse as "no cases ran", which reads exactly like a clean run that
+found nothing. Both metric forms and an escaped line are now in the selftest.
+
+### Where the ROCm prefill deficit actually is (per-op, measured)
+
+`opab.py` on `ROCm0` vs `Vulkan0`, same case, same binary generation, arms adjacent, 3 repeats. The
+A/A floor is 2.1%, so only the bold numbers are claims:
+
+| op group | ratio ROCm/Vulkan | reading |
+|---|---:|---|
+| `MUL_MAT_ID` q4_K, n=1..8 (decode) | **1.6 - 2.4** | ROCm loses badly |
+| `MUL_MAT_ID` q4_K, n=32..128 (prefill) | **0.51 - 0.80** | **ROCm wins 1.3-2x** |
+| `MUL_MAT_ID` q4_K, n=256..512 | 0.85 - 1.00 | level |
+| `FLASH_ATTN_EXT` hsk 128, q8_0 KV, 512/1024 queries | 1.14 / 1.03 (split) | level |
+| `GATED_DELTA_NET`, all 35 common cases | **1.5 - 2.9 at prefill n** | ROCm loses, 35/35 |
+| `MUL_MAT` q8_0 dense, all 7 cases | 1.05 - 1.23 | ROCm slightly slower |
+
+Two conclusions that change the plan:
+
+- **The MoE GEMM is not the ROCm deficit.** At prefill-shaped batch it is the one place HIP beats
+  Vulkan, substantially. Any ROCm work justified by "the MoE matmul is slow" is aimed at the wrong op,
+  and the earlier aggregate that suggested otherwise mixed call counts across ubatch sizes.
+- **GDN is the sharpest structural loss**: 35 of 35 cases, ~2x at 2048-16384 tokens where a prefill
+  spends its time. The selector already records that MMA only starts winning past ~16k value rows, so
+  the sequential kernel is the problem, not the schedule choice.
+
+Also worth knowing: ROCm ran 43 GDN cases where Vulkan ran 33, so HIP supports ten variants it cannot
+compare - more capability, less speed.
+
+The model-level gap (~1.4x more time per prefill token) is therefore not one kernel. The measured
+losses above account for roughly 6-8%, so the remainder is spread across ops this census has not
+covered - small elementwise/copy/norm work and the fusions Vulkan performs that HIP does not. That is
+consistent with every ROCm item on the backlog capping at 1-2%: there is no single 30% kernel to find.
+
+### The ROCm deficit is memory movement and small kernels, not GEMM
+
+Continuing the per-op census over the ops that are numerous rather than large. `opab.py`, 2 reps,
+same-case, arms adjacent:
+
+| op | cases ROCm slower | ratio range |
+|---|---:|---|
+| `CPY` (permuted, transposed, type-converting) | **14 / 14** | 1.34 - 3.14 |
+| `CONT` with `permute=[2,1,0,3]` | **6 / 6** | **9.6 - 112.5** |
+| `RMS_NORM` | 5 / 8 | 0.70 - 1.90 (slower only at small shapes) |
+| `ADD` (`nf=1`, 4096 elements) | 1 / 2 | 1.46 / 0.76 |
+
+The `CPY` result is the useful one: every permuted or transposing copy in the suite is 1.3-3x slower
+on HIP, including the plain type-converting ones. Prefill graphs are full of exactly this work -
+QKV layout changes, transpose-before-matmul, cache staging - and it is the part Vulkan hides behind
+fusions rather than making fast. That fits the model-level picture (ROCm spends ~1.4x the time per
+prefill token while every large op it runs is level or better) far better than any single kernel does.
+
+**Latent cliff, not the current gap.** `CONT(permute=[2,1,0,3])` is catastrophic - 10x to 112x, the
+worst being 671 ms for `[2048,512,64]` where Vulkan takes 6 ms. Only two call sites build that shape:
+`qwen4exp.cpp:1932` and `deepseek41.cpp:747`. The first is the *fallback* branch taken when
+`fused_conv_2d_dw` is false, so on ROCm today it is not reached - and the arithmetic proves it: at
+671 ms per layer, a Qwen4 chunk could not complete in the ~2.7 s it actually takes. The second,
+`deepseek41`, uses it unconditionally in its attention path, so running that arch on HIP would fall
+off this cliff. Recorded so nobody enables a fallback path on ROCm without re-checking the copy cost.
+
+Where that leaves the ROCm track: the honest target is `cpy` (both the permuted kernel and the
+transposed one), where 14 of 14 cases lose and the biggest cases are 2-3x. It has an existing oracle in
+the CPY op tests, its effect is measurable on this box (3x is far above the 2.1% floor), and it needs no
+model load. GDN (2x, 35/35) stays second on the list.
