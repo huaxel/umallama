@@ -795,7 +795,16 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
-        auto * gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        ggml_cgraph * gf = nullptr;
+        try {
+            gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
+        } catch (const std::exception & err) {
+            // a model constraint (f.ex. the MoE cache's 32-token ubatch) can make the probe graph
+            // impossible to build: the feature is unavailable for this context, not fatal
+            LLAMA_LOG_WARN("%s: %s not supported, set to disabled (%s)\n", func, probe.name, err.what());
+            enabled = false;
+            return;
+        }
         if (!gf) {
             throw std::runtime_error(std::string("failed to reserve graph for ") + probe.name + " check");
         }

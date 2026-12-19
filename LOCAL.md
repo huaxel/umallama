@@ -718,3 +718,10 @@ batched recurrent state legitimately differs, while device and CPU agree.
 
 With two sequences in one ubatch: CPU 163/163, ROCm 172/172, Vulkan 17/17 (Qwen
 families, t5, inkling2, bert). Default runs are unchanged (CPU 163, ROCm 449).
+
+One more init failure surfaced from the full Vulkan unified run: with a MoE cache
+(`n_ubatch` forced to 2, experts on the device, max batch 32), the 64-token row-list
+probe makes `build_lookup` throw, and the exception aborted the whole model load.
+Fused-op probes now catch a graph that cannot be built and disable that feature for
+the context instead of failing: the model loads with the dense mask. Full Vulkan
+`--kv-unified` goes from aborting on `deepseek2` to 173/173.
