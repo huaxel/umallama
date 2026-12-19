@@ -1187,10 +1187,8 @@ static int32_t get_logits_mixed(
 // The prompt pass takes half a ubatch per sequence (split_simple cuts the batch by count, so both
 // sequences land in the same ubatch), then one token per sequence decodes a single query per slice.
 // Returns four logits rows: the last prompt token of each sequence, then the decode token of each.
-static int32_t get_logits_two_seqs(llama_context * lctx, const std::vector<llama_token> & tokens, std::vector<float> & ret) {
+static int32_t get_logits_two_seqs(llama_context * lctx, const std::vector<llama_token> & tokens, uint32_t n_half, std::vector<float> & ret) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(lctx)));
-    const uint32_t n_ubatch = llama_n_ubatch(lctx);
-    const uint32_t n_half   = std::min<uint32_t>(tokens.size()/2, std::max<uint32_t>(1, n_ubatch/2));
     if (n_half == 0) {
         return 1;
     }
@@ -1804,14 +1802,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 }
                             }
                             // two sequences in one ubatch: the shape multi-slot serving decodes.
-                            // A MoE cache caps the ubatch at 2 tokens, so both passes degenerate to one token per
-                            // sequence; those configs diverge from the CPU there even without rows, and the shape
-                            // needs its own investigation rather than this check.
-                            if (g_kv_unified && llama_n_ubatch(lctx_dev) >= 4) {
+                            // Both contexts must run the same tokens: n_half comes from the smaller
+                            // ubatch, because a MoE cache caps the device at 2 tokens while the CPU
+                            // reference keeps 64. Otherwise the two arms would compare different prompts.
+                            if (g_kv_unified) {
+                                const uint32_t n_ubatch_both = std::min(llama_n_ubatch(lctx_dev), llama_n_ubatch(model_and_ctx_cpu.second.get()));
+                                const uint32_t n_half = std::min<uint32_t>(tokens.size()/2, std::max<uint32_t>(1, n_ubatch_both/2));
                                 std::vector<float> logits_ms_dev;
                                 std::vector<float> logits_ms_cpu;
-                                if (get_logits_two_seqs(lctx_dev, tokens, logits_ms_dev) != 0 ||
-                                    get_logits_two_seqs(model_and_ctx_cpu.second.get(), tokens, logits_ms_cpu) != 0) {
+                                if (get_logits_two_seqs(lctx_dev, tokens, n_half, logits_ms_dev) != 0 ||
+                                    get_logits_two_seqs(model_and_ctx_cpu.second.get(), tokens, n_half, logits_ms_cpu) != 0) {
                                     throw std::runtime_error("failed to decode two sequences");
                                 }
                                 const double nmse_ms = nmse(logits_ms_cpu, logits_ms_dev);
