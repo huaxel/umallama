@@ -1151,3 +1151,42 @@ Where that leaves the ROCm track: the honest target is `cpy` (both the permuted 
 transposed one), where 14 of 14 cases lose and the biggest cases are 2-3x. It has an existing oracle in
 the CPY op tests, its effect is measurable on this box (3x is far above the 2.1% floor), and it needs no
 model load. GDN (2x, 35/35) stays second on the list.
+
+### The ROCm deficit is architecture-specific: dense is fine, qwen35moe is not
+
+Both builds rebuilt from the same commit, arms interleaved over three rounds, pp4096 ub 2048 fa 1:
+
+| model | ROCm t/s | Vulkan t/s | ratio |
+|---|---:|---:|---:|
+| Qwen3.6-35B-A3B (MoE + GDN hybrid) | 1434 / 1442 / 1554 | 2094 / 2029 / 2402 | **0.69** |
+| Qwen3.8-27B (dense) | 245 / 259 | 264 | **0.94** |
+
+So this is not a general HIP deficit. It is specific to the architecture, and the obvious suspects are
+all eliminated with measurements at the right shapes:
+
+| hypothesis | verdict |
+|---|---|
+| flash attention disabled on ROCm | no - `flash_attn = enabled`, and the gap is unchanged with `-fa 0` |
+| fewer fused ops resolved than Vulkan | no - identical `resolve_fused_ops` output on both |
+| nodes falling back to CPU | no - 42/42 layers offloaded, 4001 nodes, 2 splits, same on both |
+| per-launch overhead (scales with ubatch count) | no - ratio 0.63 at ub 512 and 0.59 at ub 2048 |
+| the MoE GEMM | no - at the model's real shape (256 experts, all touched, n=512) parity: **1.06** |
+| attention kernel | no - 1.14 / 1.03, split across repeats |
+| GDN schedule choice | no - forcing MMA is *slower* (1109 vs 1190 t/s), matching the selector's note |
+
+The suite had never expressed the model's MoE regime - it tops out at 128 experts with 8 used - so two
+cases were added to both `make_test_cases_eval` and `make_test_cases_perf` (256 experts, all touched,
+n=512 and 2048). That is the measurement above, and it is coverage the models needed regardless.
+
+What is left: individual small and medium ops lose 1.2-2x (GDN 35/35 at ~2x, SSM_CONV 1.45x at the
+prefill shape, q8_0 dense +5-23%, RMS_NORM 1.9x at small shapes). Those account for roughly 10-15% of
+the pass, not 45%, and they are in the long tail - the ~40% of a chunk that no single op owns. Localising
+that needs per-op timing *inside* the model, which HIP does not provide (`rocprof` is absent from this
+toolchain) and which the Vulkan perf logger cannot answer for HIP. That is the next build: an env-gated
+per-op timer in `ggml_cuda_graph_compute`, with CUDA graph capture disabled while it is on
+(`ggml_cuda_graph_check_compability` uses `mul_mat_id_needs_sync` for the same reason - a capture cannot
+contain a synchronising path).
+
+Do not trust `REVISION`/`build_commit` in the JSON to prove two arms match: the Vulkan build reported
+`9485de3ac` while its libraries were current, because the string is baked at configure time. Compare
+`bin/` mtimes instead.
