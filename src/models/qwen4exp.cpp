@@ -910,8 +910,10 @@ public:
         if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
             return cparams.fused_kv_rows ? 1 : 0;
         }
-        // a prompt shares one list per prompt_group tokens, which needs a multi-query rows kernel
-        return cparams.fused_kv_rows_multi ? prompt_group : 0;
+        // a prompt shares one list per prompt_group tokens; a group of one is one query per list, which the
+        // single-query kernel already handles
+        const bool rows = prompt_group == 1 ? cparams.fused_kv_rows : cparams.fused_kv_rows_multi;
+        return rows ? prompt_group : 0;
     }
 
     // tokens per prompt cell list: the flash attention kernels fold the GQA heads of a K/V head into the 16 query rows

@@ -479,10 +479,12 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            // a plain attention bias (ALiBi, the T5 and Inkling relative bias) rules out flash attention for
-            // that layer, so the compact row-list mask cannot be used there
-            const bool attn_bias = hparams.use_alibi || hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0;
-            cparams.auto_fkvr  = !attn_bias && (cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1));
+            // t5 passes its relative bias into build_attn, so those layers run without flash attention while a
+            // unified cache would still build the mask as rows (build_attn_mha asserts on that); inkling2 uses an
+            // indexed bias but hard-codes kv_rows == nullptr and sizes its bias by n_kv, not by the row list
+            // ALiBi is not in this list: it passes no bias tensor (the values live in the mask) and reads rows fine
+            const bool no_rows = hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0;
+            cparams.auto_fkvr  = !no_rows && (cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1));
             cparams.auto_fkvrm = cparams.auto_fkvr;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
@@ -795,6 +797,8 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         const uint32_t n_tokens_probe = probe.n_tokens_per_seq*n_seqs;
 
+        // 64 tokens per sequence keeps the probe in the prompt branch of sel_group; a context whose own ubatch
+        // cap is lower (a MoE cache, 32 tokens) cannot build that graph and disables the feature below
         ggml_cgraph * gf = nullptr;
         try {
             gf = graph_reserve(n_tokens_probe, n_seqs, n_tokens_probe, mctx, true);
@@ -3517,7 +3521,14 @@ ggml_cgraph * llama_context::graph_reserve(
 
     res->reset();
 
-    auto * gf = model.build_graph(gparams);
+    ggml_cgraph * gf = nullptr;
+    try {
+        gf = model.build_graph(gparams);
+    } catch (...) {
+        // build_graph can throw (fused-op probes rely on that); n_outputs must not stay at the probe value
+        this->n_outputs = save_n_outputs;
+        throw;
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {

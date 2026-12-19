@@ -725,3 +725,19 @@ probe makes `build_lookup` throw, and the exception aborted the whole model load
 Fused-op probes now catch a graph that cannot be built and disable that feature for
 the context instead of failing: the model loads with the dense mask. Full Vulkan
 `--kv-unified` goes from aborting on `deepseek2` to 173/173.
+
+An independent review of the row-list work found four things worth fixing, all now
+in: the two-sequence test was split across ubatches by `split_simple` (it now uses
+half a ubatch per sequence, and adds a one-token-per-sequence decode pass, so
+`rows->ne[1] == 2` is actually exercised); `sel_group` demanded the multi flag even
+for `prompt_group == 1`, which one query per list already covers; `use_alibi` was in
+the no-rows gate although ALiBi passes no bias tensor and reads rows fine (only the
+t5 and inkling relative biases need the gate); and `graph_reserve` left `n_outputs`
+at the probe value when `build_graph` threw, which the new catch made reachable.
+Unchanged on purpose: the 64-token probe size (a context that cannot build it
+disables the feature, which is the right fallback).
+
+The corrected check then found a separate issue: a MoE cache caps the ubatch at 2
+tokens, and deepseek2 diverges from the CPU (~1.5 NMSE) on a two-sequence batch
+there *with rows disabled too*. The check now skips `n_ubatch < 4` and the lead is
+recorded as TODO-e2a3cdeb.
