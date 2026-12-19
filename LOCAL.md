@@ -565,3 +565,27 @@ head-row cap, not the file size: the engine takes `min(max(n, 1024), n_vocab)` a
 fills it from the file ids, the control/user-defined markers, and the tokens each
 sequence has already seen (so a seen token is never excluded). Backup of the
 previous preset: `/etc/halo-box/models.ini.before-q4-shortlist`.
+
+## Qwen3.6 draft shortlist: it pays by making drafts cheaper, not likelier (2026-12-19)
+
+The deployed Qwen3.6 list (21290 ids) had never been A/B'd at the preset that
+ships. One clean round, fresh server per arm, nine prompts (code/prose/JSON/SQL),
+at `c = 131072 -b 2048 -ub 2048`, greedy, `cache_prompt: false`:
+
+| arm | mean tok/s | accept rate | tokens/step |
+|---|---:|---:|---:|
+| no list | 98.5 | 0.699 | 1.70 |
+| deployed list, 21290 ids | **111.6** (+13%) | 0.680 | 1.68 |
+
+The non-obvious part: with the list, **acceptance is lower and tokens per step is
+lower, yet decode is 13% faster.** Draft acceptance is therefore the wrong metric
+to judge a shortlist by. The list exists to cut the draft head's row count (32768
+of 248320 per draft token, logged as `logits for 32768 of 248320 rows`), so every
+step gets cheaper even while a restricted vocabulary loses a few accepted tokens.
+Optimise step cost, then check that acceptance did not fall off a cliff.
+
+Caveat on the table: one round each, arms in fixed order, so treat the +13% as an
+indication until the reversed second round lands. The corpus experiment (a 13849-id
+list of my own, and a 26186-id union, 42% of which is already in the deployed list)
+is queued behind a 30-minute no-traffic window; run `~/bench36/q4sl/run36b.sh`.
+
