@@ -455,3 +455,26 @@ is now ahead of the engine it was ported from. Halo's Qwen4 attention call is
 `m(0,0,0,0)` over the full key range — they simply do not run the indexer there,
 which is why their attention total is lower and is not a kernel we are missing.
 
+
+## This checkout is a standalone repository (2026-12-19)
+
+Until 2026-12-19 `umallama-slim` was a linked worktree of `umallama`, so every
+object it needed lived in `umallama/.git`. It is now its own repository, cloned
+`--single-branch --local` from that repo and verified by moving the old checkout
+aside and running `git log`, `git status` and `git fsck --connectivity-only`
+with it absent: clean, and `.git/objects/info/alternates` does not exist.
+
+* Remotes: `upstream` = `git@github.com:huaxel/umallama.git`, the fork on
+  GitHub, keeping the name the old checkout used. The local `main` ->
+  `../umallama` remote was dropped with that checkout. The branch therefore
+  shows `[gone]` in `git status` until it is first pushed.
+* The project tracker moved here: `.pi/todos`, 45 items, committed. It used to
+  be in `umallama/.pi/todos` only.
+* The ignored trees were moved rather than rebuilt (`build-vulkan`,
+  `build-cpu`, `build-rocm`, `.venv`, `models`, `flake.lock`, `uv.lock`). The
+  absolute path is unchanged, so the existing CMake caches still resolve.
+* Harness scripts that invoked `umallama/build-vulkan/bin` (`~/bench36`:
+  `decode.py`, `prefill.sh`, `prefill2.sh`, `disk.py`) now use this checkout.
+* The other history, `umallama` `master` with its 36 unpushed notes commits,
+  is in `/mnt/ai_models/juan-backup/umallama-20261219.bundle` (verified: "The
+  bundle records a complete history") until that branch is pushed.
