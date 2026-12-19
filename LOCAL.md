@@ -495,9 +495,13 @@ with it absent: clean, and `.git/objects/info/alternates` does not exist.
   nest removed. Check `find <dir> -maxdepth 1 -type d` after any such move.
 * Harness scripts that invoked `umallama/build-vulkan/bin` (`~/bench36`:
   `decode.py`, `prefill.sh`, `prefill2.sh`, `disk.py`) now use this checkout.
-* The other history, `umallama` `master` with its 36 unpushed notes commits,
-  is in `/mnt/ai_models/juan-backup/umallama-20261219.bundle` (verified: "The
-  bundle records a complete history") until that branch is pushed.
+* **The old `umallama` checkout is gone** (deleted 2026-12-19, 7.3 GB, plus its
+  577 MB `pre-sync` worktree). Before it went, both branches were pushed:
+  `master` at `8f748d3dc` (36 notes commits) and this branch. Off-GitHub copies
+  are `/mnt/ai_models/juan-backup/umallama-20261219.bundle` (master, tags,
+  `refs/archive/*`, `refs/snapshots/*` — all verified complete) and
+  `umallama-slim-20261219.bundle` (this branch). Note `refs/archive/*` and
+  `refs/snapshots/*` exist **only** in that bundle, not on GitHub.
 
 ## Qwen4 draft shortlist: +13% decode at the shipped 131K preset (2026-12-19)
 
