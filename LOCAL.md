@@ -851,3 +851,31 @@ whole number of 128-row tiles, so every FFN layer has hundreds of fused tiles); 
 served MoE models only fuse their 512-row shared expert, which is a small share of the
 pass. A flat or negative result on all three reverts the commit rather than leaving an
 unmeasured change in the tree.
+
+### Measuring when the box is never idle: paired ratios, not absolute throughput
+
+Every pending ROCm decision stalled for a day because the guard wants <15% CPU and this
+machine hosts other work (`ffmpeg` at 2100% for 45+ min). Absolute throughput cannot be
+measured there; the *ratio* of two arms run back to back can, because both see the same
+ambient load.
+
+`~/bench36/paired.py` runs the two arms in alternating order, forms a per-pair ratio, and
+decides on an exact sign test with the rule fixed before any number is seen:
+
+  accept only if EVERY pair points the same way over >= 6 pairs (6/6 is p=0.031,
+  5/5 is p=0.0625 and decides nothing) and the median ratio is >= 1.005.
+
+Two holes in my first version, both found by running it:
+
+- It refused only on guard rc 3 or 8. CPU contention is **rc 9**, so the first version
+  sailed straight through 96% CPU occupancy -- the exact failure the guard exists for.
+  Any non-zero rc now refuses, unless `--max-cpu N` explicitly opts in to ambient load.
+- It kept pairing after arms failed to produce a number. Now two consecutive failures abort.
+
+What that has not solved: two arms were killed with SIGTERM after a consistent ~26 s while
+adjacent arms completed, with `systemd-oomd` inactive and no cgroup limits set. Two 25 GiB
+model loads beside a 21-core transcode is the plausible cause, so the prerequisite for a
+ROCm measurement on this box is **memory headroom as well as quiet** -- not just a low
+load average. The one clean pair before the kills read Qwen4 fused/off = 0.9595, i.e. the
+fused MMQ path 4% slower on one sample, which is directionally consistent with the earlier
+contaminated arm and is why `121d33544` stays undecided.
