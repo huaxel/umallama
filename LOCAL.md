@@ -289,3 +289,66 @@ conflict, and the Qwen4 group is where it should end up, not the other 46.
 Before adding another local optimisation, ask whether it is generic — the
 answer for most of the last two days of work was yes, and those should be PRs,
 not carries.
+
+## Prefill attention is the largest remaining gap on the served model
+
+Measured 2026-12-19 against halo-box at the same file, flags and ubatch, one
+perf-logger block per engine (each block is **one chunk**, not a whole pass — see
+the trap at the end). Qwen3.6-35B-A3B, pp4096, `-ub 2048`, f16 KV.
+
+Per 2048-token chunk (the second, so `n_kv = 4096`): slim **713.6 ms**, halo
+**694.5 ms** — a 2.7% gap, and *not* where the older dispatcher profiles put it.
+
+| op | slim | halo |
+|---|---:|---:|
+| gate/up MoE `q4_K` (39 calls) | 130.3 | 126.7 |
+| dense `q8_0 m=8192 n=2048 k=2048` | 98.9 | 107.6 |
+| MoE down `q5_K` | **79.9** | 103.6 |
+| **FLASH_ATTN_EXT, 2048q x 4096kv, HSK=HSV=256, 16 heads / 2 kv** | **59.8** | **42.4** |
+| GATED_DELTA_NET | 41.4 | 49.8 |
+| CONCAT_SSM_CONV_SILU | 20.1 | (folded into their GDN) |
+
+So the engine already wins the two biggest GEMM groups by 32 ms and loses the
+attention by 17.4 ms (1.41x) plus ~11.6 ms of GDN/conv separation.
+
+**The FA gap is the kernel, not a knob.** With an f16 KV cache (no dequant on
+either side) it is unchanged: 6063 us vs 4255 us per call at the same shape. And
+these sweeps all confirm the current configuration is already the best we have:
+
+| arm | FA per call |
+|---|---:|
+| current: flip, wave64, 4 subgroups (Br 64), Bc 16 | **6002 us** |
+| Bc 32 / Bc 64 | 6174 / 8194 |
+| subgroups 2 / 8 (Br 32 / 128) | 6389 / 7389 |
+| wave32, nsg 4 / 8 / 2 | 6975 / 6145 / 12051 |
+| flip off (Br 32, Bc 64 / Bc 16) | 8154 / 13584 |
+| flip direct (no LDS staging) | 8401 |
+
+**What halo does differently:** `flash_attn_cm1_mr.comp`, their own kernel, gated
+`HSK == 256 && radv_rdna3` — exactly this GPU and this head size. One workgroup
+of eight wave32 subgroups covers 64 rows as *two GQA heads x 32 tokens*, Q in
+registers, K read as per-head f16 rows and V from a **global V^T scratch**
+(`dequant_f16_transpose_vt.comp`). Their comment records the measured gain on
+gfx1151: FA per pp2048 ubatch 2067 -> 954 ms at d32768, i.e. 2.2x, and it grows
+with context. It is not upstream (their three FA commits are absent from
+`ggml-org/llama.cpp`), so this is a port target, not a merge.
+
+Porting it is a dedicated session: ~400 lines of GLSL plus a transpose shader,
+its own push constants and host selection, sitting alongside our flip path which
+their base predates (no flip, no kv_rows, no split-K, no GQA fold). Worth it
+because it is the served model and the gain scales with prompt length, which is
+what agent traffic looks like.
+
+### Two measurement traps this cost
+
+- **One perf-logger block is one chunk.** At `-ub 2048`, pp4096 prints two
+  blocks; a block's `Total time` is `ub` tokens, so compare per token
+  (`total/ub`), never raw totals across ubatch sizes.
+- **Op keys embed the batch shape** (`m=512` at ub 1024, `m=1024` at ub 2048),
+  so aggregating by full key across ubatch sizes is meaningless. Use the op
+  family, and only within one engine.
+
+Side result: from ub 1024 to 2048 halo gains 15.0% and we gain 11.6%, but that
+difference is diffuse across a dozen small fusions (their GDN and multi-add get
+*worse* with the bigger tile), and the absolute gap at ub 2048 is 2.7%. There is
+no single cause to fix, unlike the attention.
