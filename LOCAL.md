@@ -604,10 +604,10 @@ The vec kernel already reads the lists in place. It iterates the mask columns
 now returns VEC for one query per list, on AMD and on pre-Turing NVIDIA where the
 MMA path is unavailable. The NVIDIA MMA path is unchanged.
 
-Several queries per list (a prompt, or Qwen4 QSA prompt groups) still need a
-multi-query rows kernel that HIP does not have: `fattn-tile.cuh` instantiates rows
-only for the indexed-bias case. Instead of discovering that at runtime through a
-scheduled CPU fallback, the capability is now two flags:
+Several queries per list (a prompt, or Qwen4 QSA prompt groups) needed a
+multi-query rows kernel that HIP did not have (*since implemented, see the tile
+section below*). Instead of discovering that at runtime through a scheduled CPU
+fallback, the capability is now two flags:
 
 - `fused_kv_rows`: one query per list (the vec kernel), resolved by the 1-token probe;
 - `fused_kv_rows_multi`: several queries per list, resolved by a 64-token probe that
@@ -631,10 +631,43 @@ accepts rows at any query count and its compute path has explicit prefill-rows
 branches, so the 64-token probe resolves enabled there and prompts keep the layout
 they already had.
 
-Not yet measured: real-model decode on ROCm. On load expect
-`Flash Attention over K/V rows enabled`, then either `..., prompt lists enabled`
-(a backend with the multi-query kernel) or `..., prompt lists not supported, set to
-disabled` (expected on HIP). Then A/B decode against `LLAMA_KV_ROWS_DISABLE=1` in a
-quiet window. The next HIP kernel worth writing is the tile rows instantiation for
-several queries per list, which would bring Qwen4 prompt groups and multi-sequence
-prompts onto the lists too.
+Not yet measured: real-model decode on ROCm. See the section below for prompt lists.
+
+## Prompt lists on HIP: the tile rows path was one flag away (2026-12-19)
+
+The tile kernel already took `use_kv_rows`, set up the per-slice `rows` pointer and
+kept the mask compacted to the list, so the dispatch looked like the whole change:
+`launch_fattn_tile_switch_ncols2` passed `use_kv_rows = false` for every plain-mask
+case, and rows only came alive inside the indexed-bias branch. **That was wrong.**
+The K/V load indirection was gated on `bias_indexed || use_sparse`, so a plain-mask
+rows kernel read K/V densely and returned garbage (ERR ~1.8 against the CPU oracle
+on the first build).
+
+The actual change:
+
+- `flash_attn_load_tile` takes `KV_indirection = bias_indexed || use_sparse || use_kv_rows`
+  at both the K and V loads; its generic branch (`indices ? max(indices[k], 0) : k`)
+  is exactly the row-list read.
+- `flash_attn_tile_iter_KQ` and `flash_attn_tile_iter` carry `use_kv_rows` for it.
+- The ncols2 ladder is templated on `use_kv_rows` once, and a small wrapper sends
+  bias-indexed, plain rows and dense to the matching instantiation. Rows stay inside
+  the DKQ 64/128/256 gate, and the tile width drops to 16 columns for rows (the row
+  pointer costs registers like the indexed bias does). At DKQ 64 with `ncols2 == 1`
+  the MFMA build refuses quantized K/V above 8 columns, so that config is skipped.
+- The selector now returns TILE for several queries per list when the head sizes
+  match and there is no softcap, instead of declining the op.
+
+Evidence on gfx1151, `test-backend-ops -b ROCm0 -o FLASH_ATTN_EXT`:
+
+| | before | after |
+|---|---|---|
+| rows cases (`-p n_cells`) | 31/31, all `nb=1` (153 unavailable) | **151/151**, `nb` up to 512, `n_slices` 1/4/8/16, f16/bf16/f8/q4_0/q8_0 |
+| whole FLASH_ATTN_EXT suite | 4856 | **4856/4856** |
+| `qwen4exp` arch NMSE | 2.12e-07 | 2.06e-07 |
+
+`fused_kv_rows_multi` therefore resolves enabled on HIP now, so Qwen4 QSA prompt
+groups and multi-sequence prompts use the lists instead of the dense n_kv mask.
+That is a real prefill change and it is **not measured**: the lists skip unmasked
+cells, but the tile is narrower, and for a single sequence in a unified cache the
+list is the same cells as the dense mask. A/B pp against `LLAMA_KV_ROWS_DISABLE=1`
+in a quiet window decides whether HIP keeps it.

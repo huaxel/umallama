@@ -922,7 +922,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         }
     }
 
-    // without a bias only the vec kernel reads K/V through kv_rows for a single query, the MMA kernel for more.
+    // without a bias the vec kernel reads K/V through kv_rows for a single query, the tile kernel for more,
+    // and on NVIDIA the MMA kernel handles several queries with f16 K/V.
     if (kv_rows) {
         if (!mask) {
             return BEST_FATTN_KERNEL_NONE;
@@ -934,9 +935,16 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
             ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr;
 
         if (!(GGML_CUDA_CC_IS_NVIDIA(cc) && turing_mma_available(cc))) {
-            // AMD and pre-Turing NVIDIA: the vec kernel reads the listed rows of a single query in place, there is
-            // no multi-query rows kernel, so prompts keep the dense mask (see fused_kv_rows_multi)
-            return vec_case_ok ? BEST_FATTN_KERNEL_VEC : BEST_FATTN_KERNEL_NONE;
+            // AMD and pre-Turing NVIDIA: the vec kernel reads the listed rows in place for a single query,
+            // the tile kernel for several queries at the head sizes that instantiate rows
+            if (vec_case_ok) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+            // the tile kernel implements the softcap for these head sizes only
+            if (logit_softcap == 0.0f && (Q->ne[0] == 64 || Q->ne[0] == 128 || Q->ne[0] == 256) && V->ne[0] == Q->ne[0]) {
+                return BEST_FATTN_KERNEL_TILE;
+            }
+            return BEST_FATTN_KERNEL_NONE;
         }
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
