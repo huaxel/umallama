@@ -834,3 +834,12 @@ times), full test-llama-archs 172/172 both default and --kv-unified. Served MoE
 models use merged ffn_gate_up_exps so this only accelerates dense and shared-
 expert FFNs (512 wide, eligible). Prefill A/B queued in ~/bench36/rocm-fusion-ab.py;
 revert 121d33544 if it loses.
+
+Engagement was checked at the shapes this box actually runs, not only at the test
+shapes: the shared experts are 2048 -> 512 -> (gate/up) -> 2048, so their gate/up
+matmul has just 512 weight rows, and the fusion needs the destination rows in whole
+tiles with >= 90% tiling efficiency. `GGML_CUDA_LOG_MMQ_FUSION=1` prints one line per
+fused launch. Measured on ROCm0: `512 rows, 2048 columns` and `512 rows, 4096 columns`
+fuse (and match the CPU reference), `512 rows, 512 columns` does not, and a wide dense
+FFN (`4096 rows, 2048 columns`) does. So on a prompt of a few hundred tokens the
+shared expert keeps the unfused path; from about a thousand tokens up it fuses.
