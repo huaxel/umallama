@@ -498,3 +498,44 @@ with it absent: clean, and `.git/objects/info/alternates` does not exist.
 * The other history, `umallama` `master` with its 36 unpushed notes commits,
   is in `/mnt/ai_models/juan-backup/umallama-20261219.bundle` (verified: "The
   bundle records a complete history") until that branch is pushed.
+
+## Qwen4 draft shortlist: +13% decode at the shipped 131K preset (2026-12-19)
+
+Qwen4-35B-A3B runs `spec-type = draft-mtp` but had no `--spec-draft-shortlist`, so
+its draft head scored all 248320 rows per draft token. Adding one is worth about
++13% decode at the context the preset actually uses.
+
+| arm (fresh server per arm, arms interleaved) | mean tok/s |
+|---|---:|
+| 16K context, no list | 66.4 |
+| 16K context, list | **77.6** (+17%, 16/16 prompt pairs up) |
+| 131K context (the preset), no list | 66.3 |
+| 131K context (the preset), list | **75.0** (+13%, 8/8 pairs up) |
+
+**Why this is exact.** The list only masks the *draft* head:
+`llama_set_logits_rows(params.ctx_dft, ...)` (`common/speculative.cpp:2122`), and
+the target's head is untouched, so every accepted token is still the argmax of the
+full vocabulary. Greedy text diverges only after 40–81 identical words, which is
+the verification-batch-shape effect that changing draft depth produces — not
+exclusion. Do not "fix" that divergence; it is the same numerics.
+
+**How the list is made** (it is corpus-dependent, so keep the recipe):
+
+```sh
+# a server must be serving *that* model: the script only uses /tokenize
+scripts/spec-draft-shortlist.py --url http://127.0.0.1:8901 \
+    --out shortlist.txt corpus/*.txt | tee
+```
+
+The corpus behind the number above was 1.95 MB: C++/Python sources from this tree
+(1.7 MB), this file and `AGENTS.md`/`README` (98 KB), generated JSON tool-call
+payloads (68 KB), and generated SQL (42 KB). It produced 13849 distinct ids. A
+narrower corpus mainly costs draft acceptance off-domain; it cannot corrupt
+output for the reason above.
+
+Deployed as `/catalog/Qwen4-35B-A3B/spec-draft-shortlist.txt` with
+`spec-draft-shortlist-n = 32768` in the `[Qwen4-35B-A3B]` section. `-n` is the
+head-row cap, not the file size: the engine takes `min(max(n, 1024), n_vocab)` and
+fills it from the file ids, the control/user-defined markers, and the tokens each
+sequence has already seen (so a seen token is never excluded). Backup of the
+previous preset: `/etc/halo-box/models.ini.before-q4-shortlist`.
