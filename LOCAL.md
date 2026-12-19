@@ -589,3 +589,52 @@ indication until the reversed second round lands. The corpus experiment (a 13849
 list of my own, and a 26186-id union, 42% of which is already in the deployed list)
 is queued behind a 30-minute no-traffic window; run `~/bench36/q4sl/run36b.sh`.
 
+
+## ROCm kv_rows: decode lists work, prompt lists need a kernel we do not have (2026-12-19)
+
+HIP declined `ggml_flash_attn_ext_rows` with a plain mask on every AMD device: the
+selection required `GGML_CUDA_CC_IS_NVIDIA && turing_mma_available`. So
+`cparams.fused_kv_rows` never resolved on ROCm, and a unified cache always attended
+to the whole cache through a dense mask, at every depth.
+
+The vec kernel already reads the lists in place. It iterates the mask columns
+(`n_kv_cols = kv_rows->ne[0]`, `fattn-common.cuh:769`) and indexes K/V through
+`kv_rows`, and the f16 staging, when a type needs it, converts only the listed rows
+(`to_fp16_rows`, `fattn-common.cuh:833`). Only the selection rejected the case. It
+now returns VEC for one query per list, on AMD and on pre-Turing NVIDIA where the
+MMA path is unavailable. The NVIDIA MMA path is unchanged.
+
+Several queries per list (a prompt, or Qwen4 QSA prompt groups) still need a
+multi-query rows kernel that HIP does not have: `fattn-tile.cuh` instantiates rows
+only for the indexed-bias case. Instead of discovering that at runtime through a
+scheduled CPU fallback, the capability is now two flags:
+
+- `fused_kv_rows`: one query per list (the vec kernel), resolved by the 1-token probe;
+- `fused_kv_rows_multi`: several queries per list, resolved by a 64-token probe that
+  always lands in the prompt branch of `sel_group`.
+
+`attn_use_kv_rows()` (`src/llama-graph.cpp`) gates the generic unified-cache mask on
+the matching flag, and `sel_group()` does the same for Qwen4, so a backend without
+the multi-query kernel keeps the dense prompt mask.
+
+Evidence on gfx1151:
+
+| test | before | after |
+|---|---|---|
+| `FLASH_ATTN_EXT` rows, `-p n_cells` | 0 of 184 supported | 31/31 pass (all `nb=1`; includes the Qwen4 shape `hs=256, gqa=8/12, n_cells=8192, kv=2304` with f16, bf16, f8_e4m3, q4_0, q8_0 and 1/3/8 slices) |
+| indexed-bias rows, `-p kv_rows=1` | 20/20 | 20/20 |
+| `test-llama-archs -a qwen4exp -b ROCm0` | NMSE 2.34e-07 | 2.12e-07 |
+
+CPU unchanged: arch suite 163/163, ctest 74/77 (the three python module tests need
+their environment). Vulkan is unaffected in both directions: its `supports_op`
+accepts rows at any query count and its compute path has explicit prefill-rows
+branches, so the 64-token probe resolves enabled there and prompts keep the layout
+they already had.
+
+Not yet measured: real-model decode on ROCm. On load expect
+`Flash Attention over K/V rows enabled`, then either `..., prompt lists enabled`
+(a backend with the multi-query kernel) or `..., prompt lists not supported, set to
+disabled` (expected on HIP). Then A/B decode against `LLAMA_KV_ROWS_DISABLE=1` in a
+quiet window. The next HIP kernel worth writing is the tile rows instantiation for
+several queries per list, which would bring Qwen4 prompt groups and multi-sequence
+prompts onto the lists too.
