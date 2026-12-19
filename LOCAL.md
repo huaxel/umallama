@@ -737,10 +737,12 @@ at the probe value when `build_graph` threw, which the new catch made reachable.
 Unchanged on purpose: the 64-token probe size (a context that cannot build it
 disables the feature, which is the right fallback).
 
-The corrected check then found a separate issue: a MoE cache caps the ubatch at 2
-tokens, and deepseek2 diverges from the CPU (~1.5 NMSE) on a two-sequence batch
-there *with rows disabled too*. The check now skips `n_ubatch < 4` and the lead is
-recorded as TODO-e2a3cdeb.
+The corrected check then found a divergence on MoE-cache configs (deepseek2 ~1.5
+NMSE). It was a test bug, not a model bug: `get_logits_two_seqs` computed `n_half`
+from each context's own `n_ubatch`, and a MoE cache caps the device at 64 -> 2 tokens
+while the CPU reference keeps 64, so the two arms decoded different tokens. It now
+takes one shared `n_half` from `min(n_ubatch_dev, n_ubatch_cpu)`; every MoE-cache
+config passes at ~7e-8 NMSE and the skip guard is gone (`TODO-e2a3cdeb` closed).
 
 The bias whitelist from the previous commit was fragile by construction: any new model
 passing a plain bias would abort at load again. `build_attn_mha` now throws a plain
@@ -777,3 +779,38 @@ there for.
 The HIP prefill A/B was relaunched after its first attempt died on a wrong GGUF path
 (the model is a symlink under `Qwen4-35B-A3B/`, not in the catalog root) and now
 preflights its inputs before evicting anything.
+
+### HIP row lists measured: prompts stay dense (2026-12-19)
+
+On gfx1151, Qwen4-35B-A3B UD-Q4_K_M, ROCm0, `-p 4096 -n 0 -b 2048 -ub 2048 -fa on`,
+unified cache, two interleaved rounds, `LLAMA_KV_ROWS_DISABLE=1` against unset:
+
+| arm | pp4096 t/s |
+|---|---:|
+| rows on | 1478.98 / 1475.43 |
+| rows off | 1513.84 / 1504.42 |
+
+That is **-2.1%** for the row lists, with sd 1-3 t/s and every `on` arm below every
+`off` arm. Decode (`llama-server -kvu -np 1`, 96 tokens, three prompts): on 43.8/44.0
+against off 44.2/44.0 t/s, **-0.5%**, neutral.
+
+What the `off` arm runs matters: it keeps the QSA selection mask (built with
+`fused_top_k_mask`), so attention is dense over `n_kv = 4096` with masked columns,
+while the `on` arm reads the 2048 selected cells through the row-list kernel. The
+16-column tile kernel with a row pointer per load is slower than dense over twice the
+columns, so the lists lose. Decision: reverted the non-NVIDIA multi-query selector
+(`5d893f8ff`), so ROCm prompts keep the dense path; single-query decode rows stay
+enabled (neutral in the single-sequence test, and it can skip other sequences' cells
+in a multi-slot unified decode). Verified after the revert: `FLASH_ATTN_EXT` op suite
+ROCm OK, `deepseek2`/`qwen4exp` `--kv-unified` 7/7, probe log reads "K/V rows enabled"
+and "prompt lists not supported, set to disabled".
+
+One unexplained suite result: the first full Vulkan `--kv-unified` run printed
+"173 test(s) executed, 1 failed"; the log kept only its last four lines so the test
+is unknown. Four later full runs, three of them with fresh random seeds, all passed
+173/173. Worth a second look if it recurs.
+
+Rebuilding the HIP attention objects outside the original shell needs both
+`ROCM_PATH=/nix/store/zyd989z80fjq8hb33mwkc9dq73d0v70n-rocmtoolkit-merged` and
+`LIBRARY_PATH=<clr-7.2.4>/lib`; without `ROCM_PATH` hipClang cannot find its device
+libraries or HIP runtime.
