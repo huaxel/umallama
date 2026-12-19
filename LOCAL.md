@@ -488,6 +488,11 @@ with it absent: clean, and `.git/objects/info/alternates` does not exist.
 * The ignored trees were moved rather than rebuilt (`build-vulkan`,
   `build-cpu`, `build-rocm`, `.venv`, `models`, `flake.lock`, `uv.lock`). The
   absolute path is unchanged, so the existing CMake caches still resolve.
+  `models` needed a merge, not a move: the clone already had a *tracked*
+  `models/`, so `mv ... models` nested the old tree as `models/models` and left
+  the 117 MB `models/ggml-vocabs` tokenizer fixtures 192 MB deep. They were
+  moved back up, the other 50 entries verified byte-identical by sha256, and the
+  nest removed. Check `find <dir> -maxdepth 1 -type d` after any such move.
 * Harness scripts that invoked `umallama/build-vulkan/bin` (`~/bench36`:
   `decode.py`, `prefill.sh`, `prefill2.sh`, `disk.py`) now use this checkout.
 * The other history, `umallama` `master` with its 36 unpushed notes commits,
