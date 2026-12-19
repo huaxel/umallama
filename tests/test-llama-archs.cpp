@@ -193,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --mtp-rows               Check the vocabulary row list of the MTP draft head (CPU, or -b <device>)\n");
+    LOG("  --kv-unified             Run with a unified KV cache and two sequences (K/V row lists, compact mask)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -1072,6 +1073,10 @@ static llama_model_ptr get_model(
     return model;
 }
 
+// --kv-unified: every context shares one KV cache and two sequences, which is what
+// enables the per-sequence K/V row lists and the compact KQ mask they read
+static bool g_kv_unified = false;
+
 static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
         struct gguf_context * gguf_ctx, FILE * file, const size_t seed, const float stdev,
         const std::vector<ggml_backend_dev_t> & devs,
@@ -1083,6 +1088,10 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     ctx_params.n_ctx = 0;
     ctx_params.n_threads = 4;
     ctx_params.n_threads_batch = 4;
+    if (g_kv_unified) {
+        ctx_params.kv_unified = true;
+        ctx_params.n_seq_max  = 2;
+    }
     if (!encode) {
         ctx_params.n_ubatch = 64;
     }
@@ -2564,6 +2573,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--mtp-rows") == 0) {
             mtp_rows = true;
+        } else if (strcmp(argv[i], "--kv-unified") == 0) {
+            g_kv_unified = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);

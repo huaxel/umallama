@@ -479,7 +479,10 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr  = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            // a plain attention bias (ALiBi, the T5 and Inkling relative bias) rules out flash attention for
+            // that layer, so the compact row-list mask cannot be used there
+            const bool attn_bias = hparams.use_alibi || hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0;
+            cparams.auto_fkvr  = !attn_bias && (cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1));
             cparams.auto_fkvrm = cparams.auto_fkvr;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);

@@ -682,3 +682,29 @@ model and runs `llama-bench -p 4096 -n 0 -fa on -r 3` twice per arm, rows on aga
 and it aborts if live traffic returns between arms. Results land in
 `~/bench36/hiprows.log`. Qwen4 uses the QSA lists, so pp is the arm that matters: a
 single-sequence Qwen3.6 prompt would just see the narrower tile.
+
+### A unified-cache arch run, and the models that must decline rows (2026-12-19)
+
+`test-llama-archs` never set `kv_unified`, so the generic per-sequence mask and the
+row lists had no end-to-end coverage; only Qwen4 reached them through its k-pool
+memory. `--kv-unified` now runs every context with one shared cache and two
+sequences, comparing the device against the dense CPU result.
+
+It immediately found a crash that predates the tile work: `t5` passes a relative
+position bias into `build_attn`, so `use_flash_attn` is false there while the mask
+is still built as rows, and `build_attn_mha` asserts. Auditing all 192 `build_attn`
+call sites, a plain bias comes from exactly three places: ALiBi (`hparams.use_alibi`),
+the T5 relative bias (`n_rel_attn_bkts`), and the Inkling relative bias
+(`n_relative`). Those now disable the rows feature at init, so the graph keeps the
+dense mask instead of aborting.
+
+Evidence, all with `--kv-unified`:
+
+| engine | result |
+|---|---|
+| CPU, full suite | 163/163 |
+| ROCm, full suite | **172/172** |
+| Vulkan, Qwen + t5/t5encoder/inkling2/bert/nomic | all pass, bias models take the dense path |
+
+ROCm's Qwen NMSE moves from ~2e-07 to ~4e-07 to 1e-06 with two sequences sharing a
+cache, which is the expected cost of the compact mask, not an error.
