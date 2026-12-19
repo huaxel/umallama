@@ -2427,6 +2427,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
+                // the fused path is silent otherwise, and whether it engages depends on the tile efficiency at the
+                // batch size, so make one line available without a debugger (GGML_CUDA_LOG_MMQ_FUSION=1)
+                static const bool log_fusion = getenv("GGML_CUDA_LOG_MMQ_FUSION") != nullptr;
+                if (log_fusion) {
+                    GGML_LOG_INFO("%s: fused gate/up MMQ: %lld rows, %lld columns, %s\n", __func__,
+                            (long long) src0->ne[1], (long long) up->ne[1], ggml_type_name(src0->type));
+                }
+
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;

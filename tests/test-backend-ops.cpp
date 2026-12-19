@@ -17832,6 +17832,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // Production shapes of the served models: a shared expert is 2048 -> 512 -> 2048, so the gate/up matmul has only
+    // 512 weight rows. The kernel needs the destination rows in whole tiles, so check both a small and a large batch.
+    for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_SWIGLU_OAI }) {
+        for (int64_t n_tok : { 512, 2048, 4096 }) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, glu_op, n_tok, 512, 2048,
+                false, 16, 8, false, false, true, false, { 1, 1 }));
+        }
+    }
+    // a dense FFN with a wide gate/up
+    test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_K, GGML_GLU_OP_SWIGLU, 2048, 4096, 5120,
+        false, 16, 8, false, false, true, false, { 1, 1 }));
+
     // Fused row-pair coverage: minimum rows, an even pair, and an odd tail.
     // TODO: the max_nmse_err() for these cases is not estimated correctly causing sporadic false failures.
     //for (ggml_glu_op glu_op : { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU }) {
