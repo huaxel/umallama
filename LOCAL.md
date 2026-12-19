@@ -749,3 +749,31 @@ the probe catch turns that into "lists disabled" at init. t5 and inkling need no
 special case, ALiBi never did, and a model whose attention is unusual fails with a
 message instead of an abort. Evidence unchanged: CPU 163, ROCm 172, Vulkan 173, both
 layouts, and t5/t5encoder/inkling2 load with the dense mask under `--kv-unified`.
+
+### The corpus question is answered: keep the deployed Qwen3.6 list (2026-12-19)
+
+The four-arm sweep finished. Round 1 ran all four arms in one window, in the order
+below, with the binary of this branch:
+
+| arm | mean tok/s | accept | tokens/step |
+|---|---:|---:|---:|
+| no list | 97.5 | 0.699 | 1.70 |
+| deployed list, 21290 ids | 112.6 | 0.680 | 1.68 |
+| my corpus, 13849 ids | 114.9 | 0.674 | 1.67 |
+| union, 26186 ids | 111.9 | 0.673 | 1.67 |
+
+Round 0 had already given 98.5 / 111.6 for the first two arms; the same arm moved
+107.0 -> 111.9 between rounds, so the ~4.6% round-to-round spread is larger than the
++2.0% that my corpus shows over the deployed list. **The corpus is not a win, and the
+union is not a win either.** Both corpus lists accept slightly fewer drafts with the
+same tokens per step, which matches the mechanism found earlier (a smaller draft head
+makes steps cheaper, it does not make them likelier). Keep the deployed list.
+
+Caveat: the sweep's early arms ran before this branch's final rebuild, so only the
+round-1 comparison above is internally consistent (same window, same binary, reversed
+order). off -> cur is +13.3% (r0) and +15.5% (r1), which is the number the list is
+there for.
+
+The HIP prefill A/B was relaunched after its first attempt died on a wrong GGUF path
+(the model is a symlink under `Qwen4-35B-A3B/`, not in the catalog root) and now
+preflights its inputs before evicting anything.
