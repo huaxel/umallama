@@ -503,6 +503,19 @@ with it absent: clean, and `.git/objects/info/alternates` does not exist.
   `umallama-slim-20261219.bundle` (this branch). Note `refs/archive/*` and
   `refs/snapshots/*` exist **only** in that bundle, not on GitHub.
 
+## Never start a bench server without the guard (2026-12-19)
+
+`~/bench36/gpu_guard.sh` refuses when a model is resident, when GTT or RAM is low,
+or when a GPU task is in D state. It takes a second and it is not optional: the
+router loads a model on the first client request, so a run started while someone
+is using the service ends up with *two* 24 GiB models competing under the 44 GiB
+GTT cap.
+
+The tell is decode collapsing to a few tok/s **with unchanged draft acceptance
+counts** — the machine, not the flag. That is now the third time this shape has
+cost a run; on 2026-12-19 it wasted a Qwen3.6 shortlist comparison (production
+served 1267 requests in ten minutes while the test server ran at 3.1 tok/s).
+
 ## Qwen4 draft shortlist: +13% decode at the shipped 131K preset (2026-12-19)
 
 Qwen4-35B-A3B runs `spec-type = draft-mtp` but had no `--spec-draft-shortlist`, so
