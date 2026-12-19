@@ -741,3 +741,11 @@ The corrected check then found a separate issue: a MoE cache caps the ubatch at 
 tokens, and deepseek2 diverges from the CPU (~1.5 NMSE) on a two-sequence batch
 there *with rows disabled too*. The check now skips `n_ubatch < 4` and the lead is
 recorded as TODO-e2a3cdeb.
+
+The bias whitelist from the previous commit was fragile by construction: any new model
+passing a plain bias would abort at load again. `build_attn_mha` now throws a plain
+error when it is asked for row lists on attention that cannot use flash attention, and
+the probe catch turns that into "lists disabled" at init. t5 and inkling need no
+special case, ALiBi never did, and a model whose attention is unusual fails with a
+message instead of an abort. Evidence unchanged: CPU 163, ROCm 172, Vulkan 173, both
+layouts, and t5/t5encoder/inkling2 load with the dense mask under `--kv-unified`.

@@ -3365,7 +3365,13 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     ggml_tensor * cur;
 
     const bool use_flash_attn = cparams.flash_attn && (!bias || bias_idxs);
-    GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
+    if (kv_rows != nullptr && !use_flash_attn) {
+        // the row-list mask is compact, so this attention cannot fall back to a dense one. The fused-op
+        // probe catches this at init and disables the lists; if it still reaches decode it is a clear
+        // error rather than an abort, and a model with a new kind of bias is handled without a list here.
+        throw std::runtime_error("layer " + std::to_string(il) +
+            ": attention with a plain bias cannot read the K/V row lists");
+    }
     if (use_flash_attn) {
         GGML_ASSERT(!bias || bias_idxs);
 

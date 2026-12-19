@@ -479,12 +479,9 @@ llama_context::llama_context(
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            // t5 passes its relative bias into build_attn, so those layers run without flash attention while a
-            // unified cache would still build the mask as rows (build_attn_mha asserts on that); inkling2 uses an
-            // indexed bias but hard-codes kv_rows == nullptr and sizes its bias by n_kv, not by the row list
-            // ALiBi is not in this list: it passes no bias tensor (the values live in the mask) and reads rows fine
-            const bool no_rows = hparams.n_rel_attn_bkts > 0 || hparams.n_relative > 0;
-            cparams.auto_fkvr  = !no_rows && (cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1));
+            // models whose attention cannot run flash attention (t5 and inkling pass a bias) make the
+            // probe building build_attn_mha throw, and the probe resolution then disables the lists
+            cparams.auto_fkvr  = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
             cparams.auto_fkvrm = cparams.auto_fkvr;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
