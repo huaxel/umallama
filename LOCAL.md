@@ -805,10 +805,13 @@ in a multi-slot unified decode). Verified after the revert: `FLASH_ATTN_EXT` op 
 ROCm OK, `deepseek2`/`qwen4exp` `--kv-unified` 7/7, probe log reads "K/V rows enabled"
 and "prompt lists not supported, set to disabled".
 
-One unexplained suite result: the first full Vulkan `--kv-unified` run printed
-"173 test(s) executed, 1 failed"; the log kept only its last four lines so the test
-is unknown. Four later full runs, three of them with fresh random seeds, all passed
-173/173. Worth a second look if it recurs.
+One explained suite result: a full Vulkan `--kv-unified` run once printed "173 test(s)
+executed, 1 failed". Re-running caught it: `clover_moe` default NMSE
+1.66e-04 at seed 925400056 (threshold 1e-4). It reproduces with
+`LLAMA_KV_ROWS_DISABLE=1` and without `--kv-unified`, so it is unrelated to kv
+rows; ROCm passes that seed at 2.4e-07 and normal Vulkan seeds give ~1.4e-07.
+About 1 in 6 random seeds hits it. Tracked as TODO-09d65efd (likely a near-tie
+router/expert selection or a minor Vulkan numeric difference).
 
 Rebuilding the HIP attention objects outside the original shell needs both
 `ROCM_PATH=/nix/store/zyd989z80fjq8hb33mwkc9dq73d0v70n-rocmtoolkit-merged` and
