@@ -420,3 +420,38 @@ Side result: from ub 1024 to 2048 halo gains 15.0% and we gain 11.6%, but that
 difference is diffuse across a dozen small fusions (their GDN and multi-add get
 *worse* with the bigger tile), and the absolute gap at ub 2048 is 2.7%. There is
 no single cause to fix, unlike the attention.
+
+## Two leads closed by measurement, and why the arithmetic lied (2026-12-19)
+
+Both of these were the top entries in the Qwen4 op ledger. Neither survived a
+same-shape measurement.
+
+**`iq4_xs` MoE is not a gap.** A first profile put its fused gate+up at
+15.6 ms per call against `q4_K`'s 2.9, which reads as 2.2 vs 12 TFLOPS. That
+was the *cold first chunk*: the perf logger dumps one block per chunk, and only
+the first dump is slow while 2.3 GB of those weights come off the page cache.
+Steady state is 3.56–3.59 ms per call, 9.6 TFLOPS, against `q4_K` at 11.4–12.2.
+The realistic prize was about 5 ms of a 905 ms pass (0.6%), not 5%.
+
+Two tests were added for this and are worth keeping: `type=q4_K` twins of the
+`iq4_xs` fusion cases at `150,512,2048,n_mats=32,n_used=8` and at the Qwen4 MoE
+shape `2048,512,2048,n_mats=256,n_used=8`. Per isolated op the two types are
+equal (4.8 vs 5.2 ms), which is what disproved the 5.5x claim.
+
+**Widening the QSA dense shortcut is not a win.** Our sparse call at 4096 keys
+(`dst(256,16,2,1024)`, `m(4352,2,1,1024)`) costs 11.4 ms at 12.7 TFLOPS while our
+dense kernel runs at 36.7, so attending all 4096 keys looked 3x cheaper per
+FLOP and exactly as accurate. Measured with `LLAMA_QSA_DENSE_WIDE=3` (dense up
+to `3 * indexer_top_k`), prefill is **slower**: 2354/2366 tok/s against
+2405/2508, while PPL improves only 3.3532 -> 3.3504. The FLOP rate is not the
+whole cost: the dense fallthrough builds a full `kq_mask` over `n_kv`, which the
+sparse path replaces with its selection mask, and that fill is larger than the
+attention time saved. Do not extrapolate a kernel's cost from its FLOP rate
+when the two paths build different masks.
+
+Side note from the same dump: our dense FA at 2048 keys is 1.87 ms against
+halo's 6.62 ms at 4096 keys for the same 2048 queries, so the multi-row kernel
+is now ahead of the engine it was ported from. Halo's Qwen4 attention call is
+`m(0,0,0,0)` over the full key range — they simply do not run the indexer there,
+which is why their attention total is lower and is not a kernel we are missing.
+
