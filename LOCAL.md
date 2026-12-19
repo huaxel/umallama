@@ -352,6 +352,49 @@ push-constant struct has `ne3`, not `neq3`; the lowest finite f16 is
 `NEG_FLT16_MAX`, not `FA_MASK_DEAD`; and flags 256/1024 are already `BIAS_STAGE`
 and `KV_INTERLEAVE`, so the new bits start at 4096.
 
+### The QSA selected-key kernel was ported, measured and reverted (2026-12-19)
+
+Halo's second attention kernel, `flash_attn_sel_cm.comp`, is maskless: the caller
+compacts each query's visible cells into its own dense row and the kernel scans
+only those, with WMMA and the GQA heads as tile columns. Qwen4's call is
+`dst(256,16,2,1024)`, `q(256,2,16,1024)`, `k/v(256,4096,2,1)`, `m(4352,2,1,1024)`
+— 1024 streams of 2 tokens over a 4352-entry shared list whose live prefix is
+2049/2050 per token. I wrote the missing prep pass (ballot-compaction of
+`kv_rows` minus the `-1` sentinels against the f16 mask) and wired the kernel up
+behind `GGML_VK_QSA_SEL_CM=1`.
+
+**It is not a win here, on either axis.** With the counts finally correct, the
+call took **18.9 ms against 10.5 ms** for the existing rows path, which scans the
+whole 4352-entry list: pruning half the keys still loses 3.7x per key. And the
+output is wrong — PPL 7.62 against 1.72, with a dst checksum showing the result
+2-3.5x smaller in magnitude and the second token hit much harder than the first,
+so the online-softmax split or normalization is wrong in a way that survives
+correct counts. Halo's 2.2x is quoted against the *scalar sparse* path at
+d32768, where pruning is far deeper; on Qwen4's actual call the list is a
+padded union barely 2x the per-token set and the rows kernel already skips the
+sentinels.
+
+Reverted to `95ae0f14a`; the work is at `~/bench36/qsa-sel-cm-port-WIP.patch`
+(debug scaffolding included) rather than in history. Four things it cost, all
+worth knowing before a second attempt:
+
+- **A `vk_subbuffer`'s size *is* the descriptor range.** The kernel reads its
+  per-row counts at an offset after the rows; binding the rows with
+  `size = list_bytes` made every count read return 0, so the kernel scanned
+  nothing and `dst` was never written — producing a *stable* wrong PPL that
+  looks like a numerics bug. Bind the rows and counts as one range.
+- **A writeonly SSBO cannot be read back in the same shader.** The pad loop read
+  the last live cell it had just written; `glslangValidator` rejects it (shaderc
+  would too). Pad with cell 0 — the kernel masks by count, so the pad value only
+  has to keep the load in bounds.
+- **Halo's push constants carry f16 *element* strides; this tree's `nbk1`/`nbv1`
+  are bytes.** The kernel divides them by 8 for its `uvec4` index, so passing
+  bytes doubles every stride and reads the wrong cache rows.
+- **A host readback placed after a dispatch returns the *previous* call's
+  content.** `ggml_vk_sync_buffers` does not wait, so a debug read lags one call
+  by design. That lag is what made the counts look zero twice after they were in
+  fact being written.
+
 ### Two measurement traps this cost
 
 - **One perf-logger block is one chunk.** At `-ub 2048`, pp4096 prints two
