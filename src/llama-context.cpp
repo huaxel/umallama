@@ -182,6 +182,14 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+// a prompt shares one list per prompt_group tokens, which needs a kernel that reads the rows for several
+// queries; 64 tokens per sequence always lands in the prompt branch of the selection (see sel_group)
+static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_multi_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    /*.name             =*/ "Flash Attention over K/V rows, prompt lists",
+    /*.n_tokens_per_seq =*/ 64,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -465,15 +473,18 @@ llama_context::llama_context(
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
+        cparams.fused_kv_rows_multi = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
             // a unified cache attends to the cells of each sequence only
             // the k-pool (QSA) selection attends through row lists whenever the cache has a single stream
-            cparams.auto_fkvr = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvr  = cparams.kv_unified || (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
+            cparams.auto_fkvrm = cparams.auto_fkvr;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
-            cparams.auto_fkvr = false;
+            cparams.auto_fkvr  = false;
+            cparams.auto_fkvrm = false;
         }
     }
 
@@ -832,6 +843,15 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.fused_kv_rows = cparams.flash_attn;
         resolve(llm_fused_op_flash_attn_kv_rows_probe, cparams.fused_kv_rows);
         cparams.auto_fkvr = false;
+    }
+
+    // prompt lists need a kernel that reads the rows for several queries; the vec kernel reads them for one
+    if (cparams.auto_fkvrm) {
+        cparams.fused_kv_rows_multi = cparams.fused_kv_rows;
+        if (cparams.fused_kv_rows_multi) {
+            resolve(llm_fused_op_flash_attn_kv_rows_multi_probe, cparams.fused_kv_rows_multi);
+        }
+        cparams.auto_fkvrm = false;
     }
 
     if (cparams.auto_fhc) {

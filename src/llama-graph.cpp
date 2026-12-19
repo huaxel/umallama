@@ -70,17 +70,27 @@ static bool can_reuse_kq_mask(
     return res;
 }
 
+// the rows layout is only usable when every slice reads a single query row: the vec kernel handles
+// that case, several queries per slice need the multi-query rows kernel (fused_kv_rows_multi)
+static bool attn_use_kv_rows(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_slices) {
+    if (!cparams.fused_kv_rows || !cparams.kv_unified || n_slices == 0) {
+        return false;
+    }
+
+    return ubatch.n_tokens/n_slices == 1 || cparams.fused_kv_rows_multi;
+}
+
 static bool can_reuse_attn_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
         const llama_ubatch & ubatch,
         const llama_cparams & cparams) {
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
     const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
     const auto     n_tokens  = ubatch.n_tokens;
 
-    // the current ubatch uses rows only when rows are enabled and it can split into streams
-    const bool use_rows = n_kv_rows > 0 && n_slices > 0;
+    // the current ubatch uses rows only when rows are enabled, it can split into streams and the memory reports a list
+    const uint32_t n_kv_rows = attn_use_kv_rows(cparams, ubatch, n_slices) ? mctx->get_n_kv_rows() : 0;
+    const bool     use_rows  = n_kv_rows > 0;
 
     // the previous mask and the current ubatch must agree on the layout
     if (use_rows != (attn_mask.rows != nullptr)) {
@@ -112,14 +122,14 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_slices  = llama_kv_cache::get_n_kv_slices(ubatch);
+    const bool     use_rows  = attn_use_kv_rows(cparams, ubatch, n_slices);
+    const uint32_t n_kv_rows = use_rows ? mctx->get_n_kv_rows() : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
         attn_mask.raw = build_attn_inp_kq_mask(ctx, mctx, ubatch, cparams);
     } else {
-        const uint32_t n_slices = llama_kv_cache::get_n_kv_slices(ubatch);
-
         attn_mask.rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv_rows, n_slices);
         ggml_set_input(attn_mask.rows);
         ggml_set_name(attn_mask.rows, "attn_inp_kv_rows");
