@@ -671,3 +671,14 @@ That is a real prefill change and it is **not measured**: the lists skip unmaske
 cells, but the tile is narrower, and for a single sequence in a unified cache the
 list is the same cells as the dense mask. A/B pp against `LLAMA_KV_ROWS_DISABLE=1`
 in a quiet window decides whether HIP keeps it.
+
+### The prompt-lists A/B is queued, not measured (2026-12-19)
+
+`~/bench36/hiprows.py` waits for the Qwen3.6 shortlist sweep to exit (so the two
+never share the GPU), then for the same 30-minute traffic lull, evicts the router's
+model and runs `llama-bench -p 4096 -n 0 -fa on -r 3` twice per arm, rows on against
+`LLAMA_KV_ROWS_DISABLE=1`. It refuses to report a delta unless the verbose log shows
+`Flash Attention over K/V rows enabled` and does not show `prompt lists disabled`,
+and it aborts if live traffic returns between arms. Results land in
+`~/bench36/hiprows.log`. Qwen4 uses the QSA lists, so pp is the arm that matters: a
+single-sequence Qwen3.6 prompt would just see the narrower tile.
