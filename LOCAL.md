@@ -333,11 +333,24 @@ gfx1151: FA per pp2048 ubatch 2067 -> 954 ms at d32768, i.e. 2.2x, and it grows
 with context. It is not upstream (their three FA commits are absent from
 `ggml-org/llama.cpp`), so this is a port target, not a merge.
 
-Porting it is a dedicated session: ~400 lines of GLSL plus a transpose shader,
-its own push constants and host selection, sitting alongside our flip path which
-their base predates (no flip, no kv_rows, no split-K, no GQA fold). Worth it
-because it is the served model and the gain scales with prompt length, which is
-what agent traffic looks like.
+**Ported 2026-12-19 as `c4c48e2dd`** (`flash_attn_cm1_mr.comp` +
+`dequant_f16_transpose_vt.comp`, selected by `FA_FLAG_MULTI_ROW`). It sits
+alongside our flip path as its own kernel, so flip, `kv_rows`, sparse and the GQA
+fold are simply not offered to it. Measured on Qwen3.6 pp4096 ub 2048 f16 KV,
+two rounds x 4 interleaved arms: d0 +1.3%, d16384 +4.0%, d32768 +5.4%, every
+multi-row arm ahead of every baseline arm; `FLASH_ATTN_EXT` per call 3039 -> 2735
+us at KV 2048 and 6131 -> 4835 us at KV 4096. PPL unchanged within reduction
+order (3.7928 -> 3.7830).
+
+It does **not** apply to Qwen4: the QSA indexer mask is `m(n_sel, n_group, 1,
+n_tokens/n_group)`, so `nem2 = 2` and the kernel's per-token mask row
+(`nb[1] == KV * 2`, one row per token) does not describe it. Supporting it means
+indexing the mask by query group, which is an extension rather than a port.
+
+Three things the port needed that their tree spells differently: the
+push-constant struct has `ne3`, not `neq3`; the lowest finite f16 is
+`NEG_FLT16_MAX`, not `FA_MASK_DEAD`; and flags 256/1024 are already `BIAS_STAGE`
+and `KV_INTERLEAVE`, so the new bits start at 4096.
 
 ### Two measurement traps this cost
 
@@ -347,6 +360,18 @@ what agent traffic looks like.
 - **Op keys embed the batch shape** (`m=512` at ub 1024, `m=1024` at ub 2048),
   so aggregating by full key across ubatch sizes is meaningless. Use the op
   family, and only within one engine.
+- **`GGML_LOG_INFO` from the compute path is swallowed** by `llama-bench` and
+  `llama-perplexity` (the device-init lines still print, so stderr looks fine).
+  An engagement log added for a new kernel can therefore be silent while the
+  kernel is running: on the multi-row port the flag moved throughput 5% and
+  `FLASH_ATTN_EXT` per call 21% with the log never appearing. Prove engagement
+  from the perf logger or from before/after numbers, never from a log line that
+  did not show up.
+- **Validate new shaders offline before the build.** Shaders are compiled at
+  runtime from embedded source, so `~/bench36/shaderval.sh` is the only cheap
+  check: it caught a `neq3` push-constant mismatch and a macro that the
+  two trees spell differently in the port above, both of which would otherwise
+  have surfaced only when a model ran.
 
 Side result: from ub 1024 to 2048 halo gains 15.0% and we gain 11.6%, but that
 difference is diffuse across a dozen small fusions (their GDN and multi-add get
