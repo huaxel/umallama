@@ -4,6 +4,10 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstdint>
+
 // T: the type of the input and the result, the weights and the bias are F32
 template <typename T, bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv(const T * src0_ptr, const float * src1_ptr,
@@ -130,13 +134,17 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
 // the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
 template <size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
-                                          float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
+                                          float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t,
+                                          const int chunk) {
     ggml_cuda_pdl_lc();
     const int tid  = threadIdx.x;
     const int bidx = blockIdx.x;
     const int bidy = blockIdx.y;
+    const int bidz = blockIdx.z;
 
-    const int64_t c = (int64_t) bidy * split_d_inner + tid;
+    const int64_t c  = (int64_t) bidy * split_d_inner + tid;
+    const int64_t t0 = (int64_t) bidz * chunk;
+    const int64_t t1 = t0 + chunk < n_t ? t0 + chunk : n_t;
 
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(float);
@@ -155,12 +163,15 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
         w[j] = w_block[tid * stride_w + j];
     }
 
-    // the store can write the columns of the window, read them first
-    float win[d_conv - 1];
+    // The window belongs to the first chunk, a later chunk reads its taps from x. The store may write
+    // the window columns, so this chunk reads them before it stores, as the unfused order did.
+    float win[d_conv - 1] = { 0.0f };
+    if (t0 == 0) {
 #pragma unroll
-    for (size_t j = 0; j < d_conv - 1; j++) {
-        const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
-        win[j] = s_seq[jc * args.state_sj];
+        for (size_t j = 0; j < d_conv - 1; j++) {
+            const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
+            win[j] = s_seq[jc * args.state_sj];
+        }
     }
 
     const auto col = [&](const int64_t k) -> float {
@@ -169,23 +180,29 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
 
     const float b = 0.0f;
 
-    for (int64_t i = 0; i < n_t; i++) {
+    // x[k % d_conv] holds column k of this chunk's input window, the taps before it come from x
+    for (int64_t j = 0; j < (int64_t) d_conv; j++) {
+        x[(t0 + j) % (int64_t) d_conv] = col(t0 + j);
+    }
+
+    for (int64_t g = t0; g < t1; g++) {
         float sumf = 0.0f;
 
-        if (i == 0) {
-            for (size_t j = 0; j < d_conv; j++) {
-                x[j] = col(j);
-            }
-        } else {
-            x[(i - 1) % d_conv] = col(i + d_conv - 1);
+        if (g > t0) {
+            x[(g - 1) % (int64_t) d_conv] = col(g + d_conv - 1);
         }
 
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
-            sumf += x[(i + j) % d_conv] * w[j];
+            sumf += x[(g + (int64_t) j) % (int64_t) d_conv] * w[j];
         }
         sumf += b;
-        y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+        y_block[g * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
+    }
+
+    // Only the first chunk stores: the store may alias the state whose window that chunk read.
+    if (bidz != 0) {
+        return;
     }
 
     float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
@@ -203,15 +220,30 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
-    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
+    GGML_ASSERT(nc == 4 && nr % threads == 0);
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
 
-    const dim3 blocks(n_s, nr / threads, 1);
+    // One block per chunk of tokens. A whole prefill in one block is latency bound, and the taps before a
+    // chunk come from x, so the chunks are independent except for the store, which only the first one
+    // does. A chunk shorter than d_conv - 1 would need window columns a later chunk may not read.
+    // This bounds the serial length per block only; the block count also scales with n_s and nr/128.
+    int chunk = 32;
+    while (chunk < 512 && (n_t + chunk - 1) / chunk > 8) {
+        chunk *= 2;
+    }
+    // the fused path has no upper bound on n_t, so the token offset and the strides must fit the launch
+    GGML_ASSERT(silu_dst->nb[2] <= INT32_MAX && conv_w->nb[1] <= INT32_MAX);
+    if (const char * env = getenv("GGML_CUDA_SSM_CONV_CHUNK")) {
+        // strtol saturates instead of overflowing, and the clamp keeps chunk >= d_conv - 1
+        chunk = (int) std::min<long>(std::max<long>(strtol(env, nullptr, 10), 4), 4096);
+    }
+
+    const dim3 blocks(n_s, nr / threads, (n_t + chunk - 1) / chunk);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
-                            (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+                            (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t, chunk);
 }
 
 template <typename T, bool apply_silu>

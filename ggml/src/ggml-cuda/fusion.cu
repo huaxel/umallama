@@ -275,7 +275,15 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
     // WMMA128 layout pairs rows r and r + 4, and CDNA MFMA groups them differently, so those
     // stay excluded.
     const int cc = ggml_cuda_info().devices[device].cc;
-    return turing_mma_available(cc) || GGML_CUDA_CC_IS_RDNA3(cc);
+    // RDNA3 opt-in only: the fused write-back does pair rows r and r + 8 in one thread under the
+    // WMMA256 layout, but no uncontended measurement has shown the fusion is a win on this APU
+    // (one clean pair read +2.6% on a MoE model, another read -14.6% while contradicted, and the
+    // harness noise floor on a shared box is above both). Keep it behind a flag rather than pay
+    // for an unproven default; GGML_CUDA_DISABLE_MMQ_FUSION still force-disables everywhere.
+    if (GGML_CUDA_CC_IS_RDNA3(cc)) {
+        return getenv("GGML_CUDA_ENABLE_MMQ_FUSION") != nullptr;
+    }
+    return turing_mma_available(cc);
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
@@ -1456,9 +1464,19 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
     return false;
 }
 
+// the escape hatch for both conv state matchers: the fused kernel replaces CONCAT, the store, CONT,
+// SSM_CONV and SILU, so a numeric difference has to be attributable to one of the two paths
+static bool ggml_cuda_disable_ssm_conv_fusion() {
+    return getenv("GGML_CUDA_DISABLE_SSM_CONV_FUSION") != nullptr;
+}
+
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_disable_ssm_conv_fusion()) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
         GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
@@ -1505,8 +1523,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
             return 0;
         }
     }
-    // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    // the kernel takes d_conv 4 and one thread per channel in blocks of 128, any number of tokens
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 ||
         hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
         x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
         silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
@@ -1531,7 +1549,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
         return 0;
     }
     for (const ggml_tensor * src : { hist, cols, x, w }) {
-        if (ggml_cuda_tensors_overlap(silu, src) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
+        if (ggml_cuda_tensors_overlap(silu, src) ||
+            (src != hist && (ggml_cuda_tensors_overlap(store, src) || ggml_cuda_tensors_overlap(hist, src)))) {
             return 0;
         }
     }
@@ -1559,6 +1578,10 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 // conv state of a recurrent layer without rollback (build_conv_state):
 // CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_disable_ssm_conv_fusion()) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     };
@@ -1603,8 +1626,8 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
             return 0;
         }
     }
-    // the kernel takes d_conv 4 and one thread per channel in blocks of 128
-    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
+    // the kernel takes d_conv 4 and one thread per channel in blocks of 128, any number of tokens
+    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || cat->ne[3] != 1 ||
         state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
         !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
         return 0;
@@ -1628,7 +1651,8 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
         return 0;
     }
     for (const ggml_tensor * src : { state, x, w }) {
-        if (ggml_cuda_tensors_overlap(silu, src) || (src != state && ggml_cuda_tensors_overlap(store, src))) {
+        if (ggml_cuda_tensors_overlap(silu, src) ||
+            (src != state && (ggml_cuda_tensors_overlap(store, src) || ggml_cuda_tensors_overlap(state, src)))) {
             return 0;
         }
     }

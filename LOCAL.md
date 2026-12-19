@@ -879,3 +879,186 @@ ROCm measurement on this box is **memory headroom as well as quiet** -- not just
 load average. The one clean pair before the kills read Qwen4 fused/off = 0.9595, i.e. the
 fused MMQ path 4% slower on one sample, which is directionally consistent with the earlier
 contaminated arm and is why `121d33544` stays undecided.
+
+## 2026-12-19: the conv-state fusion now covers prefill, and there is no op-support gap
+
+Both SSM conv-state matchers (`ggml_cuda_try_fuse_ssm_conv_state` and `..._conv_hist`) used to
+decline above `n_t > 32`, so a prefill fell back to CONCAT + CONT + the separate conv kernel.
+Vulkan's direct conv has no such limit, which is where its +4.4% Qwen3.6 prefill came from. The
+gate is gone and `ssm_conv_state_f32` now takes a runtime `chunk`: one block per chunk of tokens,
+grid `(n_s, nr/128, ceil(n_t/chunk))` instead of one long serial per-thread token loop, so a
+2048-token prefill is 8 blocks in z instead of 1.
+
+Two things the chunking had to respect:
+
+- The taps before a chunk come from `x` for every chunk but the first, so the chunks are
+  independent. Only `bidz == 0` stores, after it has read its window into registers, because the
+  store may alias the state the first chunk reads -- the original read-then-store order is what
+  made aliasing safe, and a later chunk storing would break it.
+- chunk >= d_conv - 1 = 4, otherwise chunks 1 and 2 would need window columns they may not read
+  while the first chunk stores them. Chunk 5 and 7 are still safe (start offsets are all >= 4)
+  and are exercised by `GGML_CUDA_SSM_CONV_CHUNK`, which exists as the test hook: at chunk=4 a
+  64-token prefill becomes 16 z-blocks, which drives the multi-chunk branch through the
+  existing CPU-reference tests.
+
+Verified on `build-rocm` (gfx1151), zero build warnings: `test-llama-archs -b ROCm0` 172/172,
+the four GDN archs (qwen3next, qwen35, qwen35moe, qwen4exp) at chunk 4/7/32/200, `--kv-unified`
+with two sequences (exercises the replay/hist matcher), and `test-backend-ops -o SSM_CONV`.
+NMSE vs CPU stays at 2e-7, the same as before the change: the tap order, the silu and the ring
+sequence are unchanged, only which block computes which token. Instrumentation confirmed the
+fusion fires at n_t=64 (it declined before) -- without that check the passing tests would prove
+nothing, since the old path also passes.
+
+What this does not establish: the speedup. The box has been under a 21-core ffmpeg transcode
+throughout, so no throughput number was taken. The hand estimate is 1.5-2% on Qwen3.6 prefill
+(about 134 MB of copy traffic removed per GDN layer per 2048-token ubatch), not Vulkan's 4.4%,
+because Vulkan's figure bundled a faster conv kernel that HIP already had.
+
+Also closed, cheaply: there is no silent CPU fallback behind the ROCm/Vulkan throughput gap.
+`test-backend-ops support --output csv` for both backends over all 26485 cases: FLASH_ATTN_EXT
+matches 36/36 at our shapes (hsk=hsv=128, q8_0 KV), and ROCm's `GATED_DELTA_NET` predicate
+(ggml-cuda.cu:4102) only requires matching strides, with no token-count limit. The remaining
+divergences are exotic weight types (tq2_0, nvfp4) and 4 GDN padding/permute flag combinations
+that our graphs do not build.
+
+`GGML_CUDA_DISABLE_SSM_CONV_FUSION` was added to both matchers for the same reason
+`GGML_CUDA_DISABLE_MMQ_FUSION` exists: the fused kernel replaces CONCAT, the store CONT, SSM_CONV
+and SILU at once, so a numeric difference is otherwise unattributable. It also made the exactness
+check possible: at a pinned seed (`-s 424242`), fused and unfused report the *same* NMSE against
+the CPU reference to every printed digit (2.30e-07 / 2.22e-07 / 1.82e-07 for qwen3next, qwen35moe,
+qwen4exp), including the multi-seq column. Identical at that magnitude means the fused path
+reproduces the unfused arithmetic, not merely that both are within tolerance.
+
+The conv state was the only prefill-relevant fusion HIP was declining. A grep for other numeric
+token guards in `fusion.cu` finds none, and a name-level diff against Vulkan (`ggml_vk_can_fuse_*`)
+is *not* evidence of a coverage gap: HIP implements the same things under matcher names it builds
+from op sequences instead of functions, e.g. `rms_norm_mul_rope`, `rms_norm_mul_rope_set_rows`,
+`rope_set_rows`, `rope_cpy` (fusion.cu:1136-1204) and the merged gate/up + GLU MoE fusion with
+`MUL_MAT_ID` (fusion.cu:49, :196, :249). Do not re-run that comparison as if it means something.
+
+An independent reviewer transcribed both algorithms (old per-token loop vs the chunked body) into a
+host program and compared them over 18,720 cases: S in {1,2}, C in {128,256}, n_t 1..260, chunk in
+{1,2,3,4,5,7,8,32,512}, both matcher strides, store aliased onto the state, with min/max probes on
+every x/state/store access. Bit-identical for every chunk >= 3 and zero out-of-range accesses; the
+only mismatches are chunk 1 and 2, i.e. exactly the invariant the clamp enforces. It also found two
+things worth keeping:
+
+- Both matchers excluded `store` from aliasing x but not the state buffer as a whole. They are the
+  same buffer with the same strides in practice (a matcher checks both), so this was already safe
+  for n_dst == n_conv, but n_dst < n_conv made the store shorter than the state and left the tail
+  unexcluded while a later chunk reads x. Both loops now also test the state tensor itself.
+- The disable hatch was a namespace-scope static read at process start, so an in-process setenv
+  would have compared the fused path against itself. It is now a function that reads per call, like
+  GGML_CUDA_DISABLE_MMQ_FUSION at fusion.cu:282.
+
+Test coverage caveat, so nobody over-reads a green run: with the default heuristic,
+`test-llama-archs` pushes n_ubatch=64 into chunks of 32, so the default path only exercises z=2 with
+the boundary at token 32 -- a multiple of 4. The non-multiple-of-4 boundaries and the many-chunk
+shapes come only from GGML_CUDA_SSM_CONV_CHUNK, which CI does not set.
+
+Two further defects in the measuring instrument itself, found while reviewing it after the conv
+change, and fixed in `~/bench36/paired.py`:
+
+- The verdict had no direction. A unanimous, significant result in the *other* direction printed
+  "no difference resolvable on this box today", so a real regression looked like silence. The
+  verdict is now a pure function (`verdict(names, ratios)`) returning ACCEPT / REJECT / below the
+  0.5% threshold / too few pairs, and `--selftest` asserts all five branches.
+- `run_arm` stripped only `GGML_CUDA_DISABLE_MMQ_FUSION` from the inherited environment. Had the
+  caller exported `GGML_CUDA_DISABLE_SSM_CONV_FUSION` or `GGML_CUDA_SSM_CONV_CHUNK` -- both of which
+  this session used -- the "on" arm would silently have been the "off" arm and the result would have
+  been a ratio of 1.0000 offered as evidence. Every `GGML_*`/`LLAMA_*` variable is now dropped from
+  the base environment and the ignored names are logged at the start of each run.
+
+Related and void: `rocm-fusion-ab2.py` checked the guard before every arm, so the on/off arms of one
+model could be minutes apart. It reported qwen38 `on 258.8 t/s` on a quiet box and `off 357.6 t/s`
+under 41% load -- the contended arm faster, which is incoherent. It was stopped and its numbers must
+not be used; the question is re-asked through paired.py, which runs the arms adjacent and alternates
+their order.
+
+Localising the ROCm-vs-Vulkan gap needs per-op numbers, and this ROCm install has **no profiler**
+(`rocmtoolkit-merged/bin` has hipcc, rocminfo, roc-obj but no rocprof*), so per-kernel attribution is
+not available. What is available: `~/bench36/opab.py`, which runs the same `test-backend-ops perf`
+case on ROCm0 and Vulkan0, alternates the order every repeat, and compares the ratio per case within
+each repeat rather than a mean of absolute times. `ratio = rocm_us / vk_us`, so above 1 means HIP
+loses; each row reports the per-repeat spread and whether every repeat agreed on the direction, and
+a zero Vulkan time is dropped rather than divided. `--selftest` covers parsing, ratio direction,
+single-repeat cases, disagreement, and the zero guard. Queued after the two model A/Bs: MUL_MAT q4_K,
+MUL_MAT_ID q4_K, FLASH_ATTN head 128 with q8_0 KV, RMS_NORM, SSM_CONV.
+
+## The paired harness has a noise floor, and on this box it is larger than the effects we chase
+
+Until now the "0.5% rule" was an assumption. A/A controls measure it: both arms run the *same*
+configuration, so every ratio is pure noise. Two controls on `MiniCPM5-1B-Q4_K_M`, eight pairs each:
+
+| arms | median \|ratio-1\| | worst | control verdict |
+|---|---:|---:|---|
+| ~2 s (`-p 4096`, one rep) | 2.40% | 10.70% | not usable |
+| ~14 s (`-p 16384 -r 3`) | 4.68% | 19.01% | not usable |
+
+The longer arms were **worse**, and the 1-minute load average *fell* from 16 to 9 during them. So the
+noise is not process startup and not the coarse load average: it is ambient drift on a timescale
+comparable to a single arm, injected by whatever else runs on this box (a `qmd embed` at 1100% and a
+LoRA `evaluate.py` in the runs above). Adjacent pairing assumes both arms of a pair see the same
+ambient load; when the drift period is as short as the arm itself, that assumption fails and the
+ratio carries the drift.
+
+Consequences, all of which change how results must be read:
+
+- **A 1-2% effect is not measurable here while the box has other tenants.** The fused-MMQ reading of
+  `qwen3.6 +2.6%` and the expected 1.5-2% for the conv-state fusion both sit inside the control
+  spread, so neither could have decided anything, however many pairs were queued.
+- `paired.py --certify PCT` now runs a short A/A control *first* and exits 5 unless identical arms
+  agree within PCT. A verdict without certification is void. Both queued model A/Bs pass
+  `--certify 0.5`, so the first window that cannot support a verdict is refused instead of used.
+- The two kernel changes therefore stand on evidence that does not depend on throughput: the fused
+  conv reproduces the unfused arithmetic to every printed digit at a pinned seed, an independent
+  transcription of both algorithms over 18,720 cases is bit-identical, and the change strictly
+  removes work (CONCAT/CONT plus a separate kernel pass). Their speed benefit is **unmeasured**, and
+  saying so is more useful than quoting a number the instrument cannot produce.
+- Robust localisation of the ROCm-vs-Vulkan gap has the same constraint, which is why `opab.py`
+  alternates *within* a case: a millisecond-scale op repeated densely is far better matched to this
+  box's drift than a ten-second model arm.
+
+### The guard called a healthy GPU wedged, and a void run survived its parent's kill
+
+At 22:38 `gpu_guard.sh` printed "WEDGED -- 1 task stuck in D state; only a reboot clears it" while
+no task was in D, the kernel log had no amdgpu error this boot, and the router answered a completion
+in **2.4 s**. Loading a 24 GiB model with little GTT left parks the process in amdgpu's allocator for
+several seconds and then proceeds, so a D-state that survives a 5 s resample is *not* by itself a
+stall. The 2026-12-18 lockup carried a second, independent signature: `task ... blocked for more than
+N seconds` plus `amdgpu_gem_va_update_vm ... -12` in the kernel log. The guard now demands that
+signature before it says WEDGED and asks for a reboot; with only a D-state it returns **10**
+("transient, retry") and every waiter keeps waiting. A false reboot request is the expensive failure
+here: it is advice to restart the machine serving production.
+
+Also: killing the chain shell did not kill the measurement it had just launched. `chain-ssmconv.sh`
+started `paired.py` at 22:38:10 and was killed at 22:38:14; the python orphan kept loading 24 GiB
+models and writing to the log, running the *uncertified* eight-pair design whose first two ratios
+were 1.062 and 0.875. Stopped by pid. Any future chain kill must take the process group, or check for
+`paired.py`/`llama-bench` children afterwards.
+
+### Fused MMQ on RDNA3: opt-in, not default
+
+`121d33544` enabled the fused gate/up MMQ on RDNA3 because the WMMA256 fragment does pair rows
+`r` and `r + 8` in one thread, which is what the fused write-back needs. The correctness side held
+(`MUL_MAT_FUSION` passing, then the arch suite). The *win* never did: one clean pair read +2.6% on a
+MoE model, a second read -14.6% on Qwen4 while contention started a second into the arm, and a third
+had the contended arm faster than the quiet one (incoherent, void). The A/A noise floor measured on
+this box is median 2.4%, so both readings sit inside the instrument's own error.
+
+Leaving it on by default would pay an unproven cost in the serving path on the strength of a number
+the harness cannot produce. It is now behind `GGML_CUDA_ENABLE_MMQ_FUSION`:
+
+| | RDNA3 default | `GGML_CUDA_ENABLE_MMQ_FUSION=1` |
+|---|---:|---:|
+| arch suite (172) | all pass | all pass |
+| `MUL_MAT_FUSION`, fused launches | 0 | 23 |
+
+NVIDIA keeps upstream behaviour (`turing_mma_available`), so this only changes the AMD branch this
+branch added. `GGML_CUDA_DISABLE_MMQ_FUSION` still force-disables everywhere. When a quiet window can
+certify a verdict, either promote it back to default or delete the branch.
+
+Check the engagement count, not the pass/fail line: the unfused path passes the same tests, so a
+passing suite proves nothing about whether the fusion ran. `GGML_CUDA_LOG_MMQ_FUSION=1` prints one
+line per fused launch — 23 in the op test, 0 in the arch suite either way (the synthetic arch models
+never reach the tile-efficiency gate).
