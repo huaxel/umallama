@@ -819,3 +819,18 @@ Rebuilding the HIP attention objects outside the original shell needs both
 `ROCM_PATH=/nix/store/zyd989z80fjq8hb33mwkc9dq73d0v70n-rocmtoolkit-merged` and
 `LIBRARY_PATH=<clr-7.2.4>/lib`; without `ROCM_PATH` hipClang cannot find its device
 libraries or HIP runtime.
+
+### ROCm: fused gate/up MMQ enabled on RDNA3 WMMA256 (2026-12-19)
+
+The CUDA/HIP fused gate/up+GLU MMQ path was gated NVIDIA-only
+(`ggml_cuda_mul_mat_q_fusion_matches` returned `turing_mma_available` and
+`fusion_available` was `TURING_MMA_AVAILABLE`). RDNA3 WMMA256 16x16 C fragments
+pair rows r and r+8 in one thread (get_i(l) = 2*l + tid/16), matching the fused
+loader and write-back; RDNA4 WMMA128 pairs r/r+4 and MFMA groups differently, so
+only RDNA3 is enabled. `GGML_CUDA_DISABLE_MMQ_FUSION=1` disables it.
+
+Verified on ROCm0: MUL_MAT_FUSION 1961/1961 (temp probe: fused call hit 18
+times), full test-llama-archs 172/172 both default and --kv-unified. Served MoE
+models use merged ffn_gate_up_exps so this only accelerates dense and shared-
+expert FFNs (512 wide, eligible). Prefill A/B queued in ~/bench36/rocm-fusion-ab.py;
+revert 121d33544 if it loses.
