@@ -1183,6 +1183,44 @@ static int32_t get_logits_mixed(
     return 0;
 }
 
+// two sequences in one ubatch: every slice reads only its own cells through the K/V row lists
+static int32_t get_logits_two_seqs(llama_context * lctx, const std::vector<llama_token> & tokens, std::vector<float> & ret) {
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(lctx)));
+    const uint32_t n_half  = tokens.size()/2;
+    if (n_half == 0) {
+        return 1;
+    }
+
+    llama_memory_clear(llama_get_memory(lctx), true);
+    llama_batch_ext_ptr batch(llama_batch_ext_init(lctx));
+
+    ret.clear();
+    for (int32_t s = 0; s < 2; ++s) {
+        for (uint32_t i = 0; i < n_half; ++i) {
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), s, tokens[(size_t) s*n_half + i]);
+            if (idx < 0) {
+                return 1;
+            }
+            const llama_pos pos[4] = { (llama_pos) i, (llama_pos) i, (llama_pos) i, 0 };
+            llama_batch_ext_set_pos(batch.get(), idx, pos);
+            llama_batch_ext_set_output_logits(batch.get(), idx, true);
+        }
+    }
+    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+        return 1;
+    }
+
+    for (int32_t s = 0; s < 2; ++s) {
+        const float * logits = llama_get_logits_ith(lctx, (int32_t) ((size_t) s*n_half + n_half - 1));
+        if (logits == nullptr) {
+            return 1;
+        }
+        ret.insert(ret.end(), logits, logits + n_vocab);
+    }
+    llama_memory_clear(llama_get_memory(lctx), true);
+    return 0;
+}
+
 static bool check_causal_attn_toggle(
         llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
@@ -1623,7 +1661,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
     size_t n_tests = 0;
     size_t n_failed = 0;
     common_log_flush(common_log_main());
-    LOG(template_header.c_str(), "Model arch.", "Device", "Config", "NMSE vs. CPU", "Roundtrip", "Mixed batch");
+    LOG(template_header.c_str(), "Model arch.", "Device", "Config", "NMSE vs. CPU", "Roundtrip", "Mixed/multi-seq");
     LOG("|");
     for (size_t i = 0; i < max_arch_name_length; i++) {
         LOG("-");
@@ -1713,13 +1751,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             }
                             std::vector<float> logits_mixed;
                             std::vector<float> logits_chunks;
+                            double nmse_consistency = -1.0;
                             if (llama_arch_supports_mixed_batch(arch)) {
                                 if (get_logits_mixed(model_and_ctx_dev.first.get(), lctx_dev, tokens, embd_mixed, false, logits_chunks) != 0 ||
                                     get_logits_mixed(model_and_ctx_dev.first.get(), lctx_dev, tokens, embd_mixed, true,  logits_mixed)  != 0) {
                                     throw std::runtime_error("failed to decode mixed batch");
                                 }
                                 const double nmse_mixed = nmse(logits_chunks, logits_mixed);
-                                snprintf(mixed_str, sizeof(mixed_str), "(%.2e)", nmse_mixed);
+                                nmse_consistency = nmse_mixed;
                                 status_mixed = "\033[1;32mOK\033[0m";
                                 if (nmse_mixed > 1e-4) {
                                     test_ok = false;
@@ -1734,6 +1773,29 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     test_ok = false;
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }
+                            }
+                            // two sequences in one ubatch: the shape multi-slot serving decodes
+                            if (g_kv_unified) {
+                                const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model_and_ctx_dev.first.get()));
+                                const uint32_t n_half  = tokens.size()/2;
+
+                                std::vector<float> logits_ms_dev;
+                                std::vector<float> logits_ms_cpu;
+                                if (get_logits_two_seqs(lctx_dev, tokens, logits_ms_dev) != 0 ||
+                                    get_logits_two_seqs(model_and_ctx_cpu.second.get(), tokens, logits_ms_cpu) != 0) {
+                                    throw std::runtime_error("failed to decode two sequences");
+                                }
+                                const double nmse_ms = nmse(logits_ms_cpu, logits_ms_dev);
+                                nmse_consistency = std::max(nmse_consistency, nmse_ms);
+                                status_mixed = "\033[1;32mOK\033[0m";
+                                if (nmse_ms > 1e-4) {
+                                    test_ok = false;
+                                    status_mixed = "\033[1;31mFAIL\033[0m (multi-seq)";
+                                }
+
+                            }
+                            if (nmse_consistency >= 0.0) {
+                                snprintf(mixed_str, sizeof(mixed_str), "(%.2e)", nmse_consistency);
                             }
                         }
 

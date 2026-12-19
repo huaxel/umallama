@@ -708,3 +708,13 @@ Evidence, all with `--kv-unified`:
 
 ROCm's Qwen NMSE moves from ~2e-07 to ~4e-07 to 1e-06 with two sequences sharing a
 cache, which is the expected cost of the compact mask, not an error.
+
+The `--kv-unified` mode also decodes two sequences in one ubatch (positions restart
+per sequence), the shape multi-slot serving uses, and compares both rows against the
+dense CPU decode. That is the only end-to-end coverage of the multi-slice row lists;
+the op tests cover the same shape at the kernel level. A stricter "prefix alone equals
+the joint batch" assertion was tried and dropped: `plamo2` is a Mamba hybrid whose
+batched recurrent state legitimately differs, while device and CPU agree.
+
+With two sequences in one ubatch: CPU 163/163, ROCm 172/172, Vulkan 17/17 (Qwen
+families, t5, inkling2, bert). Default runs are unchanged (CPU 163, ROCm 449).
