@@ -843,3 +843,11 @@ fused launch. Measured on ROCm0: `512 rows, 2048 columns` and `512 rows, 4096 co
 fuse (and match the CPU reference), `512 rows, 512 columns` does not, and a wide dense
 FFN (`4096 rows, 2048 columns`) does. So on a prompt of a few hundred tokens the
 shared expert keeps the unfused path; from about a thousand tokens up it fuses.
+
+The A/B decision rule was fixed before the numbers arrived: keep `121d33544` only if
+Qwen3.6 does not regress and at least one model gains beyond the noise. Qwen3.8-27B is
+the case it should win, since it is dense (`n_embd` 5120, `n_ff` 17408, and 17408 is a
+whole number of 128-row tiles, so every FFN layer has hundreds of fused tiles); the
+served MoE models only fuse their 512-row shared expert, which is a small share of the
+pass. A flat or negative result on all three reverts the commit rather than leaving an
+unmeasured change in the tree.
