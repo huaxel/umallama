@@ -125,6 +125,21 @@ is serving.
   `build-*/CMakeCache.txt`. A ROCm build additionally needs
   `LIBRARY_PATH=<clr>/lib` or the link fails with `-lamdhip64` missing, which is
   not a compile error.
+- **The C++ build takes its Vulkan and OpenSSL headers from the environment, not
+  from the cache.** The `cpp-httplib` target links the old-style
+  `${OPENSSL_SSL_LIBRARY}` with only its own `-I`, and `ggml-vulkan` inherits
+  nothing, so a bare `ninja -C build-vulkan` that has to *recompile* those files
+  fails with `openssl/err.h` or `vulkan/vulkan_core.h` not found. Incremental
+  builds hid this for days because the files touched were elsewhere. Supply:
+
+  ```sh
+  VK=$(ls -d /nix/store/*vulkan-headers-1.4.363.0/include | head -1)
+  CPLUS_INCLUDE_PATH="$VK:<openssl-3.5.9-dev>/include" \
+  LIBRARY_PATH=<openssl-3.5.9>/lib ninja -C build-vulkan llama-bench
+  ```
+
+  A reconfigure (`Re-running CMake...`) triggers exactly that, so treat any
+  build-dir touch as needing these.
 - **The router allows one model load at a time and the unload is asynchronous.**
   `POST /models/load` right after `POST /models/unload` returns
   `500 model limit reached, try again later` while the old process is still
