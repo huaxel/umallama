@@ -516,6 +516,15 @@ counts** — the machine, not the flag. That is now the third time this shape ha
 cost a run; on 2026-12-19 it wasted a Qwen3.6 shortlist comparison (production
 served 1267 requests in ten minutes while the test server ran at 3.1 tok/s).
 
+The guard now checks the machine as well as the device (exit 9, `MAX_CPU_BUSY_PCT`,
+default 15): on 2026-12-19 a *free* GPU (0 GiB GTT) still produced 31 tok/s instead
+of 60 because another agent's linters held five cores. The device being idle says
+nothing about whether a timing means anything. Two other changes from that day:
+the traffic check now runs *before* the resident-model check, because exit 4 masked
+live traffic behind it, and a resident model that belongs to the router is evicted
+through `POST /models/unload` (reversible, it reloads on demand) rather than
+treated as a blocker.
+
 ## Qwen4 draft shortlist: +13% decode at the shipped 131K preset (2026-12-19)
 
 Qwen4-35B-A3B runs `spec-type = draft-mtp` but had no `--spec-draft-shortlist`, so
