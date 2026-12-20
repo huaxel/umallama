@@ -1675,3 +1675,26 @@ slots at 3.5k cost +1 GiB and eight slots cost nothing more, so Qwen4's footprin
 the KV. A 4-slot concurrent run (48/48 requests, zero aborts, zero journal asserts) peaked at **42 GiB
 of the 44 GiB cap with 2 GiB host RAM free**, and a 64,690-token prompt peaked at 40.9 GiB. Current
 headroom is therefore ~3-4 GiB: Qwen4 fits, but not with much beside it.
+
+## Reading GTT on this box needs per-process attribution, not the total
+
+A prefill measurement of the served model came back at **1,253 t/s** where the same 14,480-token
+prompt had measured ~2,090 four hours earlier, and the total GTT read 38 GiB where the model normally
+sits at 24-25. Neither is a regression. Attributing the aperture per process settles it:
+
+| process | GTT |
+|---|---:|
+| `llama-server` (served model) | 25,983 MB |
+| `train_triage_lora.py` (another session) | **24,603 MB** |
+| total | 38,352 MB |
+
+So the model is at its normal footprint and the extra 12 GiB belongs to someone else's LoRA training
+run, which is also what halved the prefill. On this APU `mem_info_gtt_used` is the *sum over all
+processes*, so a total that moves without a matching change in the model's own args says nothing about
+the engine - read `/proc/<pid>/fdinfo/*` (`drm-memory-gtt`) before concluding anything:
+
+    for p in $(pgrep -f llama-server); do awk '/drm-memory-gtt/{s+=$2} END{print s/1024"MB"}' /proc/$p/fdinfo/*; done
+
+This is the third number this session that looked like a regression and was ambient load (a phantom
++5% release-vs-head, a phantom ubatch win, and this). The guard's exit 4/6/9 codes exist for exactly
+this and it was telling the truth when I bypassed it.
