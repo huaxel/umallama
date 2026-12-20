@@ -1613,3 +1613,31 @@ Method note, since three sweeps tonight have been wasted this way: `llama-bench`
 the test name in column 10 and t/s in column 11, and its row begins with the model name - so
 `grep '^pp'` silently matches nothing and `grep -E '\| (pp|tg)'` fails too, because the cell is padded
 with many spaces. Capture the whole table and parse the fields.
+
+## Qwen4 prefix caching works and is exact (verified 2026-12-20)
+
+Agent traffic shares a long prefix between turns, and Qwen4 is the model where that could silently
+break: the QSA indexer keeps *pooled* state alongside the KV, so a checkpoint that restores cells but
+not the pooled keys would give wrong attention rather than an error. Neither property had been tested
+on this model.
+
+Qwen4, 9,138-token shared prefix, `--ctx-checkpoints 64 --cache-reuse 256`, q8_0 KV, unified cache:
+
+| request | tokens evaluated | prefill |
+|---|---:|---:|
+| turn 1, cold | 9,138 | 2,088.5 tok/s |
+| turn 2, same prefix + one line | **15** | - |
+| turn 3, identical repeat | **4** | - |
+
+And the restore is exact, not merely fast: the same prompt answered from the restored checkpoint
+(4 tokens evaluated) produced **byte-identical** greedy output to a full 9,150-token re-evaluation.
+Qwen3.6 behaves the same (9,138 -> 15 -> 4).
+
+So a 9k-token agent turn that shares context costs ~2 ms of prefill instead of ~4.4 s, and the state
+restore does not perturb the answer. That also means the prefill figures in this file describe *cold*
+prompts - the worst case - and a real multi-turn session pays far less than they imply.
+
+One method note: the first attempt at this ran with the served model still resident, so Qwen4 could
+not load and the harness reported "did not come up". That is the third time this session that not
+unloading first cost a run; the guard exists for exactly this and had it been consulted it would have
+returned 4.
