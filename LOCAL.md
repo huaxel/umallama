@@ -1304,3 +1304,44 @@ measurement - the controlled figure is the table.
 
 Rollback: `sudo cp /etc/halo-box/models.ini.before-q4-ubatch /etc/halo-box/models.ini &&
 sudo systemctl restart halo-box`.
+
+### Preset audit after the ubatch fix (2026-12-20)
+
+Follow-up checks on the same file, each measured rather than assumed:
+
+- **`batch-size` 2048 vs 4096 on Qwen3.6** (`pp8192`, ub held at 2048, arms alternating):
+  2768 vs 2731 t/s. 1.4%, inside the 2.1% floor, and the two positions disagreed on
+  magnitude, so the shipped 2048 stays. Not every difference is a defect.
+- **`swa-full`**, the one key Qwen3.6 carries and Qwen4 does not, is a no-op here:
+  `qwen4exp` has no sliding-window layers (`n_swa`/sliding never referenced), so there is
+  nothing to align.
+- **Shipped `ub=2048` validated at depth**: `pp32768` on Qwen4 gave 1840.9 t/s at
+  **29.7 GiB peak GTT of the 44 GiB cap**, so the larger ubatch does not eat the headroom
+  the 131 k context needs.
+
+### The MoE is at 2.1x its own roof, and that is a kernel problem
+
+An aggregate "140 GB/s" for the MoE bucket hides what the per-call numbers say. Taking the
+per-call lines from the `ub=2048` run and dividing by the GGUF weights each call must read:
+
+| op | FLOP/call | weights/call | measured | compute bound | BW bound |
+|---|---:|---:|---:|---:|---:|
+| gate+up `q4_K` (PAIR_SWIGLU) | 68.7 GFLOP | 302 MB | 3.07 ms | 1.34 ms | 1.44 ms |
+| down `q5_K` | 34.4 GFLOP | 184 MB | 2.06 ms | 0.67 ms | 0.88 ms |
+
+At 64 tokens per expert the op sits on the ridge point (OI ~200 FLOP/B against a 244
+ridge), so neither bound alone explains it: the kernel is at **45% of the better of its two
+bounds**, and both predict about the same time, which is the signature of a dequant/MMA
+overlap problem rather than a bandwidth or a tiling one. There is no flag for it. Note that
+per token this is flat across ubatch (37 us/token at ub1024, 36 at ub2048), which is why
+raising ub past 2048 stopped helping: the weight saving is exactly offset by the token-side
+work.
+
+### Qwen4 runs must not start beside a resident model
+
+`pp32768` on Qwen4 was OOM-killed (exit 137) with 25.5 GiB GTT used, because the served
+`Qwen3.6` was resident holding 24.1 GiB and Qwen4 needs ~35 GB. `gpu_guard.sh` returns 4 in
+exactly that state and I ran past it. The rule is not "the model fits in 44 GiB", it is
+"the model fits in 44 GiB **minus whatever is resident**": unload through the router, wait
+until `/models` reports none loaded, and only then start. Peak for a Qwen4 32 k prefill is
+29.7 GiB, so it fits alone and does not fit alongside another 24 GiB model.
