@@ -1936,3 +1936,33 @@ or dies depending on what else is resident, which is exactly the todo's "sometim
 bench plus a resident 24.7 GiB production model is the 47-49 GiB it recorded. The rule is the one
 `gpu_guard` already enforces: never benchmark beside a resident model, and leave ~35 GiB of
 `MemAvailable` for a 127K run.
+
+### Muse Glimmer 1.5 30B measured on this box (2026-12-20, `1c49bb660`, Vulkan)
+
+First competitor in the same class that is actually benchmarked rather than estimated. Weights:
+`meta-models/Muse-Glimmer-1.5-30B-GGUF` `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, 14.60 GiB, 27.85B
+params, dense (52 layers, `muse-glimmer` arch, already in this tree), plus the official
+`dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` drafter at 1.88 GB. Text-only; no mmproj needed.
+
+- `llama-bench`: pp2048 **328.8 ± 9.1**, tg32 **11.23 ± 0.94**. Server steady state (8k ctx, greedy,
+  200-token replies): **13.7** mean, 13.5-13.8 across six prompts.
+- **Both axes are at a ceiling, so there is no engine work here.** Decode reads 15.68 GB/token, so
+  the 210 GB/s roof is 13.4 t/s and 13.7 measures ~100% of it - the same place the other dense models
+  land (Qwen3.8-27B 100%, Nanbeige 100%). Prefill is 55.7 GFLOP/token at 328.8 t/s = 18.3 TFLOPS,
+  against the measured q4_K dense ceiling of 21.3 op-level - also at the wall.
+- **The spec drafter is the whole story: 13.7 -> 30.9 (dflash) / 32.2 (dflash2) mean, 2.26-2.35x**,
+  best on structured output (JSON 13.8 -> 39.9, SQL 13.6 -> 37.7, +176%) and weakest on prose
+  (13.5 -> 22.4, +66%). Acceptance 0.50, mean 2.51 tokens/step.
+- `dflash` and `dflash2` logged **identical** acceptance on every prompt (same accepted/generated
+  counts), so they run the same mechanism; the 4% between them is arm ordering, not algorithm. Do not
+  claim dflash2 is faster on this evidence.
+- Output is **byte-identical** to greedy without speculation (same sha256, same 810 chars), so the
+  gain is lossless - unlike the MTP shortlist, which shifts text after 40-80 words through verify
+  batch shapes.
+- Comparison with the six-model table: Glimmer 30B dense at 13.7 raw / 32.2 with drafter still sits
+  below Qwen3.6 (64.7 raw, ~85 with MTP) and Qwen4 (54.2 raw, ~85 with MTP, 80.7 through the router),
+  because those are 3B-active MoEs. It is however ~2.8x the raw decode of the other dense models at
+  a smaller footprint. Not added to `models.ini`; it is not a serving candidate on this box unless a
+  dense-quality workload justifies 13.7 raw.
+- Harness: `~/bench36/glimmer-spec.py` (fresh server per arm, greedy, reads the server's own
+  `predicted_per_second`), `~/bench36/glimmer-parity.py` (greedy-vs-spec byte comparison).
