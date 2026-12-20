@@ -1966,3 +1966,31 @@ params, dense (52 layers, `muse-glimmer` arch, already in this tree), plus the o
   dense-quality workload justifies 13.7 raw.
 - Harness: `~/bench36/glimmer-spec.py` (fresh server per arm, greedy, reads the server's own
   `predicted_per_second`), `~/bench36/glimmer-parity.py` (greedy-vs-spec byte comparison).
+
+### Installed `5c08571a3` (2026-12-20 20:05) and Muse Glimmer added to the preset
+
+- **Release `5c08571a3311-slim-20261220-175707` is production.** It is `1c49bb660`
+  plus the corrected indexer default (scalar), i.e. the state after the revert above
+  was itself re-measured and overturned. Verified before install: `LIGHTNING_INDEXER`
+  eval 296/296, `TOP_K` 535/535, 23 `bin/` entries, and every library **byte-identical
+  to my build after the packager's own `patchelf --set-rpath '$ORIGIN'`** — the check
+  that proves the packaged backend is the one that produced the 32,832-pool table.
+- **The artifact's `system_fingerprint` is `1c49bb660`, not `5c08571a3`.** `BUILD_COMMIT`
+  is baked at configure time, so the string is stale by design. Do not use it to judge
+  whether a release carries a given commit; compare the library bytes through the
+  packaging transform instead.
+- **`just nixos-switch` exited 4 again** on this headless box (`user activation for sddm
+  failed`, no `/run/user/175/bus`) while the switch landed. Judge it by
+  `readlink -f /run/current-system` and the unit's `ExecStart`.
+- **Muse Glimmer 1.5 30B is now a preset entry** (`Muse-Glimmer-1.5-30B`) with Meta's
+  official DFlash drafter on `model-draft`, `spec-type = draft-dflash`, `c = 32768`,
+  `ubatch-size = 2048`. Through the router it loaded, engaged the drafter
+  (`draft-dflash2`, `n_max=3`, acceptance 0.537, 2.59 tokens/step) and decoded at
+  **26.96 tok/s** against 13.7 raw, on **20.4 GiB GTT**. That is below the 32.2
+  standalone figure because that was steady state with a warm server.
+- **Glimmer is a reasoner.** Two requests returned `content: ""` with all 256-700 tokens
+  in `reasoning_content`; at `max_tokens: 700` it finished at 67 tokens and produced
+  `hello world`. Give it a generous `max_tokens`, or judge it the same way as Qwen3.6 —
+  by `usage.completion_tokens` and `finish_reason`, never by non-empty `content`.
+- It needs ~17.8 GB GTT and the router allows one loaded model, so switching to it means
+  unloading the resident model first (and waiting for `/models` to report none loaded).
