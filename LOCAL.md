@@ -2244,3 +2244,57 @@ Two things to carry forward:
 Left open by the same census: `m=2048 k=4096` (40 calls, 60.1 ms, 25.6 TF) is still 20% off the
 31.8 TF that the k=2048 shapes reach. That is a BK=128 pipeline (`dq8_cfgs` only carries BK=64),
 so it is new tiling, not a gate.
+
+### bf16 weights: the tensor list was wrong, and the win is 0.8% not 2.6% (2026-12-20)
+
+Two corrections to earlier notes, both mine.
+
+**There are 24 bf16 tensors.** An earlier entry claimed the Qwen4 GGUF has "zero BF16"; parsing it properly
+gives 24, and they are the ones that matter: `blk.*.indexer.{k,q}_proj.weight` (11 layers each) and
+`blk.1.ple_{key,value}.weight`. `ffn_*` are q4_K/q5_K/q6_K, `attn_*`/`hc_*`/`ssm_*` are q8_0.
+
+**The 100.96 ms reading was the cold first block, again.** `MUL_MAT bf16 m=128` costs 10.1 ms in block 1 and
+0.32 ms once the weights are resident. In the warm ledger block the whole bf16 group is 24.2 ms of 1020.6 ms
+(2.4%), not 115 ms. This is the second time a first-block number was read as steady state; the fix is to
+index blocks and use one where `k(...,34816,...)` shows the depth you asked for.
+
+**What the paths do.** On gfx11/RADV (`bf16: 0` from the device) a bf16 weight runs `matmul_bf16_fp32`
+(f32 accumulate) while an f16 weight runs the `f16acc` pipeline. Measured at Qwen4's own shapes, 8 threads
+of the same op: m=128 3.3 TF, m=512 6.3 TF, m=2048 6.6 TF, m=8192 5.6 TF, against 10.5 TF for f16 at m=8192
+and 20.8 TF for dense q4_K at m=512.
+
+**Ported `LLAMA_BF16_TO_F16` from halo-box**, keeping the property that makes it safe: every value is checked
+before it is written, and a tensor with any value f16 cannot hold exactly stays bf16. 67,618 of 35.4M values
+(0.19%) sit below 2^-14 and round into f16 subnormals (absolute error <= 3e-8); no tensor overflows, so all
+24 convert.
+
+**Measured: 0.8%, not the 2.6% the block totals show.** Same binary, arms interleaved and order reversed,
+32K depth, medians over all blocks:
+
+| op | bf16 | f16 | delta |
+|---|---:|---:|---:|
+| m=8192 (PLE key) | 11.7 | 6.4 | -5.3 |
+| m=512 (indexer q_proj) | 6.7 | 6.1 | -0.6 |
+| m=128 (indexer k_proj) | 3.2 | 2.2 | -1.0 |
+| m=2048 (PLE value) | 2.8 | 1.5 | -1.3 |
+
+That is -8.2 ms of a 1020.6 ms chunk. The block totals moved -26.8 ms, and the difference is **drift, not the
+change**: untouched ops moved with it (q5_K down -7.7, q4_K pair-SwigLU -2.9, q8_0 m=12288 -1.4). The method
+that catches this is to diff every op and treat the ones that cannot have changed as a control; here they say
+the two arms differed by ~1.8% overall.
+
+**It costs 0.75% perplexity**, deterministically: 3.2564 (f16) against 3.2320 (bf16) at c=4096, two chunks.
+The weights are not the cause - the values agree to 3e-8 on 99.81% of entries and exactly on the rest - so the
+delta tracks the switch from f32 to f16 accumulation that the pipeline table shows.
+
+So it ships **opt-in** (`LLAMA_BF16_TO_F16=1`), not as a default: 0.8% of prefill for 0.75% of perplexity is a
+wash, and the model you serve has no bf16 tensors at all, so the setting would only ever apply to Qwen4.
+
+### Where the roofline says the remaining time is (updated)
+
+With bf16 accounted, the biggest single gap is the **MoE**, not attention. The expert weights are 19.0 GB per
+chunk (gate 5.59 + up 5.59 + down 7.85), so at 210 GB/s the floor is 90 ms; the ledger charges 209 ms, i.e.
+**91 GB/s, 43% of the box**. Per-expert the routed GEMM also runs at 11.5 TF (q4_K pair-SwigLU) and 17.6 TF
+(down) against **20.8 TF for a dense q4_K matmul at the same m=512, k=2048**, so both axes are at about a
+quarter to a half. Op cases for the real routing shape (256 experts, top-8, 2048 tokens) are now in the suite
+so this is measurable without loading a model.

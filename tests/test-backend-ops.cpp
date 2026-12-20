@@ -15838,6 +15838,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (const int64_t n : {512, 2048}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 256, false, 768, n, 2048));
     }
+    // Qwen4-35B-A3B MoE routing as it runs at prefill: 256 experts, top-8, ~64 rows per expert at 2048 tokens
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
     // CUDA few-row MMQ for NVFP4 (also in the loop above): 8-bit src1 (by default and with GGML_PREC_Q8) from 7 tokens (DGX Spark: 9),
     // 4-bit src1 only with GGML_PREC_Q4, from 6 tokens (DGX Spark: 8), K = 8 units and not a multiple of 256
     for (int64_t n : {7, 8, 9, 21, 24}) {
@@ -18663,6 +18666,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t bs : {512, 2048}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 256, false, 768, bs, 2048));
     }
+
+    // Qwen4-35B-A3B MoE routing as it actually runs at prefill: 256 experts, top-8, so 2048 tokens give
+    // ~64 rows per expert. All-touched cases above spread the rows evenly over every expert instead, which
+    // is a different balance of weight streaming to routing. [2048 -> 512] is gate/up, [512 -> 2048] is down.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
 
     // Qwen4-35B-A3B GEMM shapes at the token counts the graph actually runs, dense so the
     // ceiling is the MMA path itself rather than routing. qkv_gate [12288 x 2048], down
