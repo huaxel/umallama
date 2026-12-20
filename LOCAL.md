@@ -1641,3 +1641,37 @@ One method note: the first attempt at this ran with the served model still resid
 not load and the harness reported "did not come up". That is the third time this session that not
 unloading first cost a run; the guard exists for exactly this and had it been consulted it would have
 returned 4.
+
+## Qwen4 at depth: the QSA machinery is 24% of a chunk, and half of that is indexer + top-k
+
+Qwen4 prefill falls from 2,088 t/s at 9k to **1,150 t/s** at 64,690 tokens. Per-chunk profiling
+(`GGML_VK_PERF_LOGGER`, `-p 65536 -ub 2048`, 22 chunks captured) shows why, and it corrects an
+earlier claim of mine: I had the indexer at "3.4 ms and top-k at 1.3 ms per chunk, so they are not
+the cost". That was measured shallow. Both scale with the pooled-block count, so at depth:
+
+| ctx | FLASH_ATTN | LIGHTNING_INDEXER | TOP_K | chunk total |
+|---:|---:|---:|---:|---:|
+| 2k | 37 ms | 0 | 0 | 1,484 ms |
+| 6k | 160 | 17 | 3 | 1,523 |
+| 12k | 171 | 66 | 7 | 1,875 |
+| 20k | 185 | 57 | 31 | 1,712 |
+| 30k | 210 | 35 | 27 | 1,294 |
+| 45k | **222** | **95** | **66** | 1,594 |
+
+So at 45k a 2048-token chunk spends **383 ms (24%)** in QSA: 222 selection attention, 95 indexer,
+66 top-k. The attention part is the item I have twice failed to port; the other **161 ms (10%) is
+indexer plus top-k**, which scales with the pooled-block count (`TOP_K K=512 (11328,2048,1,1)` at 45k)
+and is a *different* target: it is a scoring pass and a per-token top-k over 11,328 candidates, not a
+flash-attention kernel.
+
+Two other numbers worth keeping: `FLASH_ATTN` jumps 37 -> 160 ms between chunk 0 and chunk 2, which is
+the dense-shortcut boundary, then grows only 160 -> 222 across 6k..45k - so the selection list is
+effectively a fixed 4,352-key cost as designed, and the earlier "2.26x per key" figure stands as the
+price of the gather. And the first two chunks are unusable for comparison (warm-up), the same
+cold-chunk trap as before; the curve above is read from chunk 2 onward.
+
+Memory, measured on the same model: after load 34.1 GiB, after one request **39.0**, then flat - four
+slots at 3.5k cost +1 GiB and eight slots cost nothing more, so Qwen4's footprint is its weights, not
+the KV. A 4-slot concurrent run (48/48 requests, zero aborts, zero journal asserts) peaked at **42 GiB
+of the 44 GiB cap with 2 GiB host RAM free**, and a 64,690-token prompt peaked at 40.9 GiB. Current
+headroom is therefore ~3-4 GiB: Qwen4 fits, but not with much beside it.
