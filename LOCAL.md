@@ -2127,3 +2127,85 @@ spend one throwaway warm-up run before the first arm, then ABAB.
 Everything except attention is at a roof. Attention's depth growth is *not* gather locality:
 the op reads ~4.4 MB per call in 26.8 ms at 131K (~164 MB/s), so it is nowhere near memory
 bound; the growth is two tokens' selections becoming disjoint, which increases live key tiles.
+
+## The roofline for Qwen4 at depth, and what must be true to reach it (2026-12-20)
+
+The table above is per-op and correct, but it invites a wrong conclusion: "everything except
+attention is at a roof, so only attention is left". That is true of each op *for the bytes it
+moves* and false for the chunk as a whole. Built from the Qwen4 GGUF geometry plus the clean
+`q4d32` block 18 (1020.6 ms / 2048 tokens = 2007 tok/s at d32768), the partition is:
+
+| group | ms | % of chunk | ceiling used | roof ms | gap ms |
+|---|---:|---:|---|---:|---:|
+| dense GEMM (all, incl. bf16/f32) | 252.6 | 24.8 | 31.8 TF (measured: `q8_0 m=12288` in this same chunk) | 189 | **64** |
+| selection attention | 182.2 | 17.9 | 36.7 TF (our dense FA, measured) | 39.8 | **142** |
+| elementwise (35 op lines) | 137.7 | 13.5 | ~210 GB/s | ~120 | ~18 |
+| HC chain (up/post/down_inject) | 135.6 | 13.3 | ~210 GB/s | ~50 | **86** |
+| MoE gate+up (45 calls) | 129.5 | 12.7 | 31.8 TF / 210 GB/s | 80 | **50** |
+| MoE down (39 calls) | 79.6 | 7.8 | 31.8 TF | 50 | **30** |
+| GDN (core + conv) | 62.1 | 6.1 | 12.8 TF VALU / 210 GB/s | 34 | 28 |
+| lightning indexer | 41.3 | 4.1 | not modelled | 41 | 0 |
+
+So the floor on the kernels *we already have* is about **620 ms (approx 3300 tok/s)**, not the
+456 ms of the naively-summed per-op roofs and nowhere near the 652 ms hardware-spec figure. The
+difference between 620 and 1020 ms is five gaps, and only one of them is attention.
+
+### Correction 1: the MoE is not at its roof
+
+`MoE gate+up q4_K 68.9, ceiling` was measured on the 23 `q4_K` calls only. The bucket is 45
+calls across three quant types: 129.5 ms, carrying 2749 GFLOP and 12.5 GB of expert weights.
+At the 31.8 TF ceiling measured in the same chunk that is 86 ms, or 60 ms if it were purely
+weight-bound. MoE down is worse: 79.6 ms for 1374 GFLOP = 17 TF, against 43 ms at ceiling. It
+is not catastrophic and it is not a cliff, but "ceiling" was wrong and it closed the bucket.
+
+### Correction 2: "at a roof" hides that the roofs are made of DRAM round-trips
+
+HC chain (135.6 ms) plus elementwise (137.7 ms) is **273 ms, 26.8% of the chunk**, and at
+~206 GB/s that is about **57 GB of traffic per 2048-token chunk**. Every MoE expert weight in
+the model, all 40 layers, is 19.4 GB. The glue moves three times what the experts do:
+
+| | GB per chunk |
+|---|---:|
+| all MoE expert weights (gate+up+down, 40 layers) | 19.4 |
+| HC chain + elementwise intermediates | ~57 |
+
+That is the actual finding. `HC_POST_SIGMOID_GATE_NORM_F16` alone is 77 calls at ~118 MB each
+(68.9 ms); `HC_UP_MIX` is 78 calls writing a 33.5 MB f16 row per call (38.8 ms); the 8-way
+routed sum is 39 calls at 162 GB/s (37.0 ms). Each is at *its* bandwidth roof, and the sum is
+a quarter of the chunk, because the [2048, 8192] and [2048, 8x2048] intermediates round-trip
+DRAM several times per layer instead of being consumed where they are produced.
+
+The obvious reading - "fuse this chain" - is already done. `dsv4_hc_post_norm` performs the
+combine and the *next* mix's grouped RMS norm in a single pass (one workgroup per stream-token
+row, row held in registers), and `HC_POST_SIGMOID_GATE_NORM_F16` is that fused node: 77 calls
+at ~118 MB each, 206 GB/s. So the 86 ms "gap" in the table is measured against a
+minimum-traffic roof, not against an unfused implementation, and reaching it needs **fewer
+bytes per element, not fewer passes**: the [n_embd, hc, n_tokens] residual is f32 (67 MB per
+layer-pass), so an f16 residual and an f16 gate stream would cut this bucket by roughly
+12-15 ms. The routed 8-way sum is likewise already at 162 GB/s; folding it into the down
+epilogue is the remaining option and an earlier attempt (`HC_MOE_POST_NORM`) regressed by
+extending the routed-slot lifetime. Read the table's HC row as "6-7% of the chunk is glue
+traffic that only lower precision can remove", not as a free 86 ms.
+
+### The attention arithmetic, with the alternative tested by calculation rather than by trying it
+
+`FLASH_ATTN_EXT dst(256,16,2,1024), k(256,34816,2,1), m(4352,...)` - 2048 queries, 16 heads,
+d=256, scanning a **4352-key union** of two tokens' ~2049-key selections, at 18.2 ms/call.
+That is 146 GFLOP per call in 18.2 ms = **8.0 TF**, against 36.7 TF for our own dense kernel.
+
+Worth writing down because it kills the cheap idea: attending densely instead is *not* a way
+out. The real KV is 34816 keys, so dense would be 11680 GFLOP at 36.7 TF = **318 ms**, far
+worse than the 182.2 ms the selection costs. The union is the right idea; the kernel's rate on
+gathered rows is the problem. Per-token lists (2049 keys) at today's 8 TF would be ~86 ms, and
+at dense efficiency ~19 ms - which is why the head-in-columns layout remains the only route,
+and why "widen the dense shortcut" measured negative earlier.
+
+### A guard trap worth knowing
+
+`gpu_guard.sh` reports the resident server as `/build/bin/llama-server`, which looks like a
+stray developer build. It is production: the unit's `bwrap` ro-binds the release tree at
+`/build`, so the release binary always appears under that path. Do not treat `/build` in a
+guard message as evidence that prod is off-release; check
+`systemctl show halo-box -p ExecStart` and confirm the process is a descendant of the unit's
+main PID.
+
