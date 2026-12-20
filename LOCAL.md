@@ -1190,3 +1190,54 @@ contain a synchronising path).
 Do not trust `REVISION`/`build_commit` in the JSON to prove two arms match: the Vulkan build reported
 `9485de3ac` while its libraries were current, because the string is baked at configure time. Compare
 `bin/` mtimes instead.
+
+### Roofline correction: the dense-GEMM "cliff" was the cold first chunk again
+
+A first-principles roofline for Qwen4-35B-A3B was built from `rocminfo`, the GGUF
+tensor table and the perf logger. Two numbers in its first version were wrong and
+both came from one mistake: `GGML_VK_PERF_LOGGER` dumps one block per chunk and the
+**first block is cold** (weights still coming off page cache). Reading block 1 of
+`prof-multiadd.log` instead of block 0:
+
+| `MUL_MAT` q8_0 | cold (block 0) | steady state (block 1) |
+|---|---:|---:|
+| `m=2048 n=2048 k=4096` | 10.4 TFLOPS | **23.0** |
+| `m=12288 n=2048 k=2048` | 18.0 | **32.3** |
+| `m=8192 n=2048 k=2048` | 29.7 | **30.0** |
+| `m=512 n=2048 k=2048` | 17.5 | 17.6 |
+
+So there is no shape cliff: dense `Q8_0` GEMM runs at 17-32 TFLOPS steady state,
+i.e. 34-63% of the 51.2 TFLOPS sustained f16 WMMA peak. This is the third time a
+cold first block has been read as a steady-state result (see the `iq4_xs` note); the
+rule belongs in the measuring section, not just here: **skip block 0**.
+
+The dispatch explains why that is the ceiling rather than a bug. For our shapes
+`ggml-vulkan.cpp:8346` sets `can_quantize_y = false` whenever `hc_dq8` or
+`dq8_dense_pipe` applies, routing A=Q8_0 to the branch's own f16 `mul_mm_dq8.coopmat`
+shader instead of the int8 `mul_mmq_cm1_q8_1` path, and `prefer_f16_b` forces f16 B
+for quantized A on any coopmat device. That is a deliberate, measured choice made
+earlier on this branch, not a missed capability - and it is confirmed by measurement
+rather than by reading: the same q8_0 case runs identically with coopmat2 on and off
+(22.26 / 22.12 TFLOPS, well inside the 2.1% floor), while disabling coopmat entirely
+drops it to 12.80. So we are already on the fast family, and no env knob doubles it.
+
+Attention, same instrument, Qwen4 head geometry, `q8_0` K/V, `hsk=hsv=128` cases:
+
+| case | us | TFLOPS |
+|---|---:|---:|
+| `nh=2 nr23=[16,1] kv=4096 nb=512` | 2116 | 16.2 |
+| `nh=2 nr23=[16,1] kv=4096 nb=1024` | 3988 | 17.2 |
+| `nh=8 nr23=[8,1] kv=4096 nb=4096` (f16 KV) | 27022 | 20.4 |
+
+At ~20 TFLOPS the Qwen4 attention roof is about 28 ms per 2048-token chunk, while the
+model spends 113 ms there. The selection path is therefore doing roughly **4x the
+useful work**, which matches the union-list finding: a 2-token group shares one
+4352-entry list, so each token reads its neighbour's ~2176 keys and masks them out.
+
+Caveat that must be checked before acting on it: `LLAMA_QSA_DENSE_WIDE=3` measured
+*slower* end to end (2354-2366 vs 2405-2508 t/s) while the op-level numbers say dense
+should be cheaper. One of the two is wrong and the discriminating measurement is
+per-layer FA time **inside** the model for chunk 0 (dense, `n_kv=2048`) against chunk 1
+(selection, `n_kv=4096`), which needs Qwen4 loaded. Do that before another attempt at
+the kernel: the `flash_attn_sel_cm` port already failed once on effort spent before
+that number existed.
