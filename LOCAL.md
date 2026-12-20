@@ -2393,3 +2393,8 @@ default path: default (cm1), `GGML_VK_DISABLE_COOPMAT=1` (subgroup int8), and bo
 `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` (f16 B, which takes the `ALIGNED` branch). Answers were never wrong
 here - the affected columns are masked at the store - so this is undefined-read hardening, not a fix for a
 visible failure. I did not instrument to count how often the branch executes on this box.
+
+Graph-level coverage for those two: the 12 MoE `test-llama-archs` configurations
+(`qwen35moe`, `qwen4exp`, `clover_moe`, `deepseek2` incl. all four MoE-cache variants, `deepseek4`,
+`deepseek41`, `glm4moe`) pass under `GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1`,
+NMSE 4e-08 to 8e-07, which is the configuration that actually selects the patched pipelines.
