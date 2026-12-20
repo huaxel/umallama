@@ -540,11 +540,13 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
 // ===== Framework macros =====
 
 #ifdef MUL_MAT_ID
+#define B_ROW_VALID(buf_ib) ((buf_ib) < _ne1)
 #define B_IB_CALC                                                                               \
             const u16vec2 row_idx = row_ids[buf_ib];                                            \
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK                        \
                           + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
+#define B_ROW_VALID(buf_ib) ((buf_ib) < BN)
 #define B_IB_CALC                                                                               \
             const uint ib = pos_b_ib + buf_ib * p.stride_b / BK;
 #endif
@@ -568,7 +570,7 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     }                                                                                           \
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
-        if (buf_ib < BN) {                                                                      \
+        if (B_ROW_VALID(buf_ib)) {                                                              \
             B_IB_CALC                                                                           \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
                 const uint ib_k = ((blk) + ks * BK < end_k) ? (ib + ks) : ib;                   \
@@ -590,8 +592,9 @@ void block_b_to_shmem(block_b_prefetch blk, uint buf_ib, uint ks, uint loadr, bo
     [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                          \
         const uint buf_ib = loadc_b + li * loadstride_b;                                        \
         if (buf_ib < BN) {                                                                      \
+            const bool row_ok = B_ROW_VALID(buf_ib);                                            \
             [[unroll]] for (uint ks = 0; ks < BK_STEP; ks++) {                                  \
-                const bool in_bounds = (blk) + ks * BK < end_k;                                 \
+                const bool in_bounds = row_ok && ((blk) + ks * BK < end_k);                     \
                 block_b_to_shmem(pre_b[li * BK_STEP + ks], buf_ib, ks, loadr_b, in_bounds);     \
             }                                                                                   \
         }                                                                                       \
