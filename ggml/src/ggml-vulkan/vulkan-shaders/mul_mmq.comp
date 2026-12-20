@@ -231,6 +231,9 @@ void main() {
             const uint buf_ib = loadc_b + l;
 
 #ifdef MUL_MAT_ID
+            // load_row_ids() only fills row_ids[0.._ne1-1]; a partial expert tile must not
+            // read past that, or the offset below is built from uninitialised shared memory.
+            const bool row_ok = buf_ib < _ne1;
             const u16vec2 row_idx = row_ids[buf_ib];
             const uint ib = pos_b_ib + row_idx.y * p.batch_stride_b / BK + (row_idx.x % p.ne11) * p.stride_b / BK;
 #else
@@ -239,7 +242,11 @@ void main() {
             const uint iqs = loadr_b;
 
             [[unroll]] for (uint k_step = 0; k_step < BK_STEP; k_step++) {
+#ifdef MUL_MAT_ID
+                block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, row_ok && block + k_step * BK < end_k);
+#else
                 block_b_to_shmem(k_step * BN + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
+#endif
             }
         }
 

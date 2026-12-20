@@ -2370,3 +2370,26 @@ does test the int8 MMA path, whose peak is twice f16 on RDNA3. Interleaved, 5 pa
 So the extra pass that quantises B, plus the int8 tile's own overhead, costs more than the doubled peak buys.
 The gate is right; the 62% is inside the f16 family, i.e. tile and pipeline, not family choice. Do not reopen
 this without a profiler, which this toolchain still lacks.
+
+### The same uninitialised `row_ids` read existed in two more shaders (2026-12-20)
+
+`load_row_ids()` fills `row_ids[0 .. _ne1-1]`, so any read at or past `_ne1` yields uninitialised shared
+memory, and the routed kernels then build a global offset from it. `dc7b244c5` fixed one instance in
+`mul_mmq_cm1_funcs.glsl`; auditing every other `row_ids[...]` consumer found two more:
+
+- `mul_mmq.comp` prefetch (the non-coopmat int8 `MUL_MAT_ID` path) was guarded only by `buf_ib < BN`,
+  while its own store breaks on `row_i >= _ne1` - so the intent was already there, one loop up.
+- `mul_mm_funcs.glsl` `load_b_to_shmem` took the `ALIGNED` 4- and 8-wide shortcuts with **no** row check,
+  while its scalar fallback tests `row_i < _ne1` in both branches. With `ne01 > 8 && nei1 > 8` the aligned
+  path is the one that runs, and a partial expert tile (`n_used < BN`) then reads past the filled range.
+
+Both now take the zero-fill path for rows past `_ne1`, which is what the scalar fallback and the
+coopmat2 decoder (which zero-initialises `row_ids` on purpose, "so we don't need to bounds check") already do.
+Three sites were safe by design and left alone: `mul_mm.comp`'s two stores (break on `_ne1`),
+`mul_mm_f8_cm1.comp` (`n < n_end` from the row map) and `mul_mm_cm2.comp` (pre-zeroed).
+
+Verified `MUL_MAT_ID` **1678/1678** in three configurations, since neither changed shader is selected on the
+default path: default (cm1), `GGML_VK_DISABLE_COOPMAT=1` (subgroup int8), and both that and
+`GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` (f16 B, which takes the `ALIGNED` branch). Answers were never wrong
+here - the affected columns are masked at the store - so this is undefined-read hardening, not a fix for a
+visible failure. I did not instrument to count how often the branch executes on this box.

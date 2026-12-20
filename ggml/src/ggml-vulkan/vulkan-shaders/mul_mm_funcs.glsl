@@ -751,8 +751,11 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
 }
 #else
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint ic, const uint _ne1, const uint block, const uint end_k) {
+    // load_row_ids() only fills row_ids[0.._ne1-1]. A partial expert tile must take the
+    // zero-fill below rather than build a row offset from uninitialised shared memory.
+    const bool row_ok = ic * BN + col < _ne1;
 #if LOAD_VEC_B == 8
-    if (ALIGNED != 0) {
+    if (ALIGNED != 0 && row_ok) {
         // Not supported for b_type bf16 because bf16mat2x4 does not exist
         const u16vec2 row_idx = row_ids[col];
         const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
@@ -765,7 +768,7 @@ void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uin
         return;
     }
 #elif LOAD_VEC_B == 4
-    if (ALIGNED != 0) {
+    if (ALIGNED != 0 && row_ok) {
         const u16vec2 row_idx = row_ids[col];
         const uint idx = pos_b + row_idx.y * p.batch_stride_b / LOAD_VEC_B + (row_idx.x % p.ne11) * p.stride_b / LOAD_VEC_B + row;
         const uint buf_idx = col * SHMEM_STRIDE + row * LOAD_VEC_B / 2;
