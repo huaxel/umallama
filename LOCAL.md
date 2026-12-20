@@ -1262,3 +1262,45 @@ One behaviour worth writing down so it is not "fixed" into a slowdown: the short
 (4096 keys, 5.08 ms) instead of selecting (11.46 ms) - i.e. the lag is worth ~6.4 ms per
 layer group there, and it is the cheapest form of the widening above. `LLAMA_QSA_DENSE_WIDE`
 (default 1) exists to explore it and stays at 1.
+
+### Qwen4 was the only preset on ubatch 1024 (measured, applied 2026-12-20)
+
+`/etc/halo-box/models.ini` sets `ubatch-size = 1024` globally and
+`[Qwen3.6-35B-A3B-MTP]` overrides it to 2048, but `[Qwen4-35B-A3B]` had no override and
+inherited 1024 - the smallest ubatch on the box, on the model whose prefill is dominated
+by MoE streaming. Every earlier Qwen4 profile in this file was taken with
+`-ub 2048`, i.e. it never described what production actually ran.
+
+`llama-bench -m Qwen4 -p 4096 -n 0 -b 4096 -fa 1 -ctk/ctv q8_0 -r 2`:
+
+| ubatch | runs (t/s) | mean |
+|---|---|---:|
+| 1024 | 2291.3 / 2246.3 / 2256.1 | 2264.6 |
+| **2048** | 2413.1 / 2408.8 / 2415.5 | **2412.5 (+6.5%)** |
+| 4096 | 2266.5 / 2249.2 / 2244.0 | 2253.2 (-0.5%) |
+
+At `pp16384`: 1024 = 2128.5 / 2053.7 against 2048 = 2130.4 / 2136.3, so **+2.0%** at depth.
+
+The mechanism is visible in the per-call MoE timings in the same logs
+(`MUL_MAT_ID_PAIR_SWIGLU_F32 ... n_expert=256`): 1.59 ms at batch 1024, 3.0 ms at 2048,
+5.2-5.7 ms at 4096, i.e. 1.55 / 1.47 / 1.30 us per token. Weight traffic per *call* is
+roughly fixed once every expert is touched, so a larger ubatch amortises it - but past
+2048 the activation and compute side grows faster than that saving, which is why 4096
+lands back at the 1024 number instead of improving further.
+
+Method note, because the first attempt nearly produced a wrong answer: the initial run
+used the symmetric order 1024, 2048, 4096, 4096, 2048, 1024, which puts ub2048 only in
+the middle of the run. It "won" by 4% - and so would any arm placed there, since this box
+drifts a few percent across a multi-minute run. The numbers above come from a Latin square
+(`1024 2048 4096` / `2048 4096 1024` / `4096 1024 2048`) so each arm occupies each
+position. Use that whenever arms cost more than a few seconds to run.
+
+Applied: `ubatch-size = 2048` added to `[Qwen4-35B-A3B]` only
+(backup `/etc/halo-box/models.ini.before-q4-ubatch`), router restarted so it re-reads the
+preset, live argv verified `--ubatch-size 2048 --batch-size 4096`, and a 6542-token
+request through the router returned 1188.7 t/s with no error. That last number is a cold
+first request (shaderc compiles plus an empty page cache) so it is a smoke test, not a
+measurement - the controlled figure is the table.
+
+Rollback: `sudo cp /etc/halo-box/models.ini.before-q4-ubatch /etc/halo-box/models.ini &&
+sudo systemctl restart halo-box`.
