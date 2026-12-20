@@ -1843,3 +1843,40 @@ indexer changes — and verified everything that does not need the model:
 Still unmeasured, and both need Qwen4 alone on the card: the model-level A/B for
 `GGML_VK_TOPK_RADIX` and `GGML_VK_LI_SCALAR`. The estimate (~5.6% of a 45k chunk, ~2% at 4k) comes
 from op ratios against the depth profile, not from a run.
+
+## The two selection fixes measured in the model, and the indexer claim corrected (2026-12-20)
+
+An idle GPU (GTT 26 MB) with a contended CPU made the arms-apart A/B unusable: four runs of
+`pp4096 @ d32768` gave 1830 / 1765 / 1348 / 1360 t/s, a 36% spread between the first and second
+half of the run. Ambient load moved faster than the arms could be paired, so that number is void
+and is not used. `~/bench36/sel-endtoend.py` is fixed for next time, including an inversion in its
+own verdict: it took the *minimum* t/s, which is the worst-contended run rather than the closest to
+unloaded, and only makes sense for the us timings it was copied from.
+
+The measurement that does work under drift is the per-op share of the chunk, because ambient load
+scales numerator and denominator together. `GGML_VK_PERF_LOGGER=1`, one `pp4096 @ d32768` run per
+arm, 18-20 steady chunks each:
+
+| arm | TOP_K total | indexer total |
+|---|---:|---:|
+| pre-fix paths (`TOPK_RADIX=0`, `LI_SCALAR=0`) | **925.2 ms** | 304.5 ms |
+| shipped (`b94c4643c`, scalar indexer) | 62.2 ms | **359.5 ms** |
+
+- **Top-k is a large, real win**: 925 ms down to 62 ms across the sweep, ~48 ms per chunk, 4.3% of a
+  ~1100 ms chunk. At the deepest chunk it is 143.7 ms -> 6.2 ms, 11.3% -> 0.5%. The crossover
+  hypothesis was right: above ~16.4k tokens the tournament was running, and radix is 2.3-3.5x faster.
+- **The scalar indexer was a regression, and my earlier op-level measurement of it was wrong.** In
+  the model, per call at equal pool counts, scalar/subgroup is 1.06 at 1088 pools, 1.10 at 1600,
+  1.19 at 4160, 1.26 at 6208, 1.32 at 9280 — it never wins. The 4224- and 11328-pool sweep that put
+  it 1.4-1.7x ahead was measuring a different configuration, and I keyed a vendor-wide default off
+  it. Reverted in the next commit: the subgroup path is the default again and `GGML_VK_LI_SCALAR=1`
+  only forces the scalar one for measurement.
+- Cross-check at op level, `LIGHTNING_INDEXER kv=1088 f32`, min of 3 runs: subgroup **145.5**,
+  scalar **204.0** us/run, and the reverted default reproduces 144.9.
+
+Verified after the revert: `LIGHTNING_INDEXER` **296/296** and `TOP_K` **535/535** against the CPU
+reference.
+
+Trap worth keeping: a perf-logger block whose chunk total is 2-3x its neighbours, with one op wildly
+off, is a contaminated run rather than a slow path. One such capture showed the indexer at 26 ms per
+call against a normal 0.4-4 ms and was discarded rather than reasoned about.
