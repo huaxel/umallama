@@ -1345,3 +1345,43 @@ exactly that state and I ran past it. The rule is not "the model fits in 44 GiB"
 "the model fits in 44 GiB **minus whatever is resident**": unload through the router, wait
 until `/models` reports none loaded, and only then start. Peak for a Qwen4 32 k prefill is
 29.7 GiB, so it fits alone and does not fit alongside another 24 GiB model.
+
+### The shipped-config ledger, and which items are actually below their roof
+
+Ranked from the steady block of the `ub=2048` profile (`~/bench36/q4ub/ub2048-*.err`, 918.2 ms
+over 81 keys; my hand-grouped ledger had hidden two of these):
+
+| ms | % | key |
+|---:|---:|---|
+| 115.2 | 12.6 | `FLASH_ATTN_EXT` selection, 4096 keys |
+| 95.7 | 10.4 | `MUL_MAT` q8_0 `m=12288 n=2048 k=2048` (qkv_gate) |
+| 80.7 | 8.8 | `MUL_MAT_ID_DOWN_MUL` q5_K |
+| 72.1 | 7.9 | `MUL_MAT_ID_PAIR_SWIGLU` q4_K |
+| 64.1 | 7.0 | `HC_POST_SIGMOID_GATE_NORM_F16` |
+| 59.4 | 6.5 | `MUL_MAT` q8_0 `m=2048 n=2048 k=4096` |
+| 44.9 | 4.9 | `GATED_DELTA_NET` |
+| 37.8 | 4.1 | `HC_UP_MIX` q8_0 `m=8192 k=256` |
+| 35.7 | 3.9 | 8-way `ADD` (routed sum) |
+
+Beat each one against its mandatory traffic before touching it, because two looked like
+3x wins and were not:
+
+- **`HC_POST_SIGMOID_GATE_NORM_F16` is at the ceiling.** 77 calls at 830 us. Per call it
+  must read the residual `[2048, 4, 2048]` f32 (67 MB), write `res_out` (67 MB) and the f16
+  `xn` (33.5 MB) - 184 MB, with the token row and gamma served from cache - so 830 us is
+  **~222 GB/s against a ~210 practical roof**. There is no headroom; only removing one of
+  the two writes would help, and both are consumed downstream.
+- **The 8-way routed sum is at ~168 GB/s** of 210 over 6 GB of traffic. 80% of ceiling, and
+  beating it needs the fold into the expert epilogue (attempted once before, regressed).
+- **GDN's chunked kernel is the right default**: `GGML_VK_DISABLE_GDN_CHUNKED=1` gave
+  2302 / 2385 t/s against 2387 / 2384 chunked, so the non-chunked arm only caught up on the
+  second round. Closed, nothing to change.
+
+What is genuinely below its roof is now a short list: the two MoE kernels (2.1-2.3x, ridge
+point, dequant/MMA overlap) and the QSA selection kernel (2.26x per key). Both are kernel
+sessions; everything else on the list is at 80-100% of what the machine can do.
+
+Method rule this produced: for any memory-bound op, multiply the tensors it binds by their
+element sizes *including every write* and divide by the measured time before planning work.
+Three of my "big opportunities" this week were arithmetic errors of that kind (this one, the
+`iq4_xs` cold chunk, and the dense-GEMM shape cliff).
