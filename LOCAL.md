@@ -1385,3 +1385,38 @@ Method rule this produced: for any memory-bound op, multiply the tensors it bind
 element sizes *including every write* and divide by the measured time before planning work.
 Three of my "big opportunities" this week were arithmetic errors of that kind (this one, the
 `iq4_xs` cold chunk, and the dense-GEMM shape cliff).
+
+### Same-weight-class models measured on this box (2026-12-20)
+
+Same binary, same flags (`-p 2048 -n 32 -b 4096 -ub 2048 -fa 1`, q8_0 KV, `-r 2`), one process
+per model so loads never interact (`~/bench36/compare/results.txt`):
+
+| model | pp2048 t/s | tg32 t/s | file | active GB/tok | tg roof | % of roof |
+|---|---:|---:|---:|---:|---:|---:|
+| LFM2-24B-A2B | 3286 | **127.9** | 14.4 GB | 1.43 | 146 | 87% |
+| Qwen3.6-35B-A3B Q4_K_M | 2897 | 64.7 | 22.7 GB | ~2.68 | ~78 | 83% |
+| Qwen3.6-35B-A3B Q5_K_M | 2542 | 55.8 | 27.1 GB | ~3.1 | ~68 | 82% |
+| Qwen4-35B-A3B Q4_K_M | 2466 | 54.2 | 35.2 GB | ~3.60 | ~58 | 93% |
+| Qwen3.8-27B (dense) | 433 | 11.7 | 17.9 GB | 17.9 | 11.7 | **100%** |
+| Nanbeige4.3-33B (dense) | 367 | 10.1 | 20.8 GB | 20.8 | 10.1 | **100%** |
+
+Two things this settles:
+
+- **Decode speed on this box is active-bytes per token, full stop.** The two dense models
+  sit exactly on the bandwidth roof (214 GB/s implied against a 210 practical figure), so
+  there is nothing an engine can win there. LFM2's 2.4x over Qwen4 is arithmetic: 1.43 vs
+  ~3.6 GB/token (2B active instead of 3B, no 11.5 GB PLE lookup and a smaller lm_head), not
+  a kernel difference.
+- **Qwen4 is already the best-utilised of the three MoEs at 93%** - because its 35 GB
+  footprint and long MTP path amortise better. What it lacks is bytes, and its own spec
+  decoding is what recovers that: 54.2 raw here against 65.6 through the router with MTP and
+  the draft shortlist, i.e. the one lever that changes bytes per *emitted* token.
+
+Parsing note: `per_layer_token_embd.weight` (11.5 GB, IQ4_NL) and `token_embd` are lookups,
+not per-token reads, so counting them in "active bytes" makes Qwen4 look like a 13.9 t/s
+model when it measures 54.2. Exclude lookup tables before computing a decode roof; the
+same mistake would have ranked the models wrongly.
+
+Caveat on scope: this is throughput only. It says nothing about quality, and Qwen4 remains
+the capability pick - LFM2 is the speed pick, and the two differ by structure rather than by
+how well llama.cpp runs them.
