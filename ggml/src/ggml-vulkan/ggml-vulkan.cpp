@@ -14027,21 +14027,27 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // Prefill batches can score on subgroup matrices: f32 keys of 128 read as vec4.
-    // That kernel stages a 64-key tile, a 64-token query tile and the f32 score tile, 51.2 KiB, so
-    // only one workgroup fits per CU on a 64 KiB LDS - 4 waves where the CU holds 40 - and it ends
-    // up latency-bound rather than bound by either roof. lightning_indexer.comp tiles 64 keys by 8
-    // tokens, needs a fraction of that shared memory and runs four workgroups per CU.
-    // The low occupancy costs less than it looks, so the subgroup path stays the default at every
-    // row size this model reaches. Measured in-model on gfx1151 (Qwen4, pp4096, ub 2048, perf
-    // logger, per-call cost at equal pool counts), scalar/subgroup is 1.06 at 1088 pools, 1.16 at
-    // 2112, 1.19 at 4160 and 1.32 at 9280: the scalar path never wins, and an earlier shape sweep
-    // that put it 1.4-1.7x ahead over 4224- and 11328-pool rows was measuring a different
-    // configuration, not this one. GGML_VK_LI_SCALAR=1 forces the scalar path for measurement.
+    // lightning_indexer.comp (scalar) tiles 64 keys by 8 tokens and runs four workgroups per CU.
+    // lightning_indexer_cm1.comp stages a 64-key tile, a 64-token query tile and the f32 score
+    // tile, 51.2 KiB, so only one workgroup fits per CU on a 64 KiB LDS and it ends up
+    // latency-bound rather than bound by either roof.
+    //
+    // Measured on gfx1151 with isolated op cases, arms alternating, min of three repeats
+    // (test-backend-ops perf -o LIGHTNING_INDEXER; the ratio is scalar/cm1, below 1 is a win):
+    //   kv 1088,  nb 1024: 0.994 (1.68 vs 1.69 TFLOPS)  level
+    //   kv 8448,  nb 1024: 0.595 (1.27 vs 2.13)
+    //   kv 24832, nb 1024: 0.607 (1.21 vs 1.99)
+    //   kv 32832, nb 1024: 0.736 (1.50 vs 2.04)
+    //   kv 32832, nb 2048: 0.550 (1.11 vs 2.02)   <- Qwen4 at 127K, the production shape
+    // The subgroup path degrades as the pool count grows while the scalar path holds ~2.0 TFLOPS,
+    // so scalar is the default and GGML_VK_LI_SCALAR=0 forces the subgroup path for measurement.
+    // An earlier in-model comparison that preferred the subgroup path was comparing per-call
+    // times across runs at different chunk depths, where this op moves 24 -> 38 -> 74 ms within a
+    // single run; it never measured this choice.
     // Read per call so an in-process setenv is honoured; this is a measurement hatch, not a
     // hot-path switch.
     const char * li_scalar_env = getenv("GGML_VK_LI_SCALAR");
-    const bool prefer_scalar = li_scalar_env != nullptr && atoi(li_scalar_env) != 0;
+    const bool prefer_scalar = li_scalar_env == nullptr || atoi(li_scalar_env) != 0;
     const bool use_cm1 = !prefer_scalar && ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
                          q->ne[0] == 128 && k->ne[0] == 128 && n_tokens >= 16 && q->nb[0] == sizeof(float) &&
                          k->nb[0] == sizeof(float) && (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16 == 0;

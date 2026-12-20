@@ -18224,6 +18224,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
     // the Qwen4 QSA prefill shape at 45K context: 11328 pools by 2048 tokens, four indexer heads
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, 2048, 1, 1, GGML_TYPE_F32));
+    // and at 127K context, the most of the advertised 131072 cap Qwen4 reaches: 32832 pools
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32832, 2048, 1, 1, GGML_TYPE_F32));
 
     return test_cases;
 }
@@ -18292,6 +18294,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // work-group count, which is what the shader's 52 KB of shared memory decides.
     for (int64_t nb : {64, 256, 1024, 2048}) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, nb, 1, 1, GGML_TYPE_F32));
+    }
+    // The same sweep at 32832 pools, the pool count Qwen4 reaches at 127K of its advertised cap.
+    // There was no case here, which is why the subgroup-versus-scalar choice was being settled on
+    // shapes the model does not run at depth.
+    for (int64_t nb : {64, 1024, 2048}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32832, nb, 1, 1, GGML_TYPE_F32));
     }
     // head sweep at a prefill row: the subgroup path's shared memory does not grow with the head
     // count, so this is where it should overtake the scalar path if it ever does

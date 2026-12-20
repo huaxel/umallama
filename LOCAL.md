@@ -1880,3 +1880,59 @@ reference.
 Trap worth keeping: a perf-logger block whose chunk total is 2-3x its neighbours, with one op wildly
 off, is a contaminated run rather than a slow path. One such capture showed the indexer at 26 ms per
 call against a normal 0.4-4 ms and was discarded rather than reasoned about.
+
+## Indexer at depth: scalar is the default, and the earlier revert was wrong
+
+The entry above says the scalar indexer never wins in-model and reverts it. That conclusion was
+wrong, and so was the op-level cross-check it leaned on. Both were comparing configurations that do
+not match the shape Qwen4 reaches at depth.
+
+Re-measured with isolated op cases, arms alternating, min of three repeats
+(`test-backend-ops perf -o LIGHTNING_INDEXER`; ratio is scalar/cm1, below 1 is a win):
+
+| pools | tokens | cm1 us | scalar us | ratio | cm1 TFLOPS | scalar TFLOPS |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1088 | 1024 | 683 | 680 | 0.994 | 1.68 | 1.69 |
+| 8448 | 1024 | 7038 | 4186 | 0.595 | 1.27 | 2.13 |
+| 24832 | 1024 | 21735 | 13199 | 0.607 | 1.21 | 1.99 |
+| 32832 | 1024 | 23124 | 17011 | 0.736 | 1.50 | 2.04 |
+| 32832 | 2048 | 62511 | 34374 | **0.550** | 1.11 | 2.02 |
+
+The subgroup path *degrades* as the pool count grows (1.68 -> 1.11 TFLOPS) while the scalar path
+holds ~2.0, so the cost of the 51.2 KiB tile is not fixed: it grows with the row. 32832 pools by
+2048 tokens is Qwen4 at 127K, the production shape, and there scalar is 1.8x faster.
+
+Why the old numbers disagreed: they were per-call times read from two separate runs and matched up
+by pool count. Within a single run this op moves 24 -> 38 -> 74 ms as the fill deepens, so per-call
+times from different runs are not comparable at all. The point-1 row above (683 vs 680 us) is the
+only shape where the two paths are genuinely level, and it is 1024 tokens.
+
+End-to-end at 127K, one run per arm (`-p 4096 -n 1 -d 126976 -ub 2048`, perf logger): the deepest
+chunk's indexer call is 74.1 ms on the subgroup path and 38.5 ms on scalar, and `pp4096 @ d126976`
+is 590.6 against 658.9 t/s (+11.6%). Order was cm1-then-scalar, and the machine got *more* loaded
+over the run, so the direction is not an artefact of position. A reverse-order repeat was started
+twice and both times lost its arms to earlyoom (see below), so that confirmation is absent and this
+rests on the op table plus that one in-model pair.
+
+New coverage: `kv=32832, nb=2048` in the eval set (it did not exist at any pool count above 24832,
+which is why this was being decided on shapes the model does not run) and a 32832 sweep in the perf
+set. `LIGHTNING_INDEXER` eval passes 2/2 backends on both paths.
+
+## Deep-context runs die on host RAM, not GTT
+
+`TODO-1a4a2deb` describes a `d>=64K` run that sometimes peaks 47-49 GiB GTT and is OOM-killed while
+identical runs succeed at 26-27 GiB. The engine does not need 47-49 GiB, and there is no FA scratch
+branch involved. Measured:
+
+- Qwen4 through the production router serves **126,463 tokens** at **27.6 GiB** above baseline
+  (34.7 GiB total including 7.2 GiB of another tenant). Its advertised 131072 fits with ~9 GiB spare.
+- `llama-bench -d 98304` completes at **32.9 GiB total** (25.7 GiB for the bench, 7.2 ambient).
+- `llama-bench -d 126976` completes at **40.3 GiB total**, with MemAvailable bottoming at **2.4 GiB**.
+
+The failures are `earlyoom`, on host RAM: it SIGTERMs the largest-`oom_score` process when its two
+conditions both hold, and its log names the victim. Three kills in this session at 1734, 2245 MiB
+available; one success at 2.4 GiB available (the rule was not tripped). So the same command completes
+or dies depending on what else is resident, which is exactly the todo's "sometimes" - and 25.7 GiB of
+bench plus a resident 24.7 GiB production model is the 47-49 GiB it recorded. The rule is the one
+`gpu_guard` already enforces: never benchmark beside a resident model, and leave ~35 GiB of
+`MemAvailable` for a 127K run.
