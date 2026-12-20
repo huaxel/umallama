@@ -1478,3 +1478,9 @@ worth ~1.5%. The one structurally open item is the selected-key attention kernel
 per-key cost, measured at equal `n_kv` in one run (4096 keys: dense 5.08 ms vs selection 11.46 ms per
 10 layers). Closing it needs halo-box's head-in-columns tile (`flash_attn_sel_cm`); a previous port of
 that kernel here was both slower and numerically wrong, so it is a project, not a patch.
+
+When that gap applies: `qwen4exp.cpp:1140` takes the dense shortcut while
+`n_kv <= indexer_top_k + kpool - 1` = 2051, and `n_kv` already counts the current ubatch. So at
+`pp4096`/`ub2048` chunk 0 is dense and chunk 1 selects (4096 > 2051), and from about 4.4k tokens
+every chunk selects. The 10.3% share of the chunk in the ledger is therefore the *depth* figure;
+a short 4k prompt pays it once per 2048 tokens, not twice.
