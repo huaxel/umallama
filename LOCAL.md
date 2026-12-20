@@ -1592,3 +1592,24 @@ here, raising the cap back to 52 GiB and reintroducing exactly the overshoot the
 The measurement also gives the served model's real footprint at depth: a 67.7k-token prompt at
 1,506 t/s prefill inside 24.5 GiB. There is 19 GiB of headroom under the cap at 67k tokens, so the
 131k context the preset advertises is not memory-limited by the cap.
+
+## Ubatch at depth: 2048 is right, 4096 loses (Qwen4, 2026-12-20)
+
+The `ub = 2048` choice was measured at 4k context only. Agents run deeper, so the curve at 16k and 32k
+mattered. Qwen4, `-b 4096`, q8_0 KV, `-r 2`, two rounds with the ub order reversed:
+
+| | ub 2048 | ub 3072 | ub 4096 |
+|---|---:|---:|---:|
+| pp16384 | 2155.0 | 2158.9 (+0.2%) | 2169.1 (+0.7%) |
+| pp32768 | **2093.8** | 2072.1 (-1.0%) | 2039.2 (**-2.6%**) |
+
+So 4096 is not a depth win - it is flat at 16k and clearly worse at 32k, and it was -0.5% at 4k when
+the Qwen4 preset was switched from 1024 to 2048. **2048 wins at all three depths**, which is what the
+preset ships. The reason a bigger ubatch stops helping is in the earlier MoE arithmetic: the weight
+traffic per call is fixed once every expert is touched, so a larger ubatch amortises that but grows
+the activation side (which is already 2.1x the weight traffic), and past ~2048 the second term wins.
+
+Method note, since three sweeps tonight have been wasted this way: `llama-bench`'s markdown row puts
+the test name in column 10 and t/s in column 11, and its row begins with the model name - so
+`grep '^pp'` silently matches nothing and `grep -E '\| (pp|tg)'` fails too, because the cell is padded
+with many spaces. Capture the whole table and parse the fields.
