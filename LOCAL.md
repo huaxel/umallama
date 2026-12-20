@@ -1820,3 +1820,26 @@ the production shape, against 11.9 for the path it replaces.
 What it is worth in the model, by the same ratio: the indexer was 95 ms of a 1594 ms chunk at 45k, so
 about **52 ms, ~2.7% of a deep chunk**, and proportionally less at shallower context. Not measured end
 to end for the same reason as the top-k: Qwen4 needs 35 GiB of GTT and the training run holds 24.
+
+## Packaging the two selection fixes (2026-12-20)
+
+Packaged `b94c4643cafd-slim-20261220-154006` — the first release that carries the top-k and
+indexer changes — and verified everything that does not need the model:
+
+- `build-vulkan` was 118 targets behind HEAD before this (`llama-server` 00:43 versus sources at
+  10:34 and 15:01), so the whole tree was rebuilt before packaging. The binary now reports
+  `commit b94c4643c`; a stale `--version` string is the trap that has already produced one phantom
+  A/B, so check `bin/` mtimes and not the string when in doubt.
+- Both op gates re-run on the final binary: `TOP_K` **535/535**, `LIGHTNING_INDEXER` **296/296**.
+- No shader source changed between the deployed release and HEAD, so the variant set is identical.
+  That is the check that matters for a Vulkan release, because a missing variant silently falls back.
+- Package: `SHA256SUMS` verify, 23 `bin/` entries, `source.tar.gz` = `b94c4643c`, every ELF at
+  `$ORIGIN`, loader on the executable only, `ai-stack.patch` applies and touches the release path
+  only (so `/etc/halo-box/models.ini` and the Qwen4 ubatch/shortlist/p-min settings survive).
+- The packaged artifact was run for real with a 1B model (the port-8010 preset smoke needs 25 GB
+  beside a resident model and GTT was 36 of 44 GiB): health OK, 51.9 tok/s, +0.8 GB GTT. That proves
+  the libs, the embedded shader blobs and the RUNPATH, not the two fixes.
+
+Still unmeasured, and both need Qwen4 alone on the card: the model-level A/B for
+`GGML_VK_TOPK_RADIX` and `GGML_VK_LI_SCALAR`. The estimate (~5.6% of a 45k chunk, ~2% at 4k) comes
+from op ratios against the depth profile, not from a run.
