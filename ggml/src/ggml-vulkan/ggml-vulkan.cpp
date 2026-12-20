@@ -8326,15 +8326,21 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool hc_x_f16 = hc_mix != nullptr && hc_mix->src[0]->type == GGML_TYPE_F16;
     const bool hc_dq8 = dq8_common && hc_mix != nullptr && src0->type == GGML_TYPE_Q8_0 &&
                         dq8_src0_off % 4 == 0 && ctx->device->pipeline_matmul_dq8_hcmix[hc_x_f16 ? 1 : 0] != nullptr;
-    // With f32 B, converting B to f16 pays off only when M is large enough to amortize the reformat
-    // (m >= 2048, k <= 2048); with native f16 B, few-row long-k and wider shapes also win.
+    // With f32 B the conversion costs a full pass over B, so it pays only when the GEMM has enough
+    // 128x256 tiles to fill the device. Measured at n=2048, k=2048 (blocks = m/128 * n/256):
+    //   m=128 (8) 8.0 vs 20.1 TF | m=256 (16) 16.1 vs 22.8 | m=512 (32) 29.1 vs 23.3 |
+    //   m=1024 (64) 31.1 vs 23.5  - the crossover is the 3/4-full-device threshold, not a
+    // reformat-amortisation argument (that cost per FLOP is *lower* at m=2048/k=4096, which loses).
+    // Long k loses at any m (m=2048, k=4096: 25.6 mmq vs 22.9 dq8), so the k bound stays.
+    // With native f16 B, few-row long-k and wider shapes also win.
     const vk_pipeline dq8_dense_pipe = (dq8_common && hc_mix == nullptr && src0->type == GGML_TYPE_Q8_0 &&
                         dq8_src0_off % 4 == 0 &&
                         (dq8_b_is_f16
                          ? ((dq8_fewrow && ne11 >= 1024) ||
                             (ne10 <= 4096 && ne11 >= 256 &&
                              CEIL_DIV(ne01, 128) * CEIL_DIV(ne11, 256) >= 3 * ctx->device->shader_core_count / 4))
-                         : (ne01 >= 2048 && ne10 <= 2048 && ne11 >= 256)))
+                         : (ne10 <= 2048 && ne11 >= 256 &&
+                            CEIL_DIV(ne01, 128) * CEIL_DIV(ne11, 256) >= 3 * ctx->device->shader_core_count / 4)))
                         ? ctx->device->pipeline_matmul_dq8[dq8_b_is_f16 && dq8_fewrow ? 1 : 0] : nullptr;
     const bool router_dq8 = dq8_common && hc_mix == nullptr && src0->type == GGML_TYPE_F32 &&
                             dq8_src0_off % 16 == 0 && ne11 >= 256 && ne10 <= 4096 &&
