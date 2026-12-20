@@ -1544,3 +1544,34 @@ Two readings worth keeping:
   router runs the MTP + shortlist preset while `llama-bench` had no speculation. Both numbers are
   real; they answer different questions, and quoting either without the flags invites a wrong
   conclusion about a 50% difference that is entirely speculation.
+
+## The served binary and the measured binary are the same engine (verified 2026-12-20)
+
+34 commits separate the installed release (`95ae0f14a`) from the tree, and several touch
+`src/llama-graph.cpp` and `src/models/qwen4exp.cpp`, so every ledger figure was describing a binary
+nobody serves. Comparing them on Qwen4 at one 14,480-token cache-cold prompt, interleaved
+`rel, head, head, rel`:
+
+| | runs (t/s) | mean |
+|---|---:|---:|
+| installed release `95ae0f14a` | 2047.1 / 2130.3 | 2088.7 |
+| tree build (`build-vulkan`, `f68be0abb`) | 2128.5 / 2052.2 | 2090.4 |
+
+**head / rel = 1.001** - the same engine. A single unpaired pair earlier read 2097 vs 2203 (+5% for
+the release) and would have sent me hunting a phantom regression; the interleaved order shows the
+spread between two runs of the *same* binary (2047-2130, 4%) is larger than any difference between
+them. This is the same drift trap as the ubatch Latin square and the 16k dense-wide run.
+
+Why the graph changes do not alter Vulkan behaviour: at `95ae0f14a` a prompt under a unified cache
+took row lists whenever `n_kv_rows > 0 && n_slices > 0`; at HEAD it takes them when
+`n_tokens/n_slices == 1 || fused_kv_rows_multi`. On Vulkan the 64-token probe resolves the multi
+flag enabled, so both builds take the lists. The `fb8ff6f90` split exists to keep *ROCm* prompts
+dense, and it leaves Vulkan where it was - which is what the measurement above confirms
+independently.
+
+Two practical notes for reproducing this:
+
+- **The installed release needs `LD_LIBRARY_PATH` outside bwrap** (`libvulkan.so.1` and the OpenSSL
+  pair from the unit's `env -i` line); `build-vulkan` does not.
+- Byte comparison cannot answer this question: `BUILD_COMMIT` is baked at configure time, so all
+  three libraries differ even when the source is equivalent. Only a timed comparison decides it.
