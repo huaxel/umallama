@@ -1128,7 +1128,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         const char * env = getenv("LLAMA_QSA_DENSE_SHORTCUT");
         return env == nullptr || atoi(env) != 0;
     }();
-    if (qsa_dense_shortcut && inp_kpool->n_kv <= hparams.indexer_top_k + (uint32_t) kpool - 1) {
+    // LLAMA_QSA_DENSE_WIDE=n raises that budget n-fold for measurement. The selected-key path runs
+    // ~4.8x the time of the dense one at equal query count (12.9 vs 28.8 TFLOPS, both measured), so
+    // widening the dense range is worth testing - but it attends cells the indexer would have dropped,
+    // so the default stays 1 and any widening must be checked for perplexity parity.
+    static const uint64_t qsa_dense_wide = [] {
+        const char * env = getenv("LLAMA_QSA_DENSE_WIDE");
+        return env == nullptr ? (uint64_t) 1 : (uint64_t) atoll(env);
+    }();
+    if (qsa_dense_shortcut &&
+        inp_kpool->n_kv <= qsa_dense_wide * (hparams.indexer_top_k + (uint32_t) kpool - 1)) {
         return nullptr;
     }
 
@@ -1150,6 +1159,16 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
     const int64_t n_pool  = inp_kpool->pool_mask->ne[0];
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+
+    // same widening knob as the memory path, off by default so nothing changes unless asked for
+    static const uint64_t qsa_dense_wide_no_mem = [] {
+        const char * env = getenv("LLAMA_QSA_DENSE_WIDE");
+        return env == nullptr ? (uint64_t) 1 : (uint64_t) atoll(env);
+    }();
+    if (qsa_dense_wide_no_mem > 1 &&
+        inp_kpool->n_kv <= qsa_dense_wide_no_mem * (hparams.indexer_top_k + (uint32_t) kpool - 1)) {
+        return nullptr;
+    }
 
     // zero rows up to the n_kv sentinel of the padded blocks
     ggml_tensor * k_raw = build_lora_mm(model.layers[il].index_k_proj, cur);

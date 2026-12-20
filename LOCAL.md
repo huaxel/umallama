@@ -1229,15 +1229,36 @@ Attention, same instrument, Qwen4 head geometry, `q8_0` K/V, `hsk=hsv=128` cases
 | `nh=2 nr23=[16,1] kv=4096 nb=1024` | 3988 | 17.2 |
 | `nh=8 nr23=[8,1] kv=4096 nb=4096` (f16 KV) | 27022 | 20.4 |
 
-At ~20 TFLOPS the Qwen4 attention roof is about 28 ms per 2048-token chunk, while the
-model spends 113 ms there. The selection path is therefore doing roughly **4x the
-useful work**, which matches the union-list finding: a 2-token group shares one
-4352-entry list, so each token reads its neighbour's ~2176 keys and masks them out.
+The tempting reading of the first pair was "selection does 4x the useful work". That was
+the same error again: the two lines have different `n_kv`. Measured properly, in one
+`pp16384` run with `LLAMA_QSA_DENSE_WIDE=8` so every chunk attends dense, the same
+`pp16384` prompt shows both paths at every depth (`~/bench36/q4dw/summary.txt`):
 
-Caveat that must be checked before acting on it: `LLAMA_QSA_DENSE_WIDE=3` measured
-*slower* end to end (2354-2366 vs 2405-2508 t/s) while the op-level numbers say dense
-should be cheaper. One of the two is wrong and the discriminating measurement is
-per-layer FA time **inside** the model for chunk 0 (dense, `n_kv=2048`) against chunk 1
-(selection, `n_kv=4096`), which needs Qwen4 loaded. Do that before another attempt at
-the kernel: the `flash_attn_sel_cm` port already failed once on effort spent before
-that number existed.
+| `n_kv` | dense (10 layers) | selection (10 layers) | ratio |
+|---:|---:|---:|---:|
+| 2048 | 1960 us | (shortcut fires) | - |
+| 4096 | **5075 us** | 11458 us | 2.26x |
+| 6144 | ~7.6 ms (linear) | 13320 us | 1.8x |
+| 12288 | ~15.2 ms (linear) | 15581 us | ~1.0x |
+| 16384 | ~20.3 ms (linear) | 16874 us | 0.83x |
+
+So the rows kernel costs **2.26x** the dense kernel at equal key count, but it caps the
+keys at 4352 while dense grows with context, and it wins from roughly 12 k tokens up.
+End to end the widening is a loss where it matters: `pp16384` gave **2077 / 2090 t/s with
+the selection and 1988 / 2014 with everything dense - 4.4% slower**, both arms agreeing,
+well outside the 2.1% floor, with engagement confirmed in the logs (28 selection FA lines
+against 4 dense-mask). Extrapolating the table, a *bounded* widening (threshold ~6x
+`indexer_top_k`) would win only 6-12 ms in the 4-12 k band, under 1% of a 16 k pass, and
+it changes which cells the model attends.
+
+Verdict: the attention item is closed from both directions. Widening is a measured loss;
+the `flash_attn_sel_cm` port already measured slower and wrong; what remains is the
+per-key 2.26x of the rows kernel, which needs halo's head-in-columns tile with a
+per-query-group mask - an extension nobody has costed honestly yet.
+
+One behaviour worth writing down so it is not "fixed" into a slowdown: the shortcut tests
+`inp_kpool->n_kv` **before** the current ubatch's cells are added, so a chunk whose final
+`n_kv` exceeds the budget still attends dense. At `pp4096` that makes chunk 1 dense
+(4096 keys, 5.08 ms) instead of selecting (11.46 ms) - i.e. the lag is worth ~6.4 ms per
+layer group there, and it is the cheapest form of the widening above. `LLAMA_QSA_DENSE_WIDE`
+(default 1) exists to explore it and stays at 1.
