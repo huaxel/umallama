@@ -1813,6 +1813,13 @@ Default changed: `prefer_scalar = li_scalar >= 0 ? li_scalar != 0 : vendor_id ==
 `GGML_VK_LI_SCALAR` as a tri-state so either path can still be forced. Every AMD device shares the
 64 KiB LDS this depends on; non-AMD keeps the subgroup path, which is unmeasured here.
 
+*Superseded twice over.* The vendor check belongs to this commit only: the revert restored the
+subgroup default, and `5c08571a3` then made the scalar path **unconditional** once the op table at
+32832 pools showed it ahead everywhere above ~1088 pools. The shipped test is
+`prefer_scalar = li_scalar_env == nullptr || atoi(li_scalar_env) != 0` (`ggml-vulkan.cpp:14050`),
+so `GGML_VK_LI_SCALAR=0` is the only way to force the subgroup path back. The "296/296, 6.4 ms"
+verification below was taken on the vendor-gated version and does not describe what ships.
+
 Verified: full `LIGHTNING_INDEXER` eval **296/296** against the CPU reference on the new default, and
 the shape at 11328x2048 passes with the subgroup path forced back. Default now measures **6.4 ms** at
 the production shape, against 11.9 for the path it replaces.
