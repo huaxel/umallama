@@ -18222,6 +18222,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+    // the Qwen4 QSA prefill shape at 45K context: 11328 pools by 2048 tokens, four indexer heads
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, 2048, 1, 1, GGML_TYPE_F32));
 
     return test_cases;
 }
@@ -18285,6 +18287,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Qwen4-35B-A3B QSA prefill at 32K and 96K context (kpool 4)
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 8448, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 24832, 1024, 1, 1, GGML_TYPE_F32));
+    // Qwen4-35B-A3B QSA prefill at 45K context, where the indexer is 10% of a chunk: 11328 pools.
+    // The token sweep separates a cost that follows the tokens from one that follows the
+    // work-group count, which is what the shader's 52 KB of shared memory decides.
+    for (int64_t nb : {64, 256, 1024, 2048}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, nb, 1, 1, GGML_TYPE_F32));
+    }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands

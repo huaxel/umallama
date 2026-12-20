@@ -14027,8 +14027,15 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // prefill batches score on subgroup matrices: f32 keys of 128 read as vec4
-    const bool use_cm1 = ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
+    // prefill batches score on subgroup matrices: f32 keys of 128 read as vec4.
+    // GGML_VK_LI_SCALAR=1 forces the scalar path, which tiles 64 keys by 8 tokens and needs a
+    // fraction of the shared memory, so it runs several workgroups per CU where the subgroup
+    // path runs one. That is the measurement that decides which of the two owns this shape.
+    static const bool li_scalar = [] {
+        const char * e = getenv("GGML_VK_LI_SCALAR");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    const bool use_cm1 = !li_scalar && ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
                          q->ne[0] == 128 && k->ne[0] == 128 && n_tokens >= 16 && q->nb[0] == sizeof(float) &&
                          k->nb[0] == sizeof(float) && (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16 == 0;
     if (use_cm1) {

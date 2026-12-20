@@ -1743,3 +1743,42 @@ What it is worth in the model: the depth profile had `TOP_K` at 66 ms of a 1594 
 ~3.4x gives back roughly **45 ms of a 45k chunk (2.9%)**, 20 ms at 20k. Not measured end to end: Qwen4
 needs 35 GiB of GTT and another session's training run holds 24 GiB, so the model-level A/B waits for a
 free box. The op-level evidence needs no model: same picks, 3.4x less time.
+
+## The QSA indexer is occupancy-bound, and the two-path A/B on it is not yet decidable
+
+Op level, `LIGHTNING_INDEXER` at Qwen4's prefill shape (hsk 128, 4 heads, f32 keys, 11328 pools)
+costs 12.1 ms for 23.97 GFLOP = **2.0 TFLOPS**, and a token sweep shows the cost tracking the
+number of token tiles rather than any fixed overhead:
+
+| tokens | time | TFLOPS |
+|---:|---:|---:|
+| 64 | 399 us | 1.88 |
+| 256 | 1336 | 2.24 |
+| 1024 | 5801 | 2.07 |
+| 2048 | 12142 | 1.97 |
+
+The cause is arithmetic, not a guess: `lightning_indexer_cm1.comp` stages a 64-key tile (17.4 KiB),
+a 64-token query tile (17.4 KiB) and the f32 score tile (17.4 KiB) in shared memory - **51.2 KiB**,
+so at most **one workgroup per CU** on a 64 KiB LDS. Each workgroup is 4 waves against a CU that
+holds 40, so the kernel runs at ~10% of the wave slots a CU offers and cannot hide a load behind
+anything. That is why the FLOP rate sits at 4% of peak while DRAM traffic (906 MB/layer, almost all
+of it re-read tiles against 5.8 MB of unique keys) runs at 75 GB/s of 210: neither roof is the
+binding constraint, latency is.
+
+Two ways out, both a session rather than a patch: shrink the score staging (a single 16x16 tile at a
+time, 1 KiB, does not get under the 32 KiB needed for two workgroups on its own once the key and
+query tiles are counted) or clone a different mapping entirely.
+
+The cheap question - is the subgroup path even right at four heads - has a hatch now,
+`GGML_VK_LI_SCALAR=1`, forcing the scalar `lightning_indexer.comp` (64 keys by 8 tokens, a fraction
+of the shared memory, so several workgroups per CU). **The A/B is inconclusive**: the box is
+carrying another session's training run and the same arm moved 2x between rounds (cm1 20.1 vs 11.4
+ms, scalar 13.8 vs 7.7 ms at 2048 tokens), so the spread is far larger than the effect. What the
+readings do say, and not enough to act on: at 256 tokens scalar won both rounds (1.07/0.84 ms
+against 1.48/1.94), and the best scalar reading at 2048 tokens (7.7 ms) is below the model's own
+9.5 ms per layer, which was measured on cm1. Rerun `~/bench36/li-ab.sh` on a quiet box before
+touching the default.
+
+The eval coverage at this shape exists now in both directions: 11328x2048 against the CPU reference
+passes on the subgroup path and on the scalar path (`GGML_VK_LI_SCALAR=1`), so whichever default
+wins, the oracle is in place.
