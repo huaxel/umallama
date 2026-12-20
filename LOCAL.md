@@ -2299,39 +2299,50 @@ chunk (gate 5.59 + up 5.59 + down 7.85), so at 210 GB/s the floor is 90 ms; the 
 quarter to a half. Op cases for the real routing shape (256 experts, top-8, 2048 tokens) are now in the suite
 so this is measurable without loading a model.
 
-### The MoE is bandwidth-bound with 2.9x traffic amplification (2026-12-20)
+### The routed MoE: 193 MB per call, and neither tile width nor pipeline depth moves it (2026-12-20)
 
-Measured at the shape Qwen4 actually runs (256 experts, top-8, 2048 tokens, ~64 rows per expert), the routed
-GEMM takes 2.99 ms per call and reproduces the in-model ledger (2.88 ms), so it can be studied without loading
-a model. What it does:
+Corrections to what this file said an hour earlier. The routed tile is `mul_mmq_cm1.comp`, not
+`mul_mmq.comp` (the latter is the non-coopmat path and is not built for this device), so its depth is
+`BK_STEP 2` under `MUL_MAT_ID`, not 1. And the traffic figure was wrong: `B` is `[k, n_used, n]`, i.e. one
+row per token-expert pair (16 384 rows), so it is 37.7 MB per call, not 4.5 MiB.
+
+Per call at the shape Qwen4 runs (256 experts, top-8, 2048 tokens):
 
 | | |
 |---|---|
-| chosen config | `bm=64 bn=64`, `quantize_y=1` (q8_1 activations), `f16acc=0` (f32 accumulate) |
-| configs available | 2, at 32x32 and 64x64 - the selector already picks the wider one |
-| rows per expert | 64 = exactly `bn`, so each weight slice is read once |
-| m-tiles per expert | 8, each re-reading the same 139 KB activation block |
+| weights (256 x 512 x 2048, q4_K) | 151 MB - irreducible, all 256 experts are touched |
+| activations B (16 384 x 2048, q8_1) | 37.7 MB |
+| output D | 4.2 MB |
+| **total DRAM** | **193 MB** |
+| rate at 2.88 ms (ledger) | **67 GB/s, 32% of this box's 210** |
+| compute | 34.4 GFLOP -> **11.9 TF, 23% of 51.2** |
 
-So the weight traffic is irreducible 151 MB, but the activation traffic is 8 x 139 KB x 256 = 285 MB. Per call
-the kernel moves **432 MB** (256 experts x 8 m-tiles x 64 k-steps x 3.3 KB), which in 2.99 ms is **145 GB/s,
-about 70% of this box's 210**. That is the important number: the routed path is not a slow kernel by bandwidth
-standards, it moves 2.9x more bytes than it needs to.
+Neither roof is hit, so the gap is not bandwidth and not arithmetic. The op case is a faithful proxy for the
+model: `op_flops` is `2*m*k*n*n_used` and the ids are a shuffled permutation of `0..n_mats-1` per token, so
+with 2048 tokens every one of the 256 experts is selected - the same routing the model produces.
 
-The mechanism is visible in the shader: `shared block_a_cache buf_a[BM * BK_STEP]` with `BK_STEP = 1` under
-`MUL_MAT_ID`, a single buffer set (no ping-pong), so every k-iteration is load -> barrier -> compute. Time is
-also nearly flat in tokens (1425 us at 4 rows per expert, 2339 us at 32, for a fixed 113 MB), which is the
-signature of weight streaming rather than routing work.
+**Bracketed by measurement, both negative:**
 
-**What must be true to fix it:** fewer m-tiles per expert. `bm=128` would halve the activation traffic
-(432 -> 294 MB) for ~1.4x on the whole MoE bucket, about 6% of the chunk. A 128-wide routed tile is *defined*
-(`l_warptile_mmqid*`) and passes the shared-memory check at ~18.5 KB of 64 KB, but it is not in the registered
-map for q4_K - the per-type `mul_mat_id_l_int` gate excludes it. That gate is the next thing to resolve, before
-writing any new kernel.
+| change | result |
+|---|---|
+| `BM` 64 -> 128 (`BN` 64) | flat/slower, 3 interleaved pairs - halves the B re-reads, no gain |
+| `BN` 64 -> 128 | slower, 3/3 - `_ne1` is 64, so half the tile columns are wasted |
+| `BK_STEP` 2 -> 4 | **2x slower, 5/5 pairs** (8849/7953/5925/5905/8148 us vs 3734/4930/4860/4050/3938) |
+| `BK_STEP` 2 -> 1 | neutral, gate split 3/2, down 4/1 |
 
-Caveat on provenance: the traffic split above is arithmetic from the config, not a measured counter, because
-this toolchain has no `rocprof`. It is consistent with three independent observations (flat-in-tokens timing,
-the 432 MB / 145 GB/s fit, and the single-buffered loop), but it should be confirmed by the A/B once a
-128-tile config is reachable.
+The depth-4 collapse is the informative one: doubling the prefetch arrays doubles LDS per workgroup
+(~12.5 KB -> ~23 KB), so 2 workgroups fit per CU instead of 5. The routed tile is **occupancy-sensitive**.
+But depth 1, which nearly doubles occupancy again, gains nothing - so it is not simply starved of workgroups
+either. What is left is the load pattern itself: both operands are read in 32-element quant blocks, 36 B per
+row of B and 18 B per row of A, so each request uses a fraction of the sector it fetches. That is a different
+shader structure (wider per-row runs, or a staging pass), not a knob, and it is not attempted here.
 
-Not measured this turn: the box was at load 21.7 with another session's process at 2006% CPU, so the
-forced-config A/B (32x32 vs 64x64) was void and discarded rather than reported.
+Method note: these A/Bs ran while another session held the GPU at 96-99% (`train_triage_lora.py`). Absolute
+times are inflated ~40% (4.2 ms vs 2.99 ms quiet), so only the interleaved ratios are used, and only where
+every pair agreed. The two negatives above are unanimous; the depth-1 result is reported as neutral because
+it was not.
+
+Also fixed in this range: `load_row_ids()` fills `row_ids[0 .. _ne1-1]` but the B prefetch tested `buf_ib < BN`,
+so a partial expert tile read uninitialised LDS and turned it into a global load at a garbage row offset every
+K step (`dc7b244c5`). Answers were unaffected; the read was undefined. Verified: `MUL_MAT_ID` 1678/1678 and all
+23 MoE arch tests on Vulkan, including `qwen35moe` and `clover_moe`.
