@@ -1994,3 +1994,62 @@ params, dense (52 layers, `muse-glimmer` arch, already in this tree), plus the o
   by `usage.completion_tokens` and `finish_reason`, never by non-empty `content`.
 - It needs ~17.8 GB GTT and the router allows one loaded model, so switching to it means
   unloading the resident model first (and waiting for `/models` to report none loaded).
+
+## Qwen4-35B-A3B: parallel-slot serving scales at 1.5-1.8x, not 4x (2026-12-20)
+
+Measured the question an agent harness actually asks: how does the frontier model behave
+with several requests in flight? Production router serves **4 slots** on a unified 131072
+cache; the release under test is `5c08571a3` (== HEAD code).
+
+Through the production router, 8 mixed prompts, 96 output tokens, arms rotated over three
+rounds, best-of per arm (contention only adds time):
+
+| concurrent | aggregate t/s | per-request t/s |
+|---:|---:|---:|
+| 1 | 74.5 (67.2 / 64.9 / 74.5) | 74.5 |
+| 2 | 87.9 (87.9 / 79.1 / 87.2) | 46.7 |
+| 4 | **103.0** (103.0 / 98.5 / 100.2) | 27.7 |
+
+So **4x the concurrency buys 1.38x the tokens**, and each request runs 2.7x slower. For
+subagents that is the number that matters: they finish in parallel but the box does not
+get proportionally more done.
+
+Isolated sweep with my own server (same binary, `-np 4 -c 32768`), two samples per arm,
+speculation depth as the variable:
+
+| arm | solo t/s | C=4 aggregate | accept |
+|---|---:|---:|---:|
+| `n-max 3` (shipped) | 51-55 | 95.2 | 0.45 |
+| `n-max 2` | 59-65 | 95.9 | 0.76 |
+| `n-max 1` | 49 | 113.0 | 0.88 |
+| `-np 1`, `n-max 3` (control) | 69-71 | 71.8 | 0.48 |
+| **no speculation**, `-np 4` | 46-53 | **84.5** | — |
+
+Three conclusions, one of which retires a hypothesis:
+
+- **Speculation is not what breaks batching.** I expected per-slot draft/verify loops to
+  serialise the model forwards; the no-spec arm is *slower* at C=4 (84.5 against 95.2), so
+  drafting still pays when slots share a step. Keep `draft-mtp`.
+- **`-np 1` is the control that proves batching is real**: four concurrent requests on one
+  slot queue and land at 71.8 t/s aggregate, i.e. the same as solo, while `-np 4` reaches
+  95-113. Batching is worth ~1.3-1.6x over queueing, not 4x.
+- **Under concurrency the acceptance rate collapses with depth** (0.88 at `n-max 1`,
+  0.45 at `n-max 3`) yet `n-max 3` still wins aggregate. Solo tuning does not transfer:
+  `n-max 1` looks best at C=4 in one arm and is 20% worse solo, so the shipped `n-max 3`
+  stands. Do not retune the preset from a concurrency-only sweep.
+
+Where the 4x goes, arithmetically: at batch 4 the step costs ~2.2x a solo step while
+producing 4x the tokens, and the effective DRAM read falls to ~77 GB/s, so the batched
+step is not bandwidth-bound any more — it is per-token work that the solo case hides
+under the 3.6 GB/token weight stream. That is the same regime as the MoE ridge-point
+finding, not a new defect.
+
+### Two harness traps, both of which produced a fake result first
+
+- **The first C=4 arm after a load is cold.** It read 63.1 / 66.2 / 66.3 in all three
+  `n-max` arms while the *second* C=4 arm read 95.2 / 95.9 / 113.0 — a 1.5x swing that
+  looks like an algorithm difference and is just warm-up.
+- **`load-mode = none` + `lazy-mode = on` means the first requests page 35 GB off disk.**
+  Round 1 of the first attempt read 20.3 t/s at C=1 where round 2 read 67.6; the ratio
+  between arms is meaningless until weights and shaders are resident, so discard every
+  round before the third warm-up request.
