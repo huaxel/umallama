@@ -1522,3 +1522,25 @@ Three things this settles:
 One guard behaviour worth keeping: two runs **aborted mid-sweep** with `rc=9 CPU CONTENDED`
 (another session at 888-943% CPU) rather than reporting polluted arms. That is the intended
 outcome - a partially-filled sweep with a clean subset beats a complete one with drift.
+
+## Qwen4 through the production router, idle box (2026-12-20)
+
+The frontier model's own numbers, measured through `halo-box.service` (bwrap, installed release
+`95ae0f14ac28`), not a bench server:
+
+| | result |
+|---|---|
+| decode, 8 mixed prompts, 200 tokens greedy | **80.7 tok/s mean** (60-98), accept 0.505 |
+| prefill, one 7,090-token cache-cold prompt | **1,907 tok/s** (4 chunks at ub 2048) |
+| peak GTT | **27.7 GiB** of the 44 GiB cap |
+| load | instant (lazy `load-mode none`); weights map on first request |
+
+Two readings worth keeping:
+
+- **The prefill figure is below the 2,413 t/s `llama-bench` number on purpose.** At 7k tokens three
+  of the four chunks have `n_kv > 2051`, so they take the selected-key path, which is what a real
+  prompt pays and a 4k bench does not. The gap is the attention item, not a regression.
+- **Decode here (80.7) is above the raw `llama-bench` tg32 (54.2) for the same model**, because the
+  router runs the MTP + shortlist preset while `llama-bench` had no speculation. Both numbers are
+  real; they answer different questions, and quoting either without the flags invites a wrong
+  conclusion about a 50% difference that is entirely speculation.
