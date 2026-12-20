@@ -1484,3 +1484,41 @@ When that gap applies: `qwen4exp.cpp:1140` takes the dense shortcut while
 `pp4096`/`ub2048` chunk 0 is dense and chunk 1 selects (4096 > 2051), and from about 4.4k tokens
 every chunk selects. The 10.3% share of the chunk in the ledger is therefore the *depth* figure;
 a short 4k prompt pays it once per 2048 tokens, not twice.
+
+## Qwen4 decode: the shipped preset is at its optimum (measured 2026-12-20, idle box)
+
+Six arms plus three follow-ups, one fresh server per arm, orders reversed between rounds, eight
+prompts (3 code, 2 prose, 1 JSON, 2 SQL), 200 tokens greedy, `-c 131072 -b 4096 -ub 2048`, guard
+re-checked before every arm. Baseline (the live preset: `draft-mtp`, `n-max 3`, `p-min 0.15`,
+shortlist 32768) ran **84.3 / 84.8 / 85.1 tok/s** across three runs, so the spread is ~1%.
+
+| arm | mean tok/s | accept | paired vs baseline |
+|---|---:|---:|---:|
+| baseline (`n-max 3`, `p-min 0.15`, 32768) | 84.3-85.1 | 0.521 | - |
+| `n-max 2` | 84.9 / 85.4 | 0.650 | +0.1%, split |
+| `n-max 4` | 71.9 | 0.405 | -15% |
+| `n-max 5` | 63.6 / 66.1 | 0.323 | **-22%, 0/16 up** |
+| `n-max 7` | 53.6 / 55.6 | 0.237 | **-34%, 0/16 up** |
+| `p-min 0.05` | 85.5 | 0.521 | +0.4% (noise) |
+| `p-min 0.30` | 76.1 / 75.6 | 0.562 | -11% |
+| shortlist 16384 | 83.0 / 82.1 | 0.488 | -0.5%, split 9/16 |
+| shortlist 8192 | 82.0 / 82.3 | 0.463 | -1.4%, split 9/16 |
+| **DFlash2 external drafter** | 75.5 / 75.1 | 0.415 | **-8.6%, 2/16 up** |
+
+Three things this settles:
+
+- **Deeper drafting is catastrophically worse, and the mechanism is not acceptance.** Raising
+  `spec-draft-n-max` *lowers* acceptance (0.52 -> 0.24) while raising per-step cost, so
+  `n-max 3` is not a conservative default, it is near the optimum; 2 is indistinguishable.
+- **A narrower draft head buys nothing.** 16384 and 8192 rows cost acceptance and land inside the
+  noise, so the 32768 choice stands. The earlier Qwen4 shortlist gain (+13%) comes from the list
+  existing at all, not from its width.
+- **DFlash2 loses to the built-in MTP by 8.6%** on the frontier model even though it wins clearly on
+  one code prompt (89-90 vs 68). It pays a 240 MB external drafter per draft token while MTP reuses
+  the model's own layers. Closed: do not revisit without a new drafter checkpoint.
+
+`p-min 0.15` is confirmed against 0.30 (-11%) and 0.05 (equal), so the value tuned on Qwen3.6 holds.
+
+One guard behaviour worth keeping: two runs **aborted mid-sweep** with `rc=9 CPU CONTENDED`
+(another session at 888-943% CPU) rather than reporting polluted arms. That is the intended
+outcome - a partially-filled sweep with a clean subset beats a complete one with drift.
