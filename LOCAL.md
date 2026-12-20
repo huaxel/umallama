@@ -1575,3 +1575,20 @@ Two practical notes for reproducing this:
   pair from the unit's `env -i` line); `build-vulkan` does not.
 - Byte comparison cannot answer this question: `BUILD_COMMIT` is baked at configure time, so all
   three libraries differ even when the source is equivalent. Only a timed comparison decides it.
+
+## The 44 GiB TTM cap is not a hazard, and a load-time GTT reading nearly said it was
+
+Right after restoring the served model I read `mem_info_gtt_used` as **41.9 GiB of the 44 GiB cap**
+and started treating the cap as a production risk. It is not: that reading was taken while the load
+was still settling. A 67,682-token cache-cold request through the router, sampling GTT every 0.5 s,
+peaked at **24.5 GiB** and the process then sat at 25,089 MB - exactly the 24.1-24.5 GiB the model
+has shown all along.
+
+So the rule is: **GTT sampled in the seconds after a load (or while `status` is `loading`) reads up to
+17 GiB high**, because buffers are transiently allocated as the model maps. Read it only once
+`/models` reports `loaded` *and* a request has completed, or the number invites a wrong decision -
+here, raising the cap back to 52 GiB and reintroducing exactly the overshoot the cap exists to stop.
+
+The measurement also gives the served model's real footprint at depth: a 67.7k-token prompt at
+1,506 t/s prefill inside 24.5 GiB. There is 19 GiB of headroom under the cap at 67k tokens, so the
+131k context the preset advertises is not memory-limited by the cap.
