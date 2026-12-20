@@ -1698,3 +1698,48 @@ the engine - read `/proc/<pid>/fdinfo/*` (`drm-memory-gtt`) before concluding an
 This is the third number this session that looked like a regression and was ambient load (a phantom
 +5% release-vs-head, a phantom ubatch win, and this). The guard's exit 4/6/9 codes exist for exactly
 this and it was telling the truth when I bypassed it.
+
+## The QSA top-k took the slower algorithm from ~16k tokens up
+
+`ggml_vk_topk` chooses between the n-ary tournament and the radix select with two rules, and the one
+that mattered was wrong in the band Qwen4's indexer actually runs in. The radix select was taken only
+while `8*k >= ncols`; QSA selects `k = 512` pools, so the crossover sat at `n_pool = 4096`, i.e. about
+16.4k tokens of context - *above* it, at every deeper context, the tournament ran. The tournament emits
+`k` candidates per workgroup per pass, so a wide `k` costs it a large emit whether or not `k` is a large
+fraction of the row.
+
+Measured on gfx1151 with the new `TOP_K` cases (2048 rows, one op call = one QSA layer per ubatch; two
+rounds per arm, arms alternating, the same binary with `GGML_VK_TOPK_RADIX=1` forcing the other side):
+
+| shape (k of ncols) | tournament | radix | |
+|---|---:|---:|---|
+| 512 of 5196 | 1561 / 1621 us | 664 / 810 | **2.0-2.3x** |
+| 512 of 6144 | 2847 / 3493 | 477 / 534 | **5.4-6.6x** |
+| 512 of 8192 | 2599 / 3914 | 793 / 889 | **3.0-4.4x** |
+| 512 of 11328 | 3179 / 4067 | 891 / 1771 | **2.3-3.5x** |
+| 512 of 16384 | 4089 / 7028 | 1297 / 1597 | **2.6-4.4x** |
+| 128 of 16384 | 3058 / 3248 | 1137 / 1171 | **2.7x** |
+| 256 of 16384 | 3958 / 4133 | 1184 / 1475 | **2.7-2.8x** |
+
+and where the tournament *does* win, which is why the ratio rule stays:
+
+| shape | tournament | radix |
+|---|---:|---:|
+| 8 of 1024 (MoE routing) | 506 / 570 | 672 / 1019 |
+| 16 of 65536 | 78 / 76 | 143 / 189 |
+| 40 of 151936 (sampler) | 42 / 44 | 365 / 474 |
+
+The fix is one clause: `k_is_wide = k*8 >= ncols || k >= 128`. Nothing below `k = 128` changes
+algorithm, so MoE routing and the sampler keep the fast path; the corner with no consumer between 40
+and 128 is where the evidence stops, and the floor is set above it rather than extrapolated across it.
+
+Verified: full `TOP_K` eval **535/535** against the CPU reference (including the ties cases, where the
+*set* of picks and the values they point at must match, so a different algorithm cannot silently change
+the selection), and the new default reproduces the radix arm at every shape above (939 us at 512 of
+11328).
+
+What it is worth in the model: the depth profile had `TOP_K` at 66 ms of a 1594 ms chunk at 45k, and
+7 ms at 12k jumping to 31 ms at 20k - a step that is this crossover, not the row growing. Cutting it
+~3.4x gives back roughly **45 ms of a 45k chunk (2.9%)**, 20 ms at 20k. Not measured end to end: Qwen4
+needs 35 GiB of GTT and another session's training run holds 24 GiB, so the model-level A/B waits for a
+free box. The op-level evidence needs no model: same picks, 3.4x less time.

@@ -15362,11 +15362,17 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t k = dst->ne[0];
 
     // The tournament emits k candidates per workgroup per pass and needs a pass per
-    // halving, so it wins for small k over a long row (MoE routing). When k is a
+    // halving, so it wins for small k over a long row (MoE routing) and when k is a
     // large fraction of the row (QSA cell selection: 512 of 1088, measured 13.5x
     // faster) the halving barely shrinks the row and radix-select wins instead.
+    // The ratio alone is not enough: the emit scales with k, so a wide k over a row
+    // that is still 8*k long pays it too. Measured on gfx1151 at 2048 rows, radix is
+    // 2.0x faster at k=512 of 5196, 6.0x at 6144, and 2.7-4.0x at k=128..256 of
+    // 8192..16384, while the tournament keeps winning by 3-12x at k=8..40 over rows
+    // up to 151936 (MoE routing and the sampler). Hence the absolute floor: no
+    // consumer below k=128 changes algorithm.
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    const bool k_is_wide = k * 8 >= ncols;
+    const bool k_is_wide = k * 8 >= ncols || k >= 128;
     static const int force_radix = [] {
         const char * e = getenv("GGML_VK_TOPK_RADIX");
         return e != nullptr ? atoi(e) : -1;

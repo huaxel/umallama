@@ -16908,6 +16908,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // the same selection at depth: qwen4exp picks 512 of 11328 pools, the corner where the
+    // ratio says "tournament" and the absolute k says "radix"
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {11328, 2048, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -18975,6 +18978,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (auto cols : {520, 1000, 2048, 3000, 4096}) {
         for (auto nrows : {2, 16, 32, 48, 64, 128, 256, 512}) {
             test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 16));
+        }
+    }
+    // the ratio the QSA indexer selects at (k = 512), across the point where 8*k stops covering
+    // the row: 11328 is the row qwen4exp has at 45k tokens, where the ratio alone used to pick
+    // the slower of the two algorithms
+    for (auto cols : {4096, 8192, 8692, 11328, 16384}) {
+        for (auto nrows : {16, 2048}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+        }
+    }
+    // which of the two knobs decides: the ratio or the absolute width. Hold the ratio narrow
+    // (k = 512 of 5196 and 6144, both above 8*k) and widen k at a fixed row.
+    for (auto cols : {5196, 6144}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 2048, 1, 1}, 512));
+    }
+    for (auto k : {128, 256, 1024}) {
+        for (auto cols : {8192, 16384}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 16,   1, 1}, k));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 2048, 1, 1}, k));
         }
     }
     // backend sampler: one row of the vocab (llama-sampler.cpp top_k)
