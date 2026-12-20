@@ -18293,6 +18293,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (int64_t nb : {64, 256, 1024, 2048}) {
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, nb, 1, 1, GGML_TYPE_F32));
     }
+    // head sweep at a prefill row: the subgroup path's shared memory does not grow with the head
+    // count, so this is where it should overtake the scalar path if it ever does
+    for (int64_t nh : {4, 8, 16, 32, 64}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, nh, 4224, 512, 1, 1, GGML_TYPE_F32));
+    }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands

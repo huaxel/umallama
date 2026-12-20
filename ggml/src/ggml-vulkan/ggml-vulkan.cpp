@@ -14027,15 +14027,22 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
 
-    // prefill batches score on subgroup matrices: f32 keys of 128 read as vec4.
-    // GGML_VK_LI_SCALAR=1 forces the scalar path, which tiles 64 keys by 8 tokens and needs a
-    // fraction of the shared memory, so it runs several workgroups per CU where the subgroup
-    // path runs one. That is the measurement that decides which of the two owns this shape.
-    static const bool li_scalar = [] {
+    // Prefill batches can score on subgroup matrices: f32 keys of 128 read as vec4.
+    // That kernel stages a 64-key tile, a 64-token query tile and the f32 score tile, 51.2 KiB, so
+    // only one workgroup fits per CU on a 64 KiB LDS - 4 waves where the CU holds 40 - and it ends
+    // up latency-bound rather than bound by either roof. lightning_indexer.comp tiles 64 keys by 8
+    // tokens, needs a fraction of that shared memory and runs four workgroups per CU.
+    // On gfx1151 the scalar path wins at every head count and row size measured (min of 3-6
+    // interleaved invocations, contention only adds time): 1.7x at the Qwen4 prefill shape (11328
+    // pools by 2048 tokens, 6.8 vs 11.9 ms), 1.7x at 4 heads and 1.4x at 64 heads over a 4224-pool
+    // row. Every AMD device shares the 64 KiB LDS that causes this, so AMD defaults to scalar;
+    // GGML_VK_LI_SCALAR=1 or 0 forces either path for measurement.
+    static const int li_scalar = [] {
         const char * e = getenv("GGML_VK_LI_SCALAR");
-        return e != nullptr && atoi(e) != 0;
+        return e != nullptr ? atoi(e) : -1;
     }();
-    const bool use_cm1 = !li_scalar && ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
+    const bool prefer_scalar = li_scalar >= 0 ? li_scalar != 0 : ctx->device->vendor_id == VK_VENDOR_ID_AMD;
+    const bool use_cm1 = !prefer_scalar && ctx->device->pipeline_lightning_indexer_f32_cm1 != nullptr && k->type == GGML_TYPE_F32 &&
                          q->ne[0] == 128 && k->ne[0] == 128 && n_tokens >= 16 && q->nb[0] == sizeof(float) &&
                          k->nb[0] == sizeof(float) && (q->nb[1] | q->nb[2] | q->nb[3] | k->nb[2] | k->nb[3]) % 16 == 0;
     if (use_cm1) {

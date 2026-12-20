@@ -1782,3 +1782,41 @@ touching the default.
 The eval coverage at this shape exists now in both directions: 11328x2048 against the CPU reference
 passes on the subgroup path and on the scalar path (`GGML_VK_LI_SCALAR=1`), so whichever default
 wins, the oracle is in place.
+
+## The A/B above was resolvable after all: the scalar indexer wins, and AMD now defaults to it
+
+The first attempt at this comparison was ruined by contention measured as a *mean*. Contention only
+ever adds time, so the minimum over repeated interleaved invocations is the estimator: min of six,
+alternating, same binary, `GGML_VK_LI_SCALAR` switching the path.
+
+| shape | cm1 (min of 6) | scalar (min of 6) | |
+|---|---:|---:|---|
+| 11328 pools x 1024 tok | 5724 us | 3461 | **1.65x** |
+| 11328 pools x 2048 tok (45k ctx) | 11874 | 6777 | **1.75x** |
+
+and the head sweep at a 4224-pool row (min of 3), which is what decides whether the subgroup path
+ever wins on this device:
+
+| indexer heads | cm1 | scalar | scalar/cm1 |
+|---:|---:|---:|---:|
+| 4 | 1272 us | 755 | 0.59 |
+| 8 | 1616 | 1036 | 0.64 |
+| 16 | 2229 | 1574 | 0.71 |
+| 32 | 4616 | 3399 | 0.74 |
+| 64 | 7162 | 5227 | 0.73 |
+
+It never wins. That matches the occupancy arithmetic exactly: 51.2 KiB of shared is one workgroup per
+64 KiB LDS at any head count, so adding heads adds serial MMA work to a CU that cannot hide it, while
+the scalar path keeps four workgroups in flight.
+
+Default changed: `prefer_scalar = li_scalar >= 0 ? li_scalar != 0 : vendor_id == AMD`, with
+`GGML_VK_LI_SCALAR` as a tri-state so either path can still be forced. Every AMD device shares the
+64 KiB LDS this depends on; non-AMD keeps the subgroup path, which is unmeasured here.
+
+Verified: full `LIGHTNING_INDEXER` eval **296/296** against the CPU reference on the new default, and
+the shape at 11328x2048 passes with the subgroup path forced back. Default now measures **6.4 ms** at
+the production shape, against 11.9 for the path it replaces.
+
+What it is worth in the model, by the same ratio: the indexer was 95 ms of a 1594 ms chunk at 45k, so
+about **52 ms, ~2.7% of a deep chunk**, and proportionally less at shallower context. Not measured end
+to end for the same reason as the top-k: Qwen4 needs 35 GiB of GTT and the training run holds 24.
