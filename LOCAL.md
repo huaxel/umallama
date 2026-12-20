@@ -2060,3 +2060,70 @@ finding, not a new defect.
   Round 1 of the first attempt read 20.3 t/s at C=1 where round 2 read 67.6; the ratio
   between arms is meaningless until weights and shaders are resident, so discard every
   round before the third warm-up request.
+
+## A quiet box corrects two of my own numbers (2026-12-20, release 5c08571a3)
+
+The machine finally went quiet (load 2.9, no traffic, no resident model), which is the first
+time an in-model number this week was taken without a tenant on the CPU. Two claims did not
+survive it, and one harness trap explains both.
+
+### The dense q8_0 GEMMs are at ceiling; the "1.42x gap" was contention
+
+From the contended deep log the qkv_gate GEMM read 5027 us per call against 3530 us for the
+same shape in isolation, which looked like 1.42x of headroom on a 9% item. Re-measured
+back to back on the quiet box:
+
+| q8_0 GEMM | op-level | in-model | TFLOPS |
+|---|---:|---:|---:|
+| `m=12288 n=2048 k=2048` | 3530 us | **3168-3197 us** | **32.4** |
+| `m=2048 n=2048 k=4096` | - | 1480-1492 us | 23.1 |
+| `m=8192 n=2048 k=2048` | - | 2298-2326 us | 29.7 |
+| `HC_UP_MIX m=8192 k=256` | - | 473-488 us | 17.7 @ ~207 GB/s |
+
+In-model is *faster* than isolated, so there is no gap at all, and `HC_UP_MIX` at ~207 GB/s is
+at the 210 GB/s roof rather than the 76% I had computed from the contended block. The 5027 us
+figure was a busy machine, not a slow kernel. Coverage note: the perf set already carries both
+model shapes at `n=2048` (lines 18675-18678), so this needed no rebuild.
+
+### The scalar indexer is not 1.8x faster in-model, and the default stands
+
+Op-level at 32832 pools says scalar wins 1.8x (34374 vs 62511 us). In-model on the quiet box
+it does not reproduce at all. Warm ABAB, `pp4096 @ d32768`, weights already paged in:
+
+| arm | runs (t/s) | indexer us/call |
+|---|---:|---:|
+| cm1 (subgroup) | **1901.9 / 1897.1** | 2944 / 2999 |
+| scalar (shipped) | 1752.2, plus 1810.4 / 1898.6 / 1807.6 warmup | 3848 |
+
+At `d98304`, warm: scalar 1681.9 against cm1 1706.7 / 1687.3. So cm1 is never worse and is
+~1-5% ahead, which is inside the run-to-run spread of the scalar arm (1752-1899). Conclusion:
+the shipped scalar default is **not** a regression and does not justify another release, but the
+op-level table must never decide this again — it disagrees with the model in both directions.
+
+### The trap that caused both flip-flops
+
+**The first `llama-bench` run of a script pays the whole weight page-in and reads ~20% slow,
+and ABBA does not cancel it because only position 1 is penalised.** The `d98304` ABBA read
+scalar 1381 / cm1 1707 / cm1 1687 / scalar 1682 — which looks like a 24% cm1 win and is
+entirely the cold first arm. The earlier "+11.6% for scalar at 127K" that made scalar the
+default had the same shape in reverse: cm1 ran first and carried the cold penalty. Always
+spend one throwaway warm-up run before the first arm, then ABAB.
+
+### Clean deep ledger (d32768, 1020.6 ms chunk, 68 ops)
+
+| ms | % | op | verdict |
+|---:|---:|---|---|
+| 182.2 | 17.9 | selection `FLASH_ATTN_EXT`, 18.2 ms/call | 1.5x per key vs dense |
+| 97.3 | 9.5 | `MUL_MAT q8_0 m=12288` | 32 TFLOPS, ceiling |
+| 68.9 | 6.8 | MoE gate+up `q4_K` | ceiling |
+| 68.9 | 6.7 | `HC_POST_SIGMOID_GATE_NORM_F16` | 206 GB/s, roof |
+| 62.3 | 6.1 | MoE down `q5_K` | ceiling |
+| 60.1 | 5.9 | `MUL_MAT q8_0 m=2048 k=4096` | 23 TFLOPS |
+| 41.7 | 4.1 | `GATED_DELTA_NET` | ~14 TFLOP VALU roof |
+| 38.8 | 3.8 | `HC_UP_MIX` | ~207 GB/s, roof |
+| 37.0 | 3.6 | 8-way routed `ADD` | ~162 GB/s, roof |
+| 32.8 | 3.2 | `LIGHTNING_INDEXER` | 3.3 ms/call |
+
+Everything except attention is at a roof. Attention's depth growth is *not* gather locality:
+the op reads ~4.4 MB per call in 26.8 ms at 131K (~164 MB/s), so it is nowhere near memory
+bound; the growth is two tokens' selections becoming disjoint, which increases live key tiles.
