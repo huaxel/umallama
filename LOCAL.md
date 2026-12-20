@@ -2298,3 +2298,40 @@ chunk (gate 5.59 + up 5.59 + down 7.85), so at 210 GB/s the floor is 90 ms; the 
 (down) against **20.8 TF for a dense q4_K matmul at the same m=512, k=2048**, so both axes are at about a
 quarter to a half. Op cases for the real routing shape (256 experts, top-8, 2048 tokens) are now in the suite
 so this is measurable without loading a model.
+
+### The MoE is bandwidth-bound with 2.9x traffic amplification (2026-12-20)
+
+Measured at the shape Qwen4 actually runs (256 experts, top-8, 2048 tokens, ~64 rows per expert), the routed
+GEMM takes 2.99 ms per call and reproduces the in-model ledger (2.88 ms), so it can be studied without loading
+a model. What it does:
+
+| | |
+|---|---|
+| chosen config | `bm=64 bn=64`, `quantize_y=1` (q8_1 activations), `f16acc=0` (f32 accumulate) |
+| configs available | 2, at 32x32 and 64x64 - the selector already picks the wider one |
+| rows per expert | 64 = exactly `bn`, so each weight slice is read once |
+| m-tiles per expert | 8, each re-reading the same 139 KB activation block |
+
+So the weight traffic is irreducible 151 MB, but the activation traffic is 8 x 139 KB x 256 = 285 MB. Per call
+the kernel moves **432 MB** (256 experts x 8 m-tiles x 64 k-steps x 3.3 KB), which in 2.99 ms is **145 GB/s,
+about 70% of this box's 210**. That is the important number: the routed path is not a slow kernel by bandwidth
+standards, it moves 2.9x more bytes than it needs to.
+
+The mechanism is visible in the shader: `shared block_a_cache buf_a[BM * BK_STEP]` with `BK_STEP = 1` under
+`MUL_MAT_ID`, a single buffer set (no ping-pong), so every k-iteration is load -> barrier -> compute. Time is
+also nearly flat in tokens (1425 us at 4 rows per expert, 2339 us at 32, for a fixed 113 MB), which is the
+signature of weight streaming rather than routing work.
+
+**What must be true to fix it:** fewer m-tiles per expert. `bm=128` would halve the activation traffic
+(432 -> 294 MB) for ~1.4x on the whole MoE bucket, about 6% of the chunk. A 128-wide routed tile is *defined*
+(`l_warptile_mmqid*`) and passes the shared-memory check at ~18.5 KB of 64 KB, but it is not in the registered
+map for q4_K - the per-type `mul_mat_id_l_int` gate excludes it. That gate is the next thing to resolve, before
+writing any new kernel.
+
+Caveat on provenance: the traffic split above is arithmetic from the config, not a measured counter, because
+this toolchain has no `rocprof`. It is consistent with three independent observations (flat-in-tokens timing,
+the 432 MB / 145 GB/s fit, and the single-buffered loop), but it should be confirmed by the A/B once a
+128-tile config is reachable.
+
+Not measured this turn: the box was at load 21.7 with another session's process at 2006% CPU, so the
+forced-config A/B (32x32 vs 64x64) was void and discarded rather than reported.
