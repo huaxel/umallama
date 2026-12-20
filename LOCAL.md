@@ -2346,3 +2346,27 @@ Also fixed in this range: `load_row_ids()` fills `row_ids[0 .. _ne1-1]` but the 
 so a partial expert tile read uninitialised LDS and turned it into a global load at a garbage row offset every
 K step (`dc7b244c5`). Answers were unaffected; the read was undefined. Verified: `MUL_MAT_ID` 1678/1678 and all
 23 MoE arch tests on Vulkan, including `qwen35moe` and `clover_moe`.
+
+### The biggest dense GEMM is qkv_gate, and the int8 path does not beat it (2026-12-20)
+
+`MUL_MAT q8_0 m=12288 n=2048 k=2048` is the ledger's largest single op (30 calls, 3.22 ms each, 96.6 ms,
+32.0 TF). The weight is `blk.*.attn_qkv_gate.weight`, `[2048, 12288]`, and there is one per GDN layer - the 30
+calls are the 30 layers. So the 12288 rows are a fused QKV+gate projection consumed by reshape/split, **not** a
+gate/up pair: there is no SwiGLU epilogue to fold into it, which closes an idea that looked available.
+
+Per call it writes 100 MB of f32 output and moves ~152 MB in total, so 47 GB/s (22% of the box) alongside
+32 TF (62% of f16 peak). Neither roof, the same signature as the routed MoE.
+
+The obvious "the wrong family is running" hypothesis is refuted. The dense path forces the f16 `mul_mm_dq8`
+family and disables `quantize_y`, and `quantize_type` outranks `prefer_f16_b`, so `GGML_VK_DENSE_DQ8=0` really
+does test the int8 MMA path, whose peak is twice f16 on RDNA3. Interleaved, 5 pairs per shape:
+
+| shape | dq8 (f16) | int8 (q8_1) |
+|---|---|---|
+| m=12288 n=2048 k=2048 | **5504 median** | 7547 - loses 5/5 |
+| m=2048 n=2048 k=4096 | 2680 | 2852 - split 3/2 |
+| m=512 n=2048 k=2048 | 424 | 573 - loses 5/5 |
+
+So the extra pass that quantises B, plus the int8 tile's own overhead, costs more than the doubled peak buys.
+The gate is right; the 62% is inside the f16 family, i.e. tile and pipeline, not family choice. Do not reopen
+this without a profiler, which this toolchain still lacks.
