@@ -2209,3 +2209,38 @@ guard message as evidence that prod is off-release; check
 `systemctl show halo-box -p ExecStart` and confirm the process is a descendant of the unit's
 main PID.
 
+
+### The dq8 shape gate was reasoned from a story, not a measurement (2026-12-20)
+
+`dq8_dense_pipe` required `m >= 2048 && k <= 2048 && n >= 256` for f32 B, with the comment
+"converting B to f16 pays off only when M is large enough to amortize the reformat". The
+numbers say the opposite. At n=2048, k=2048, mmq vs dq8 in TFLOPS:
+
+| m | blocks (m/128 x n/256) | mmq | dq8 |
+|---:|---:|---:|---:|
+| 128 | 8 | **20.1** | 8.0 |
+| 256 | 16 | **22.8** | 16.1 |
+| 512 | 32 | 23.3 | **29.1** |
+| 1024 | 64 | 23.5 | **31.1** |
+| 2048 | 128 | 32.2 | 32.2 |
+
+The reformat cost per FLOP is *lowest* at the large-m long-k shape (m=2048, k=4096: 0.93 MB
+of B per GFLOP) and that is precisely where dq8 loses (25.6 vs 22.9 TF). What actually
+separates the regimes is occupancy: the crossover is 32 blocks against 40 CUs, i.e. the same
+3/4-full-device test the f16-B branch already used. `k > 2048` does lose at any m, so that
+bound was real.
+
+Two things to carry forward:
+
+- **A heuristic justified by a plausible cost story is a guess until one shape on each side
+  of it is timed.** Both halves of this condition were wrong in opposite directions, and the
+  comment made the wrong half sound deliberate.
+- **An op-level A/B is decisive where a model-level one cannot be.** This change is +25-33%
+  on a 2.3% bucket, so ~0.6% end to end - far under the box's ~2% floor, and not certifiable
+  at model level however many pairs are queued. The op numbers are deterministic, agree
+  across repeats, and have a mechanical explanation, so the dispatch change ships on those
+  while the end-to-end number stays unclaimed. Decode is unaffected: the gate needs n >= 256.
+
+Left open by the same census: `m=2048 k=4096` (40 calls, 60.1 ms, 25.6 TF) is still 20% off the
+31.8 TF that the k=2048 shapes reach. That is a BK=128 pipeline (`dq8_cfgs` only carries BK=64),
+so it is new tiling, not a gate.
