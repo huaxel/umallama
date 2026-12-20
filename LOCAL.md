@@ -1420,3 +1420,61 @@ same mistake would have ranked the models wrongly.
 Caveat on scope: this is throughput only. It says nothing about quality, and Qwen4 remains
 the capability pick - LFM2 is the speed pick, and the two differ by structure rather than by
 how well llama.cpp runs them.
+
+## The engine's own GEMM ceiling, and what is left above it
+
+Roofline tables compare against theoretical peak (51.2 TFLOPS f16 WMMA here). That is the wrong
+denominator for quantized weights: the achievable ceiling is a property of the quant type's kernel,
+and it can be measured directly with `test-backend-ops perf -o MUL_MAT`. At Qwen4's own shape
+(`m=4096 n=512 k=2048`, i.e. one dense projection at 2048 tokens), Vulkan0:
+
+| type | bits/weight | TFLOPS |
+|---|---:|---:|
+| q8_0 | 8.5 | **31.49** |
+| q4_0 | 4.5 | 24.46 |
+| q5_0 | 5.5 | 23.89 |
+| iq4_nl | 4.5 | 23.88 |
+| iq4_xs | 4.25 | 23.15 |
+| q4_1 | 5.0 | 23.00 |
+| **q4_K** | 4.5 | **21.32** |
+| q5_K | 5.5 | 20.08 |
+| q6_K | 6.5 | 19.30 |
+
+Three things follow, and each retires a candidate:
+
+- **q8_0 is 48% faster than any 4-6 bit format, and it is not bytes** - it is a different shader
+  family (`mul_mm_dq8`, f16 coopmat, because `can_quantize_y = false` for `dq8_dense_pipe`). So the
+  31-33 TFLOPS our dense projections reach is the machine's best quantized number, not 60% of a gap.
+- **The type spread among 4-6 bit formats is only 1.27x.** q4_K is 13% behind q4_0 at identical size.
+  Requantizing experts q4_K -> q4_0 would buy ~15% of the MoE (153 ms -> ~135 ms) and costs fidelity
+  plus a full requantize: ~1.5% of a chunk, not worth it. Using q8_0 for experts doubles weight bytes
+  and becomes memory-bound at the same 64 tokens/expert - also no gain.
+- **`m` is not the variable; type is.** Rising output rows at fixed n: q4_K 1024 -> 20.6, 2048 -> 20.9,
+  4096 -> 21.5, 8192 -> 23.7. q8_0 2048 -> 31.0, 4096 -> 31.6, 8192 -> 30.4, 12288 -> 33.2. Nearly flat
+  in both, so "small per-expert m is why the MoE is slow" is false.
+
+Token-count sweep, for the MoE regime: q4_K at n = 64 / 512 / 2048 gives 10.7 / 19.9 / 21.4 (m=1024)
+and 8.7 / 17.1 / 20.4 (m=512). A dense 64-row GEMM only reaches 9-11 TFLOPS, yet the model's fused
+per-expert matmul measures **22.4 TFLOPS** - routing 256 experts in one launch fills the machine better
+than any single small GEMM. The MoE is therefore *above* the dense ceiling at its own row count.
+
+Verdict per bucket, against the achievable ceiling rather than the theoretical roof:
+
+| bucket | ms/chunk | measured TFLOPS | its ceiling | verdict |
+|---|---:|---:|---:|---|
+| dense q8_0 projections | 155 | 31-33 | 31.5 | at ceiling |
+| MoE gate/up + down (q4_K/q5_K) | 153 | 22.4 | 20-21 dense | at ceiling |
+| QSA selection attention | 115 | **12.9** | 28.8 (same-shape dense) | **2.26x, the only real gap** |
+| HC post / 8-way add / conv | 145 | 168-222 GB/s | 210 | at ceiling |
+
+Unused `k` dimension: at `k=14336` the q8_0 path collapses to 19.8 TFLOPS where the same shape at
+`k=2048` gives 31.5 (and f16 to 9.4). That is a pipeline-selection cliff worth knowing about, but no
+model op we serve runs at `k` that large, so it is a note rather than a task.
+
+**What must be true to go faster, given the above.** Decode is at 93% of the DRAM roof, so only fewer
+bytes per *emitted* token helps - that is spec decoding, and it is already on. Prefill GEMMs are at
+their type's ceiling, so only a faster q4_K dequant or a different quantization format helps, both
+worth ~1.5%. The one structurally open item is the selected-key attention kernel at 2.26x the dense
+per-key cost, measured at equal `n_kv` in one run (4096 keys: dense 5.08 ms vs selection 11.46 ms per
+10 layers). Closing it needs halo-box's head-in-columns tile (`flash_attn_sel_cm`); a previous port of
+that kernel here was both slower and numerically wrong, so it is a project, not a patch.
