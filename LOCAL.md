@@ -3348,3 +3348,37 @@ straddle the baseline (0.82 / 1.02).
 Conclusion: leave the preset on `draft-mtp` only. n-gram drafting is worth revisiting only for a
 workload that echoes context verbatim (file rewrites, log continuations), not a code/chat mix.
 
+
+## What is actually left in a decode pass, in microseconds (2026-12-21)
+
+One steady no-speculation pass from `q4dec-ledger-h6K.log`, re-derived with a byte model that
+multiplies `MUL_MAT_ID` by its active-expert count (`n=8`) instead of assuming one stream:
+
+| | |
+|---|---:|
+| pass time | 16,529 us |
+| dispatches | 1,387 |
+| matmul weights + activations | **2.40 GB** |
+| achieved | **145 GB/s of 236** |
+| floor at roof | **10.2 ms** |
+| time in non-matmul nodes | 2,691 us (16.3%) |
+
+So the pass is at 62% of the bandwidth roof, and the 6.3 ms gap splits three ways: ~3.6 ms of matmul
+inefficiency (mid-size GEMVs measured at 78-86% of roof, small ones ramp-bound), 2.7 ms of non-matmul
+nodes (flash attention 238 us, GDN 507 us, HC, GLU, norms, copies), and 1.4-1.9 ms of wall clock outside
+the nodes entirely.
+
+**The fusion campaign that the last several sessions pointed at is worth at most 6.4%.** Of the 1,387
+dispatches, 891 take <= 6 us each and account for 2,800 us (16.9% of the pass), and the smallest observed
+node still costs 1.19 us — a proxy for the irreducible per-dispatch floor. Eliminating *every one* of
+those dispatches at zero cost would save 1,060 us, i.e. 6.4% of a pass, and no realistic subset gets
+near that: the largest families are 100x `MUL_MAT_VEC q6_K m=512 k=2048` (594 us), 78x
+`HC_POST_SIGMOID_GATE_NORM` (312 us), 61x `CPY` (282 us), 80x `DSV4_HC_PRE` (183 us). Fusing the
+whole HC chain would recover roughly 1.5-2%.
+
+That bound matters more than the individual items: it says the remaining decode gap to the specialist
+engines (Ciru/Crucible/Gufo at 138-280 tok/s) is **not** dispatch scheduling and **not** GEMV tuning. It is
+bytes per token, i.e. the weight format - EXL3 (~4 bpw with fused HIP kernels) and ROCmFP4 (4.25 bpw) are
+formats upstream llama.cpp cannot load. We have already taken what GGUF-compatible requantising gives
+(vC trunk +7.6%, q5_K head +4.1%), so closing the rest means adopting a non-upstream format fork.
+
