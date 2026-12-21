@@ -2463,3 +2463,36 @@ Also worth keeping: the suite's `kv_view=1 n_kv_max=2048` cases at 32K show the 
 (`nb=64` -> 7.99, `nb=32` -> 3.88, `nb=16` -> 1.92), so this rate is a property of per-query key views on
 this backend rather than a defect unique to our graph. That is the third result pointing at the indirect
 tile load, and it is why a fourth kernel attempt should start from the load path rather than the tiling.
+
+### The rows attention path is not bandwidth-bound - byte-reduction fixes cannot work (2026-12-21)
+
+The byte arithmetic looked conclusive: 1024 lists x 4352 cells x 2 K/V heads x 544 B of q8_0 K+V is
+**4.85 GB of traffic per call** for a **37.9 MB** working set, i.e. 266 GB/s effective in 18.22 ms, which
+is just above the 210 GB/s DRAM roof. That reads as a path thrashing the 32 MB MALL, and it was about to
+justify a gather-free rewrite (stream each pool once, accumulate into the lists that reference it).
+
+Disproved by the dtype test. Same shapes, only K/V type changes, so f16 is 1.88x the bytes:
+
+| `kv=4352 nb=2 n_slices=1024 n_cells=34816`, hs 256, 16 q heads over 2 K/V | us/run | vs q8_0 |
+|---|---:|---:|
+| `q8_0` | 25372 / 24933 | - |
+| `f16` | 28022 / 27272 | **1.10x** |
+
+1.88x the bytes for 1.10x the time. So the path is **not** bandwidth-bound, and every fix in that family -
+gather-free pool streaming, MALL residency, staging K/V into a compact scratch - is ruled out before
+anyone builds it. The earlier "266 GB/s effective" figure is real but it is not what limits the kernel.
+
+Two things this does leave standing:
+
+- **The model's own call shape was never in the suite.** The existing "32k prefill" case is
+  `kv=18432 nb=8 n_slices=64`, the old group-8 layout; `prompt_group_for` gives `n_group = 16/gqa = 2`, so
+  the real call is `n_res = 4352` with **1024 lists of 2 queries**. Both are now cases
+  (q8_0 and f16), and they give the baseline this item was missing: **25.4 ms** per call.
+- **List order costs 1.37x.** The case uses distinct random cells per slice and takes 25.4 ms, against
+  the model's 18.22 ms with pool-ordered lists. So locality does carry ~37% even though dtype does not -
+  consistent with sector waste at 272 B per row rather than with total bytes.
+
+Since the path is neither bandwidth-bound (dtype) nor fixable by widening the tile (the Bc 32/64 sweep
+was slower, though it ran on a ~6 ms case rather than this one), the honest next probe is the Bc sweep
+**at this shape**, which is now expressible. Do not start from the load path after all - that was this
+note's previous recommendation and this measurement removes its premise.

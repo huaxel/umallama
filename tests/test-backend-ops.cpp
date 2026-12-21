@@ -18799,6 +18799,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8704, 18432, 8, 64, GGML_TYPE_Q8_0));  // 8k prefill
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 18432, 8, 64, GGML_TYPE_Q8_0)); // 32k prefill
 
+    // The call the graph actually makes at 32K depth, which none of the cases above express: prompt_group_for
+    // gives n_group = 16/gqa = 2, so a 2048-token ubatch is 1024 lists of n_res = 4352 cells (kpool 4,
+    // 512 pools per token plus the 3-cell tail, padded to a 256 boundary), 2 queries each, 16 query heads
+    // over 2 K/V heads. Measured in the model at 18.22 ms per call, 8.0 TF.
+    // The q8_0/f16 pair is the bandwidth test: the rows path re-reads K/V per list, so 4.85 GB of traffic
+    // for a 37.9 MB working set. f16 is 1.88x the bytes, so a bandwidth-bound kernel must be ~1.88x
+    // slower and a compute-bound one must match. Perf only - the shorter q8_0 rows cases above already
+    // carry the CPU-reference check for this kernel.
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_F16));
+
     // prefill over a quantized K/V cache in the cache layout, which flash attention converts to f16 first
     for (int64_t kv : {8192, 32768}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
