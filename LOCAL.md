@@ -3161,8 +3161,11 @@ Captured the first ledger of a speculative decode pass (served preset: q5_K head
 | draft step (1 position) | 116 | 0.75 ms | 0.71 ms (6.3%) |
 
 So the draft path is 6%, not the 20% a per-position cost model predicts, and the verify pass is where
-decode time goes. It moves 2.31 GB of weights in 24.0 ms — **96 GB/s against the 236 GB/s this box
-reaches on a single large GEMV**.
+decode time goes. It moves 2.31 GB of weights in 24.0 ms, a pass average of 96 GB/s.
+
+Do not read that average as a kernel rate. It covers the whole pass, including the GPU idle fraction and
+the small ops; the per-op A/B in the next section shows the large weight streams at 219-237 GB/s at this
+same width, against a 236 GB/s roof.
 
 ### The multi-column GEMV is not a defect -- the cold op cases compared two different kernels
 
