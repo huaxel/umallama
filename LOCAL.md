@@ -3575,3 +3575,34 @@ that the output head reaches in the same pass.
 q5_K and would read 425 MB at q4_0 (-18%), i.e. 4.3% of the pass and ~+2% served by the 0.5 elasticity,
 not +3.5%. For **+0.0079 KLD** — 45% of the entire installed trunk's damage, for a fifth of its speed
 gain — that is a bad trade, and its queued A/B was stopped rather than spending a quiet window on it.
+
+### Expert precision is the expensive end, not the cheap one (measured)
+
+The one family never requant-tested was the experts (29% of a decode token). Built the candidate from the
+original UD-Q4_K_M source with **all 123 `ffn_{gate,up,down}_exps` at q3_K** and everything else at its
+installed type (verified: exactly 123 changed tensors, zero unexpected). Experts drop 617 → 442 MB/token,
+−7.3% of the pass, ~+3.6% served by the 0.5 elasticity. Priced with the calibrated KLD instrument:
+
+| arm | Mean KLD | top-1 | PPL ratio | KLD per % of pass bytes removed |
+|---|---:|---:|---:|---:|
+| q5_K output head | +0.0005 | −0.06 pt | — | **~0.00005** |
+| vC dense trunk (q6_K) | +0.0178 | −2.6 pt | — | 0.0012 |
+| vA fused projection (q4_0) | +0.0079 | −0.6 pt | — | 0.0018 |
+| **experts (q3_K)** | **+0.0780** | **−5.1 pt** | **1.028** | **0.0082** |
+
+So experts are **seven times more expensive per byte** than the trunk and ~170x the head. The hypothesis
+that MoE routing would dilute expert damage is wrong: with 8 of 256 experts active, every one of them
+carries the whole FFN for that token, so there is no dilution to hide behind. **Rejected**; the candidate is
+deleted, and `/tmp/q4_expq3.txt` (43 s to rebuild) is the map if it is ever wanted.
+
+That completes the requant frontier: the cheap bytes are spent, and what is left costs 0.008-0.0082 KLD per
+percent of a pass. q4_K_M experts are the right choice and further file tuning is a net loss.
+
+### Correction: the HC chain is worth ~1%, not 4-5%
+
+Tracing `build_hc_mix` (`src/models/qwen4exp.cpp:364-490`) shows the chain per HC block is
+`rms_norm → mul → hc_down_inject (with SCALE+SILU already in its epilogue) → hc_up → dsv4_hc_pre_gated`.
+So the down GEMM's epilogue is **already fused** (`MUL_MAT+SCALE+[SILU,x]`, 80 calls, 161 GB/s) and the
+remaining separate pass is `DSV4_HC_PRE` (80 calls, 2.28 us, 182 us/token = **1.1%**). Folding it into the
+up GEMM's vec epilogue is the whole prize, which is under this box's noise floor. The two HC GEMMs cannot
+fuse into each other: up depends on down. `TODO-8bb4aa58` is re-scoped to that 1.1% with the trace recorded.
