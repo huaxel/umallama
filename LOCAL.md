@@ -3382,3 +3382,42 @@ bytes per token, i.e. the weight format - EXL3 (~4 bpw with fused HIP kernels) a
 formats upstream llama.cpp cannot load. We have already taken what GGUF-compatible requantising gives
 (vC trunk +7.6%, q5_K head +4.1%), so closing the rest means adopting a non-upstream format fork.
 
+
+## Prefix cache on Qwen4: 62 tokens re-prefilled per turn, with a one-off cliff on divergence (2026-12-21)
+
+Since Qwen4 is a GDN hybrid, `server_prompt::get_reuse` sets `n_swa = 0` ("a recurrent state holds one
+position only"), so a changed prompt can only resume from a stored context checkpoint
+(`ctx-checkpoints = 64`, `checkpoint-min-step` default 8192). Worth knowing what that costs in practice:
+
+**Growing conversation** (700-rule ≈ 21k-token prefix, 5 turns appending ~60 tokens each):
+
+| turn | prompt_n | cache_n | prompt_ms |
+|---:|---:|---:|---:|
+| 1 | 2,062 | 21,059 | 1,385 |
+| 2 | 61 | 23,117 | 325 |
+| 3 | 62 | 23,174 | 196 |
+| 4 | 62 | 23,232 | 189 |
+| 5 | 62 | 23,290 | 204 |
+
+So an agent loop re-prefills ~62 tokens per turn (0.2 s), not the prefix. Identical prompt entirely
+repeated: 4 tokens, 61 ms.
+
+**The cliff is only on divergence**: replacing the tail instead of appending costs exactly one ubatch —
+`prompt_n = 2,051 = 2048 + 3` — i.e. 1.3 s once, then 62 tokens/turn again. Editing context mid-thread
+therefore costs ~1.3 s per edit, not per token. No knob is worth changing for this.
+
+## What a 4.25 bpw format fork would actually be worth: ~+10%, not +45%
+
+Measured byte-elasticity of served decode, from the two requants already shipped:
+
+| change | pass bytes | served decode |
+|---|---:|---:|
+| vC trunk (dense −15.3% of the pass) | 2.779 -> 2.355 GB | 82.5 -> 88.8 t/s (+7.6%) |
+| q5_K head (−0.245 GB, −10.2%) | 2.355 -> 2.110 GB | +4.1% |
+
+Elasticity is **0.45-0.50**: half of every byte saving is lost to the 16% of the pass that is non-matmul
+nodes plus the 8-11% that sits outside the nodes. So an EXL3/ROCmFP4-style 4.25 bpw repack (−23% of pass
+bytes) buys **+10-12% served**, which does not close the gap to Ciru/Crucible/Gufo (138-280 t/s) — those
+engines are a whole-engine integration on a format upstream llama.cpp cannot load. Decision inputs:
++10-12% for abandoning upstream-loadable GGUF.
+
