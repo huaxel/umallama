@@ -19226,15 +19226,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // and therefore measures a cached rate; a decode pass reads a different tensor in each of 40
     // layers, so the cold variants use a batch of distinct matrices (bs) to force the bytes
     // through DRAM. Measured 2026-12-21 on gfx1151 against a 236 GB/s roof: at n=1 these shapes
-    // stream at 225-237 GB/s, and at n>=2 they fall to 88-103 GB/s for the same bytes, flat from
-    // n=2 through n=8. That is why an extra speculative position is nearly free in a pass and why
-    // the vec-vs-tiled choice does not explain it (both paths measure the same at n=3).
+    // stream at 225-237 GB/s.
+    //
+    // Careful with the bs>1 variants: a batch of matrices leaves ne12 != 1, which the vec GEMV
+    // path does not accept (it asserts ne11 == 1 || ne12 * ne13 == 1), so n>=2 goes to the tiled
+    // MUL_MAT instead -- the log names MUL_MAT_VEC at n=1 and MUL_MAT at n>=2. They therefore
+    // compare two different kernels, not one kernel at two widths, and their 88-103 GB/s says
+    // nothing about the multi-column GEMV. The model runs n=3 with ne12 = ne13 = 1, which does
+    // take the vec path: the in-model ledger has the same shape at 213 GB/s at n=3 against 222 at
+    // n=1 (q6_K m=8192 k=2048), so the multi-column GEMV is not a bandwidth defect.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {1, 1}, {1, 1})); // router
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1})); // attn_qkv_gate
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
-    // cold: the same shapes at one column, and the width scan that locates the step
+    // cold: the same shapes at one column, and the width scan. The step these locate at n=1 -> n=2
+    // is the kernel switch (vec GEMV to tiled MUL_MAT) that a bs>1 batch forces, not a width effect.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 1, 2048, {40, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 2, 2048, {40, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {40, 1}, {1, 1}));
@@ -19243,8 +19250,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {8, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {64, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {64, 1}, {1, 1}));
-    // row-count scan at a constant stream: workgroups go 16x while the rate at n=3 stays ~90 GB/s,
-    // so the loss is not a shortage of parallel work
+    // row-count scan at a constant stream: workgroups go 16x while the tiled path's rate at n=3
+    // stays ~90 GB/s, so that path is not short of parallel work
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 1, 2048, {4, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 3, 2048, {4, 1}, {1, 1}));
 

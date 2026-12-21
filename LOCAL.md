@@ -3164,35 +3164,45 @@ So the draft path is 6%, not the 20% a per-position cost model predicts, and the
 decode time goes. It moves 2.31 GB of weights in 24.0 ms — **96 GB/s against the 236 GB/s this box
 reaches on a single large GEMV**.
 
-### Every existing op case measures a cached rate
+### The multi-column GEMV is not a defect -- the cold op cases compared two different kernels
 
 `test-backend-ops` perf re-reads one weights buffer, which stays in the 32 MB MALL, so it reports rates a
 real pass cannot reach: the router shape measures 3.3-4.5 us at n=1..4 cached, against 53 us in-model.
-Added cold cases that give each batch element its own matrix (`bs`), so the bytes must come from DRAM.
-Measured on gfx1151 (all runs ~80-135 MB of weights):
+Cold cases that give each batch element its own matrix (`bs`) do force the bytes through DRAM, and at n=1
+they measure 225-237 GB/s.
 
-| shape | n=1 | n=2 | n=3 | n=8 |
-|---|---:|---:|---:|---:|
-| f32 256x2048 (router) | **230 GB/s** | 84 | 88 | 81 |
-| q5_K 12288x2048 (attn_qkv_gate) | **225** | — | 99 | — |
-| q6_K 512x2048 | **230** | — | 90 | — |
-| q6_K 8192x256 (thin k) | 127 | — | 103 | — |
+**But the n>=2 rows of those cases are not a multi-column GEMV measurement.** A `bs` batch leaves
+`ne12 != 1`, and the vec GEMV path requires `ne11 == 1 || ne12 * ne13 == 1`, so it is not taken: with the
+profiler on, the same case is named `MUL_MAT_VEC` at n=1 and `MUL_MAT` at n>=2. They compare the vec GEMV
+against the tiled matmul, not one kernel at two widths. The earlier reading that the multi-column variant
+costs ~2.5x per byte, and the ~150-190 tok/s ceiling derived from it, are withdrawn.
 
-Two hypotheses died on the way, both of which looked plausible from the ledger alone:
+**What the model actually does.** At n=3 the decode graph has `ne12 = ne13 = 1`, so the vec path *is* used
+with `NUM_COLS = 3`. The in-model ledger (MTP run, `q4dec-spec.log`) has the same weights and the same
+kernel at both widths, which gives a clean A/B:
 
-- **Wrong path.** Forcing the tiled matmul instead of the vec GEMV at n=3 changes nothing (932 vs 951 us,
-  same bytes). The cached-only earlier comparison had the tiled path 5x worse, which does not transfer.
-- **Too few workgroups.** At n=3 a constant 134 MB stream moves at 101 GB/s with 1024 rows and 82 GB/s with
-  4096 rows — 16x the workgroups, no recovery. Not starvation.
+| op, same weights | n=1 us | GB/s | n=3 us | GB/s | n=3/n=1 |
+|---|---:|---:|---:|---:|---:|
+| q5_K 248320x2048 (output head) | 1457.2 | 239.9 | 1472.6 | 237.4 | 1.01 |
+| q5_K 8192x2048 | 51.1 | 225.7 | 52.7 | 218.9 | 1.03 |
+| q5_K 2048x4096 | 27.6 | 208.9 | 29.8 | 193.4 | 1.08 |
+| f32 256x2048 (router) | 10.7 | 195.3 | 17.1 | 122.8 | 1.59 |
+| q6_K 256x8192 | 9.7 | 177.4 | 11.7 | 146.5 | 1.21 |
+| q6_K 8192x256 (thin k) | 15.0 | 114.8 | 18.2 | 94.3 | 1.22 |
+| q5_K 2048x512 | 5.5 | 130.4 | 7.1 | 102.2 | 1.28 |
+| bf16 128x2048 (indexer k_proj) | 6.2 | 85.0 | 8.7 | 60.3 | 1.41 |
 
-The step is at **n=1 -> n=2 and then flat through n=8**: the multi-column variant costs ~2.5x per byte
-regardless of width, which is also why an extra speculative position is nearly free inside a pass (the pass
-grew 11% from 3 to 4 positions) while deeper drafting still loses to acceptance.
+So the cost of two extra columns is 1-8% on the shapes that carry the pass, and the large streams run at
+**219-237 GB/s = 93-100% of the 236 GB/s roof at n=3**. A `mul_mat_vec` shader session is not justified:
+the weight-streaming path is at its roof. What is left is the small and mid shapes (60-146 GB/s at both
+widths) and the ~15-35% GPU idle, and the idle's cause is still unproven -- a core-pinning test on
+2026-12-21 could not answer it because the box was contended (unpinned 18.5 t/s against 52.1 t/s pinned to
+four cores, an incoherent ordering), so those numbers are void rather than a finding.
 
-**What that implies.** Speculation's ceiling here is set by this path, not by acceptance alone: the pass
-would be ~10 ms instead of 24 if the multi-column GEMV streamed at the single-column rate, i.e. ~150-190
-tok/s at the current acceptance. Closing it is a shader change in `mul_mat_vec` (register pressure or a
-staged/split-k variant), not a dispatch rule, and it now has a benchmark that can measure progress.
+**Caution for the next session.** The per-op timings in `GGML_VK_PERF_LOGGER` output are GPU timestamps and
+usable; the `Total time:` line of a block is *not* a per-block wall time (one 20 ms block reports 3.1 ms of
+ops, and 64 blocks at 21 ms would exceed the whole 1.43 s run), so do not divide bytes by it.
 
 Cases added: the five in-model n=3 shapes to both sets (correctness oracle, all pass against the CPU
-reference) and the cold/width/row-scan variants to the perf set.
+reference) and the cold/width/row-scan variants to the perf set, with comments recording which kernel each
+one actually takes.
