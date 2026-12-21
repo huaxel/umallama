@@ -1979,7 +1979,8 @@ bool llama_context::set_h_nextn_rows(int64_t row0, int64_t n_rows, const float *
 // CPU result as well (65536 1-row experts, 1024 and 4096 ids).
 static bool logits_rows_form(const char * backend, ggml_type type, int64_t n_vocab, int64_t n_rows) {
     const bool type_ok = type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q4_K ||
-                         type == GGML_TYPE_F16  || type == GGML_TYPE_F32  || type == GGML_TYPE_BF16;
+                         type == GGML_TYPE_Q5_K || type == GGML_TYPE_F16  || type == GGML_TYPE_F32  ||
+                         type == GGML_TYPE_BF16;
     if (!type_ok) {
         return false;
     }
