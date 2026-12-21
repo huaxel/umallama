@@ -2904,3 +2904,55 @@ moves (86.9 vs 87.6 ms). Deeper drafting is negative at this acceptance rate reg
 Both negative results mean the installed preset is at a local optimum for the two knobs the community cites.
 The remaining distance to their numbers is *weight format* (their `Q4_0_ROCMFP4`, 4.50 bpw, unloadable by
 upstream) and non-llama.cpp engines, not configuration. Recorded so a later session does not re-open either.
+
+### Qwen4 decode: what speculation actually buys, and the depth that wins (2026-12-21)
+
+Decode on this model is byte-bound, so the only decode lever is *emitted tokens per weight read*. That made the
+speculative knobs worth measuring properly: 28 prompts x 2 rounds, arms alternating, one knob at a time, weights
+fixed at the installed vC trunk.
+
+| arm | r1 | r2 | median | accept | tokens/pass |
+|---|---:|---:|---:|------:|---:|
+| n-max 3, p-min 0.15 (was shipped) | 88.31 | 87.58 | 87.94 | 0.499 | 2.45 |
+| **n-max 2, p-min 0.15 (installed)** | **90.14 / 90.80** | **90.76 / 91.73** | **90.9** | **0.652** | 2.27 |
+| n-max 3, p-min 0.00 | 87.14 | 88.60 | 87.87 | 0.498 | 2.45 |
+| n-max 4, p-min 0.15 | 70.91 | 78.54 | 74.72 | 0.386 | 2.49 |
+| no speculation (anchor) | 62.43 | 62.36 | **62.4** | 0.000 | 1.00 |
+
+Base was re-measured five times across two sessions: 88.46 / 88.31 / 87.58 / 88.85, plus one 80.18 outlier with
+sd 19.9. n-max 2 was measured four times and never fell below 90.14, so it beats every clean base sample even
+though a single pair is inside the ~2% SEM. The mechanism is not marginal: the third draft is the least likely to
+be accepted, so acceptance falls from 0.652 to 0.499 while tokens per pass *rises* only 2.27 -> 2.45.
+
+Two knobs are now closed: n-max 4 loses 15% (acceptance collapses to 0.386 while tokens/pass stays 2.49, so the
+extra draft token is paid for and not delivered), and p-min 0.00 is a wash (0.498 vs 0.499 acceptance) because
+greedy sampling makes the probability floor inert.
+
+### The draft overhead, priced
+
+The no-speculation anchor is the number this model never had: **62.4 t/s, sd 1.2** (1.2% across 28 prompts, far
+tighter than any speculative arm because there is no acceptance variance). Against it:
+
+| passes/sec | ms per trunk pass | positions verified | tokens/pass |
+|---|---:|---:|---:|
+| 62.4 | 16.0 | 1 | 1.00 |
+| 40.0 | 25.0 | 3 | 2.27 |
+| 36.1 | 27.7 | 4 | 2.45 |
+
+So speculation is worth **1.45x** over raw decode, and verifying three positions instead of one costs **56% more
+per pass** while emitting 2.27 tokens. That extra cost is inherent: each verified position routes to its own top-8
+of 256 experts, and the attention and output head work also scale with positions. It is not launch overhead and
+not bandwidth waste, which is why the earlier "93% of the DRAM roof" framing was misleading for the speculative
+path: the pass reads more *distinct* weight than one token's worth.
+
+Consequence for expectations: the reachable decode ceiling at this acceptance is ~2.3 tokens per 25 ms pass, i.e.
+about 91 t/s with the current trunk. Getting past that needs either higher draft acceptance (a better draft head,
+not configurable) or fewer bytes per pass (a lower-bpw expert quantisation), not more scheduling work.
+
+### Installed
+
+`/etc/halo-box/models.ini` `[Qwen4-35B-A3B]` now sets `spec-draft-n-max = 2` with the measurement in a comment.
+Backup: `models.ini.before-qwen4-n2`. Verified live after restart: child argv carries `--spec-draft-n-max 2`,
+shortlist still resolves 32768 of 248320 rows, no error/abort lines, and live decode 89.2 / 89.4 / 90.3 t/s at
+acceptance 0.610. The first request after a load reads 58.8 t/s because `load-mode = none` pages weights in
+lazily; that is a load artefact, not steady state.
