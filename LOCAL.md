@@ -3474,3 +3474,64 @@ would read as a shard. Backup `models.ini.before-q36-trunk`; rollback is restori
 Live after install: shortlist engaged (`logits for 32768 of 248320 rows`, 21290 ids), **144.1 t/s** at
 acceptance 0.824 on a short prompt, coherent output, zero journal errors. Qwen4 was restored as the
 resident model afterwards.
+
+
+## Quality instrument: KL divergence, because perplexity is blind at this scale
+
+Everything shipped today was accepted on a perplexity instrument that cannot see its own subject: at 12
+chunks it reports sd 0.0233 on a 2.05 mean (±1.1%), so the quoted "+0.18% / +0.27%" figures were inside the
+noise envelope. The repo already ships a sharper tool — `llama-perplexity --save-all-logits` then
+`--kl-divergence --kl-divergence-base` — which compares the full next-token distribution against the stock
+model. This is the standard quant-quality metric, and it costs ~30 s per arm once the base log-probs exist.
+
+**Calibration first** (MiniCPM5-1B, CPU, `-c 512 --chunks 8`, so the pipeline is proved before it is used):
+
+| arm | Mean KLD | top-1 agreement |
+|---|---:|---:|
+| identical model (control) | **0.000000** | 100.00% |
+| Q8_0 → Q4_K_M | **0.040908** | 93.38% |
+
+The floor is exactly zero, so any nonzero reading is real. Base log-probs are stored as uint16, so a
+same-model replay still shows PPL ratio 1.000834 — the PPL ratio carries storage noise, the KLD does not.
+
+**Measured on the shipped files** (`-c 2048 --chunks 12`, base = the stock UD-Q4_K_M of each model, 12.3k
+scored positions, 5.7 GB of saved log-probs per base):
+
+| model / arm | Mean KLD | top-1 | PPL ratio |
+|---|---:|---:|---:|
+| Qwen4 orig (control) | 0.000000 | 99.992% | 1.000834 |
+| Qwen4 trunk only (q8_0 head) | 0.017349 ± 0.000694 | 97.467% | 1.003259 |
+| **Qwen4 installed** (trunk + q5_K head) | **0.017828 ± 0.000697** | 97.410% | 1.003452 |
+| Qwen4 vA (fused projection → q4_0) | 0.025745 ± 0.001054 | 96.839% | 1.000721 |
+| Qwen3.6 orig (control) | 0.000000 | 100.000% | 1.000553 |
+| **Qwen3.6 vE installed** | **0.019980 ± 0.002419** | 98.086% | 1.003564 |
+| Qwen3.6 dense Q6_K, unprotected | 0.016694 ± 0.002113 | 98.021% | 1.007168 |
+| Qwen3.6 dense Q4_K, unprotected | 0.070775 ± 0.005582 | 95.780% | 1.044965 |
+| Qwen3.6 dense Q4_0, unprotected | 0.059982 ± 0.004350 | 95.626% | 1.022038 |
+
+What this actually says:
+
+- The two shipped requants cost **0.0178** and **0.0200** mean KL. An *unprotected* all-dense Q4_K on the
+  same model costs **0.0708** and +4.5% PPL, and Q8_0→Q4_K_M on a 1B costs 0.0409. So each shipped config
+  is roughly a quarter of one unprotected Q4_K step: the tensor protection is doing real work, and the cost
+  is now bounded and quantified instead of unknown.
+- The q5_K output head adds **0.000479 KLD and 0.06 points of top-1** on top of the trunk. That is the
+  evidence its +4.1% decode was a good trade, and it is a far better argument than the PPL line quoted then.
+- `dense Q4_K` scoring worse than `dense Q4_0` on both KLD (0.071 vs 0.060) and PPL (+4.5% vs +2.2%)
+  reproduces the earlier finding that a higher k-quant is not automatically better on these requants.
+
+**Candidate priced, not shipped:** vA rewrites the 802 MB fused projection from q5_K to q4_0 and nothing
+else (30 tensors, verified exactly), saving ~146 MB/token of a ~2.0 GB pass. It costs **+0.0079 KLD**
+(0.01783 → 0.02575) and −0.57 points top-1, which by the measured 0.5 byte elasticity should be worth
+~+3.5% served decode. Built at `/mnt/ai_models/experiments/q4-vA/Qwen4-vA.gguf`; its speed A/B is queued
+behind `~/bench36/q4-vA-power.py`, which refuses to run unless the box is quiet.
+
+Caveat worth keeping: KLD is a distributional proxy measured on 12 code-ish English chunks, not a
+capability benchmark. It ranks quant variants far better than PPL does; it does not prove task accuracy.
+
+### Harness trap, hit again
+
+`gpu_guard.sh` returns on its **first** failing check, so its "BUSY — production resident" (rc 4) hides CPU
+contention behind it. A waiter keyed on rc 4 therefore started a served A/B on a box at load 26. That run
+was killed before its numbers were used, and the harness now requires `os.getloadavg() < 3`, re-checks the
+guard after unloading, and withholds its verdict entirely if any arm ran at load ≥ 4.
