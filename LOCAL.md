@@ -2436,3 +2436,30 @@ groups raise the column waste faster than they fill the tile (group 8 was measur
 flash attention time at 16K-32K), and group 1 leaves a degenerate single-query tile. `LLAMA_QSA_GROUP`
 still overrides it for measurement. There is nothing to tune here; the remaining rows cost is the
 indirect load, not the group size.
+
+### The attention gap is 2.3x against its real ceiling, not 4.6x (2026-12-21)
+
+The rows bucket was being judged against 36.7 TF, which is this engine's dense flash attention at *short*
+context without a real mask. Put the exact model shape into the perf set instead
+(`hsk=256 hsv=256 nh=2 nr23=[8,1] kv=32768 nb=2048 mask=1 q8_0/q8_0`, our 16 query heads over 2 K/V heads,
+2048 tokens, 32K depth):
+
+| path, at 32K depth | us/call | TF |
+|---|---:|---:|
+| dense, mask, 2048 queries, full 34816 keys | 63118 | **17.42** |
+| our rows path, 1024 lists of 4352 cells | 18220 | 8.00 |
+
+Two things follow, and the second is the one that matters:
+
+- **Dense over the real cache is still far worse**: 1168 GFLOP at 17.42 TF is 67 ms per call against the
+  selection's 18.2, so the QSA selection is the right structure and this re-confirms it. (The earlier note
+  said 318 ms; that used 36.7 TF, so the true figure is worse for dense, not better.)
+- **The reachable ceiling for a selection kernel is 17.42 TF, not 36.7.** At that rate the same 146 GFLOP
+  takes 8.4 ms instead of 18.2, so the whole bucket has **98 ms (9.6% of the chunk)** of headroom rather
+  than the 142 ms (13.9%) I recorded. Dense scaled linearly to 4352 columns would be 7.9 ms, so the rows
+  kernel is **2.3x** off - the gap is real but it is a 2.3x kernel problem, not a 4.6x one.
+
+Also worth keeping: the suite's `kv_view=1 n_kv_max=2048` cases at 32K show the same 8 TF shape
+(`nb=64` -> 7.99, `nb=32` -> 3.88, `nb=16` -> 1.92), so this rate is a property of per-query key views on
+this backend rather than a defect unique to our graph. That is the third result pointing at the indirect
+tile load, and it is why a fourth kernel attempt should start from the load path rather than the tiling.
