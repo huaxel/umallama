@@ -2398,3 +2398,41 @@ Graph-level coverage for those two: the 12 MoE `test-llama-archs` configurations
 (`qwen35moe`, `qwen4exp`, `clover_moe`, `deepseek2` incl. all four MoE-cache variants, `deepseek4`,
 `deepseek41`, `glm4moe`) pass under `GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1`,
 NMSE 4e-08 to 8e-07, which is the configuration that actually selects the patched pipelines.
+
+### The dense q8_0 "roof" was measured against a peak this shape never reaches (2026-12-21)
+
+The roofline note claimed the dense bucket had ~64 ms of headroom because `q8_0 m=12288` runs at 31.8 TF
+against a ~51 TF f16 peak. Put a same-shape f16 twin in the perf set to check that, and the premise fails:
+
+| case at `m=12288 n=2048 k=2048` | us/run | TF | note |
+|---|---:|---:|---|
+| `q8_0` A, f32 B, dq8 (f16-B) family | 3450-3474 | **29.7-29.8** | the shipped path |
+| `q8_0` A, f32 B, `GGML_VK_DENSE_DQ8=0` (int8 MMA) | 3985-4012 | 25.7-25.9 | 5/5 slower, as recorded before |
+| `f16` A, f32 B | 11441-12317 | **8.4** | *slower* than q8_0, so not a control |
+| same three at `m=2048 n=2048 k=4096` | | 25.6 / - / 15.8 | same ordering |
+
+So f16-A-with-f32-B is not a ceiling at all - it is a slow path in this backend, 3.3x *behind* q8_0 - and
+the 51 TF spec peak is irrelevant to a shape that never gets near it. Three consequences:
+
+- **dq8 is the right family** and 29.7 TF is what this shape yields from it. The in-model rate matches:
+  the ledger's `qkv_gate` calls run at 32 TF, i.e. the graph already extracts the op ceiling.
+- **The int8 alternative loses by 13%**, so the 2x int8 WMMA peak is not reachable through the existing
+  int8 path - it sits at 24% of that peak, half the utilisation dq8 achieves against f16 peak.
+- The shape is genuinely compute-bound (OI 720 FLOP/B against a 252 ridge), so the remainder is WMMA
+  utilisation inside one family, which needs a profiler this toolchain lacks.
+
+Net: the "64 ms gap" is not a gap to recover by choosing better; it is the ceiling, and beating it needs a
+new integer kernel that first has to beat the 25.8 TF the integer path already achieves. Recorded as closed
+for a third time, now with the family comparison that settles the reason.
+
+`q8_0`'s 25.7 -> 29.7 TF from the `5951ae353` occupancy gate reproduces here, which is the arm ordering
+that commit was justified on - op level, deterministic, no model load.
+
+### The QSA group size is already the optimum, by construction (2026-12-21)
+
+`prompt_group_for` returns `16/gqa` clamped to 1..8, i.e. 2 for Qwen4's gqa 8, because the kernel folds the
+GQA heads of a K/V head into the 16 query rows of a tile - so 2 tokens x 8 heads fill it exactly. Bigger
+groups raise the column waste faster than they fill the tile (group 8 was measured at roughly double the
+flash attention time at 16K-32K), and group 1 leaves a degenerate single-query tile. `LLAMA_QSA_GROUP`
+still overrides it for measurement. There is nothing to tune here; the remaining rows cost is the
+indirect load, not the group size.

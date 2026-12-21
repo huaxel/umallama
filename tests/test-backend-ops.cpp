@@ -18654,6 +18654,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   256, 2048, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  1024, 2048, 2048, {1, 1}, {1, 1}));
 
+    // The f16 twin at the two shapes that carry most of q8_0's time. q8_0 pays a dequant per k-block,
+    // and a spec peak cannot say whether the remainder is that dequant or the shape itself (tiling,
+    // the 100 MB output write). The same-shape f16 rate is the ceiling that question needs. Perf only:
+    // this case exists to time a roof, and f16 matmul correctness is already covered in the eval set.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  2048, 2048, 4096, {1, 1}, {1, 1})); // ssm_out / attn_output
+
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
