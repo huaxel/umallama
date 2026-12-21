@@ -3321,3 +3321,30 @@ process 12 s into the run. Two practices that make benchmarks possible:
   MemAvailable from 20 GiB to **55 GiB** and the same PPL run then completed;
 * check `MemAvailable` before each load rather than discovering the kill afterwards. Qwen4 alone needs
   ~26 GiB resident plus its page cache, so anything below ~9 GiB available is a guaranteed SIGTERM.
+
+## n-gram self-speculation does not compose with the MTP head here (2026-12-21)
+
+The community's high Qwen4 rows list `ngram-simple` alongside MTP, and it was the one drafting mode
+never tried on this preset. It is a config-only experiment: in `common/speculative.cpp` the impls
+**compete** (`common_speculative_draft`, first non-empty result wins and sets `impl_last`), so
+`--spec-type ngram-simple,draft-mtp` means an n-gram match wins and the MTP head is the fallback.
+The verify batch is bounded by `max` over impls (`common_speculative_n_max`), i.e. by
+`--spec-ngram-simple-size-m`, so the cap is explicit rather than 48 by default.
+
+28 served prompts x 2 rounds, order rotated, production model file, only the spec flags differ:
+
+| spec | round 1 | round 2 | median | accept |
+|---|---:|---:|---:|---:|
+| `draft-mtp` n-max 2 (installed) | 90.02 | 94.81 | — | 0.657 |
+| `ngram-simple,draft-mtp` m=4 | 73.63 | 96.27 | -8.3% | 0.657 |
+| `ngram-simple,draft-mtp` m=16 | 91.28 | 91.95 | -0.8% | 0.642 |
+
+Nothing wins, and the acceptance column says why: m=4 keeps acceptance bit-identical to MTP-only (the
+n-gram drafter rarely fires on novel instructions), while m=16 lowers it (0.657 -> 0.642) because an
+n-gram draft sometimes displaces a better MTP draft. The m=4 arm's -8.3% is not a real regression for
+the same reason plus its wider cap pushing the verify batch onto the tiled path; both rounds of it
+straddle the baseline (0.82 / 1.02).
+
+Conclusion: leave the preset on `draft-mtp` only. n-gram drafting is worth revisiting only for a
+workload that echoes context verbatim (file rewrites, log continuations), not a code/chat mix.
+
