@@ -2671,3 +2671,44 @@ They are **not** wired into `models.ini` - adoption is a model-file change, so i
 
 Ruled out first, so it is not retried: fewer MoE bytes (already q4_K/q5_K at ~4.5 bpw, the quality floor),
 keeping `output.weight` smaller (already shortlisted to 13% of rows), and KV quant (preset already q8_0).
+
+## Correcting the decode conclusion: the dense trunk belongs at 4.5 bpw, not 6.5 (2026-12-21)
+
+The community's fast Qwen3.6 setups are not faster through flags. They ship a **custom weight format**:
+`charlie12345/rocmfp4-llama` (branch `mtp-rocmfp4-strix`) adds `Q4_0_ROCMFP4` (4.50 bpw, dual UE4M3
+scales) and `Q4_0_ROCMFP4_FAST` (4.25 bpw) as GGUF tensor types with matching HIP kernels and Vulkan
+shaders, plus tensor-aware presets that protect embeddings and the output head. Their reference file,
+`plunderstruck/Qwen3.6-35B-A3B-MTP-ROCmFP4-GGUF` STRIX hybrid, is 18.5 GB (f16 embeddings + Q6_K head over a
+`q4_0_rocmfp4` body) and serves **119/114 tok/s decode with MTP, 714/865 prefill** on Vulkan at 2k-32k.
+Those tensors do not load in upstream llama.cpp at all.
+
+So the comparison I published ("we are ahead of the llama.cpp family") was true only against stock-format
+files. Corrected, the same object can be had with stock types:
+
+**Dense trunk Q8_0 -> Q4_0, everything else untouched (Qwen3.6):**
+
+| arm | PPL (12 chunks) | decode, depth 0 |
+|---|---:|---:|
+| original UD-Q4_K_M | 2.0506 | 68.1 t/s |
+| dense Q6_K | 2.0629 (+0.60%) | 76.7 (+11.3%) |
+| dense Q4_K | 2.0975 (+2.29%) | not run |
+| **dense Q4_0** | **2.0814 (+1.50%)** | **87.3 (+27.6%)**, 4/4 pairs |
+
+Q4_0 beats Q4_K here at identical bpw on both axes, so the k-quant is not automatically the better choice for a
+requantized dense trunk.
+
+**Why dropping dense pays 27.6% while the file only shrinks 5%:** at decode the active MoE is only 8 of 256
+experts, so dense projections are ~66% of per-token bytes while being ~7% of the file. That is the whole
+reason the Q6_K step (dense -22.8%) gave +11% and this step (dense -47%) gives +27.6%. File size is a bad
+proxy for decode cost on a top-8-of-256 MoE; the per-token ledger is the only honest one.
+
+Caveats: the +27.6% is `llama-bench` with no speculation, and the live preset adds MTP, so the served gain
+must be measured rather than extrapolated (kernel changes have twice failed to compose with MTP here). The
++1.5% perplexity is real and is the price; UD-Q4_K_M kept this trunk at Q8_0 deliberately. Long-context
+behaviour and draft acceptance on this trunk are unmeasured.
+
+Next, in order: protect the sensitive tensors (attn_qkv / ssm_out / attn_q at Q6_K, the rest at Q4_0, which is
+what their "tensor-aware presets" do), re-check the served number with MTP, then decide whether the ROCmFP4
+fork is worth losing upstream sync for a better bits-per-weight. Their non-format findings that we can adopt
+freely: `-ub 1024` peaked Vulkan prefill on that model (2048 was 24% slower), MTP `--spec-draft-n-max 5
+--spec-draft-p-split 0.10` (we run 3 / p-min 0.15), `--no-mmap`, and MTP costs ~15% prefill for ~70% decode.
