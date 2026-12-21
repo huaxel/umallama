@@ -2840,3 +2840,11 @@ Two harness bugs of mine, both silent: the accuracy grader first read `1.0` for 
 list marker, not the answer) and scored both arms identically, which looks like a null result rather than a
 broken measurement; and one queued run sent its output to `/dev/null` because the waiter script's stdout was
 discarded while only the wrapper's `echo` reached the log file, so two arms ran and reported nothing.
+
+### Prepared, not installed
+
+`Qwen4-35B-A3B-hybrid-vC.gguf` is hardlinked into `/catalog/Qwen4-35B-A3B/` (2 links, same sha256
+`1d07c8b6...`, no extra space). Verified that the router still resolves `Qwen4-35B-A3B` to
+`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, so the extra file changes nothing by itself; adoption needs an
+explicit `model = /catalog/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC.gguf` in the preset plus a router restart.
+Rollback is removing that line. Back up `/etc/halo-box/models.ini` before editing.
