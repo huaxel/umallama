@@ -3606,3 +3606,38 @@ So the down GEMM's epilogue is **already fused** (`MUL_MAT+SCALE+[SILU,x]`, 80 c
 remaining separate pass is `DSV4_HC_PRE` (80 calls, 2.28 us, 182 us/token = **1.1%**). Folding it into the
 up GEMM's vec epilogue is the whole prize, which is under this box's noise floor. The two HC GEMMs cannot
 fuse into each other: up depends on down. `TODO-8bb4aa58` is re-scoped to that 1.1% with the trace recorded.
+
+## Qwen4 decode: q6_K MMVQ for multi-column verify on RDNA3
+
+`ggml_vk_should_use_mmvq` excluded `GGML_TYPE_Q6_K` on every non-Intel device (upstream comment: q6_K's
+2-byte alignment). On gfx1151 RDNA3 the MTP verify pass runs every q6_K matmul with `n=3`, and the
+dequantize matvec path is 10-35% slower there than MMVQ (`mul_mat_vecq`, q8_1 activations):
+
+| op (per verify block, in-model) | old dequant path | q6_K MMVQ | normalized change |
+|---|---:|---:|---:|
+| `q6_K m=8192 n=3 k=256` | 1,750 us | 1,364 us | -35% vs unchanged q5_K controls |
+| `+[SCALE+[SILU,x]] q6_K m=260 k=8192` | 1,187 us | 1,122 us | -22% |
+| `q6_K m=512 n=3 k=2048` | 779 us | 767 us | -17% |
+| `+SIGMOID+MUL+RESHAPE+[CONT] q6_K m=8192 k=256` | 23.7 us | 17.8 us | -29% |
+| `q6_K m=8192 n=3 k=2048` (epilogue) | 740 us | 730 us | neutral |
+
+Gate change in `ggml-vulkan.cpp`: `mmvq_q6 = Intel || (AMD && architecture == AMD_RDNA3 && n > 1)`.
+`n=1` (draft steps) keeps the dequantize path; the shortlist/MTP draft machinery is untouched. Per-op
+correctness: `MUL_MAT type_a=q6_K` 81/81, `MUL_MAT_ID type_a=q6_K` 14/14, `qwen4exp` and `qwen35moe`
+arch tests 3/3 each (NMSE ~1.3e-7). Served decode gain is small (~1-2%) because q6_K is ~30% of the verify
+pass and draft blocks are unaffected; a clean 28-prompt served A/B is needed to pin the end-to-end number
+(the first clean round of the old-vs-new binary run read 97.81 -> 98.95 t/s, +1.2%, at load 1.6/3.1).
+
+### Rejected in the same experiment: non-quant multi-column matvec loop reorder
+
+Swapping `iter_aligned_nonquant` to rows-outer/columns-inner in `mul_mat_vec.comp` (hoisting the weight
+load across `NUM_COLS=3` on bf16/f32) was tested in the same interleaved ledgers and **reverted**: the
+f32 router (`m=256 n=3 k=2048`, `NUM_ROWS=1`) got 9-12% slower relative to unaffected controls, bf16 PLE
+key got ~5% slower, and the cached op test agreed (f32 6.16 -> 7.59 us/run, bf16 2048x2048 20.2 -> 23.6
+us/run). The weight reload it removes was already hitting L1/L2 within the workgroup, while the reordered
+register schedule hurt latency hiding. Do not re-apply without a shape-specific measurement.
+
+Measurement trap repeated: comparing `q4spec-default.log` (22:51) against `q4spec-new.log` (23:14) showed a
+fake 20% verify-pass drop because the GPU clock/ambient load differed between runs (even unchanged controls
+moved 10-40%). Only interleaved arms plus normalization by the unchanged q5_K control ops gave the real
+~2% q6_K saving above.

@@ -18237,6 +18237,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    // the remaining Qwen4 decode shapes: full-attn q, ssm_out/attn_output, hc_down, shexp down
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 3, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3,  512, {1, 1}, {1, 1}));
+    // and the same at n=1 (no-spec decode and MTP draft steps)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {1, 1}, {1, 1}));
+    // MoE routed projections at the verify-pass token count (3) and one token
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS,GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
+    // bf16 PLE and lightning-indexer projections, the non-quant multi-column matvecs
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  2048, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   128, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
 
     return test_cases;
 }
@@ -19240,6 +19261,25 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 3, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3,  512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 1, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 1,  512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS,GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  2048, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   128, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
     // cold: the same shapes at one column, and the width scan. The step these locate at n=1 -> n=2
     // is the kernel switch (vec GEMV to tiled MUL_MAT) that a bs>1 batch forces, not a width effect.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 1, 2048, {40, 1}, {1, 1}));

@@ -8729,8 +8729,13 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // q6_k only has 2-byte alignment which makes it somewhat problematic,
-    // using MMVQ is only a win on Intel.
-    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
+    // using MMVQ is only a win on Intel. On AMD RDNA3 multi-column decode
+    // (n > 1, MTP verify) MMVQ is also faster than the dequantize matvec path:
+    // measured on gfx1151 at the Qwen4 verify shapes, 10-35% faster per op
+    // (smallest k=256 benefits most; n=1 draft steps keep the dequant path).
+    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL ||
+        (device->vendor_id == VK_VENDOR_ID_AMD &&
+         device->architecture == vk_device_architecture::AMD_RDNA3 && n > 1);
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
         return false;
     }
