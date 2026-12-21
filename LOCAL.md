@@ -2995,3 +2995,24 @@ reach it; what they have is a model whose draft head accepts better.
 Corollary for expectations: at ~2.3 tokens per 25 ms pass, Qwen4's decode ceiling with this draft head is ~92 t/s.
 Further engine work on the trunk cannot move it much; the two honest options are a fused/cheaper draft step
 (~2 ms per step, an engine project) or a different draft head.
+
+### Draft cache precision does not control acceptance (2026-12-21)
+
+Since the served rate is set by tokens per pass, the last untested knob inside the draft path was the precision of
+the draft model's own KV cache (the preset pins it to q8_0 while the target cache is also q8_0). Dose-response at
+n-max 2, 28 prompts x 2 rounds, weights fixed:
+
+| draft KV dtype | r1 | r2 | accept | tokens/pass |
+|---|---:|---:|---:|---:|
+| q4_0 | 93.55 | 76.56 (contaminated, sd 19.3) | 0.664 | 2.29 |
+| **q8_0 (shipped)** | 91.32 | 92.79 | 0.660 | 2.29 |
+| f16 | 90.43 | 91.19 | 0.652 | 2.27 |
+
+Acceptance moves by 0.012 across a 4x change in draft-cache precision, and f16 is 1.3% slower for more draft-KV
+memory. So the draft path is not precision-limited: its acceptance is a property of the MTP head's weights, not of
+anything the server configures. That closes the draft path as a tuning surface - depth (2 wins), p-min (inert),
+shortlist width (neutral) and cache dtype (inert) have now all been measured.
+
+Harness caveat worth keeping: two of roughly twenty arms in these sweeps came back at 70-77 t/s with sd ~20 while
+their acceptance and tokens/pass were unchanged, i.e. pure timing artefacts (both were the last arm of a round).
+Acceptance and tokens/pass are the trustworthy columns; a single t/s pair on this box is not.
