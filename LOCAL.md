@@ -2808,3 +2808,35 @@ bits (dense Q4_K PPL 2.0975 on Qwen3.6's trunk, Q5_K here costs 7.6% more bytes 
 
 Candidates are in `/mnt/ai_models/experiments/q4-dense-q6k/` (`Qwen4-vA`, `-vC`, `-vD`, `-hybrid`). Not wired
 into `models.ini`.
+
+## Powered served measurement: vC is +7.6% +/- 2.3% (2026-12-21)
+
+The earlier served numbers (+4.2% for vC, +5.3% for vA, +11.9% for the hybrid, all from six prompts) were not
+resolvable. Within one arm, per-prompt throughput spans 8-19 t/s because MTP acceptance is content-dependent,
+so six prompts give a standard error near 7% and the round ratios even flipped sign between rounds
+(0.9501 and 1.1000 in one ten-prompt run).
+
+Re-run properly: **28 prompts x 2 rounds per arm**, same live preset, 200-token answers.
+
+| | orig | vC | ratio |
+|---|---:|---:|---:|
+| round 1 | 82.57 | 88.85 | 1.0761 |
+| round 2 | 82.42 | 88.71 | 1.0764 |
+| pooled (n=56 each) | 82.49 | 88.78 | **+7.6%**, SEM ~2.3% |
+
+Two rounds agreeing to 0.03% is the point: at this power the answer is stable, and the previous six-prompt
+spread was noise, not a real difference between variants. So the honest placement is vC ~ +7.6% and the hybrid
+somewhere above it, not the 4.2% and 11.9% I reported from six prompts.
+
+Capability check, also new: six short-answer arithmetic/percentage questions with checkable answers, graded by
+exact number match. **orig 8/12, vC 8/12**, and the per-item pattern is identical (`111001` in both rounds both
+arms). So no measurable capability difference on that check, alongside +0.18% perplexity.
+
+Caveat that stands: greedy outputs are NOT identical. First divergence lands at word 1-21 on all ten prompts
+compared. Requantising weights changes the text, as it must; the evidence that it does not degrade capability is
+perplexity plus a small check, not textual identity.
+
+Two harness bugs of mine, both silent: the accuracy grader first read `1.0` for four items (it took the leading
+list marker, not the answer) and scored both arms identically, which looks like a null result rather than a
+broken measurement; and one queued run sent its output to `/dev/null` because the waiter script's stdout was
+discarded while only the wrapper's `echo` reached the log file, so two arms ran and reported nothing.
