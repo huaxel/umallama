@@ -3209,3 +3209,53 @@ ops, and 64 blocks at 21 ms would exceed the whole 1.43 s run), so do not divide
 Cases added: the five in-model n=3 shapes to both sets (correctness oracle, all pass against the CPU
 reference) and the cold/width/row-scan variants to the perf set, with comments recording which kernel each
 one actually takes.
+
+## 2026-12-21 (evening, second pass): what a decode pass actually is, and production verified at 122K
+
+### Production long-context verification (the last unverified shipped claim)
+
+The vC trunk plus the Q5_K output head were installed on 2026-12-21 and verified end to end only to
+16,872 tokens. Three needles planted at ~8%, ~50% and ~92% of a filler document, asked for by name:
+
+| prompt tokens | prefill | decode | answer |
+|---:|---:|---:|---|
+| 70,545 | 1,267 t/s | 61.3 t/s | `ZEPHYR-42, MARMALADE-77, QUARTZ-19` |
+| **122,121** (93% of the 131,072 slot) | **1,439 t/s** | 47.0 t/s | `ZEPHYR-42, MARMALADE-77, QUARTZ-19` |
+
+All three recovered exactly at both depths, acceptance 0.68, no truncation. So the requantised trunk and
+the q5_K head are sound at the depth the preset actually runs; the earlier "verified at 16.9K" caveat is
+now closed. Decode falls from ~91 t/s at zero context to 47 t/s at 122K because KV reads enter the byte
+budget, which is expected and not a defect. Prefill at 1,439 t/s on a CPU-contended box is above the
+2,332 t/s clean-box figure once the ~60% contention is accounted for.
+
+### A decode pass, measured node by node
+
+One steady verify block from `q4dec-spec.log` (MTP, n-max 2, 32K depth, Q5_K head):
+
+* total **20.0 ms**, **1,597 dispatches** — ~40 nodes per layer, 40 layers;
+* bucket split of a 21.75 ms pass: **dense matmul 51%, MoE 33%, everything else 16%**;
+* the large streams are at the roof: `attn_qkv_gate` 208 GB/s, output head **235 GB/s**, MoE
+  `MUL_MAT_ID` **200-228 GB/s**, `q6_K m=2048 k=4096` 199 GB/s, against a **236 GB/s** roof.
+
+So the 29% MoE and the 51% dense bucket are not the problem. What is left is dispatch ramp: the smallest
+nodes in the same block cost 3.5-4.4 us each (`MUL_MAT_VEC f32 m=1`, `CPY`, `GET_ROWS` at 1-4 KB), and the
+mid-shape matmuls sit at 104-132 GB/s (`hc_*` 8192x256 = 16.5 us for 1.72 MB). A pass with 1,597 dispatches
+at even a 2 us floor is ~3 ms, and the measured gap between the node sum and wall clock is ~1.4 ms/token at
+no-spec and ~1.9 ms/token with MTP.
+
+**Consequence for planning:** no single cheap lever is left. Every remaining candidate is a fusion that
+removes nodes (the halo-box 16-matchers argument), and each fusion is worth its node count times the ramp,
+not a bucket-level percentage. That is a campaign, not a patch, and it needs a CPU profiler this box does
+not have (`perf` is absent and `perf_event_paranoid=2`).
+
+### Two corrections to earlier notes
+
+* **`hc_*` tensors are q6_K, not q8_K.** The earlier table came from a hand-written GGUF type map that was
+  off by one from id 7 onward. Correct ids: 7=q5_1, 8=q8_0, 10=q2_K, 11=q3_K, **12=q4_K, 13=q5_K, 14=q6_K,
+  15=q8_K**. There is no q8_K precision left in the HC chain to reclaim: 162 HC tensors are q6_K (292 MB
+  total, of which 280 MB is the two 8192x256 / 8192x260 groups), so requantising them to q5_K would save
+  ~36 MB per pass, under 2% of the pass.
+* **`Total time:` in a perf-logger block IS the sum of the node intervals.** A full parse of all 239 blocks
+  reproduces each block's Total to the digit (ratio 1.00), so the caution that "a 20 ms block reports 3.1 ms
+  of ops" was a parser artifact, not a property of the format. What Total excludes is inter-node gaps, which
+  is why wall clock exceeds it.
