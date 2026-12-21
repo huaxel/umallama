@@ -2496,3 +2496,81 @@ Since the path is neither bandwidth-bound (dtype) nor fixable by widening the ti
 was slower, though it ran on a ~6 ms case rather than this one), the honest next probe is the Bc sweep
 **at this shape**, which is now expressible. Do not start from the load path after all - that was this
 note's previous recommendation and this measurement removes its premise.
+
+## 2026-12-21: HIP kernel ledger at last, and where the ROCm prefill gap lives
+
+**The instrument existed all along.** `rocprofv3` (7.2.4) ships in `rocmPackages.rocprofiler-sdk`,
+which was never installed here; the earlier "no profiler on this box" conclusion was a missing package,
+not a missing capability. Install and use:
+
+```
+nix build --no-link --print-out-paths --impure --expr \
+ 'let f = builtins.getFlake "/home/juan/projects/oss-repos/umallama-slim";
+      np = import f.inputs.nixpkgs { system = "x86_64-linux"; }; in [ np.rocmPackages.rocprofiler-sdk ]'
+rocprofv3 --kernel-trace -o prof -- build-rocm/bin/llama-bench -m <gguf> -p 2048 -n 0 -ub 2048 ...
+# prof_results.db: rocpd_kernel_symbol_*, rocpd_kernel_dispatch_* (start/end in ns)
+```
+
+**The ROCm runtime has to be restored explicitly.** `build-rocm`'s closure is not pinned by anything, so
+a GC sweep removed it and every ROCm binary died with `libhipblas.so.3: cannot open shared object file`.
+The nixpkgs pin is ROCm 7.2.4, i.e. the same ABI:
+
+```
+nix build --no-link --print-out-paths --impure --expr '... [ np.rocmPackages.hipblas np.rocmPackages.rocblas np.rocmPackages.clr ]'
+export LD_LIBRARY_PATH=<hipblas>/lib:<rocblas>/lib:<clr>/lib
+```
+
+**Rebuilding `build-rocm` currently fails, and that is now the constraint.** The HIP compiler rejects the
+assembled root (`__clang_cuda_complex_builtins.h: use of undeclared identifier 'max'`, and `powf` host/device
+mismatch), because the previous merged toolkit path (`/nix/store/zyd989z80...rocmtoolkit-merged`) is also
+gone. Until that is resolved, `build-rocm` can run but not be rebuilt, so any HIP code change is unverifiable.
+A per-op timer for the HIP graph path is parked as `~/bench36/hip-op-timer-WIP.patch` (103 lines, never compiled).
+
+### Scale sweep: the gap is per-token, not per-launch
+
+Qwen3.6 pp, ub 2048, ROCm vs Vulkan, `-p 32,128,512,2048,4096`, two rounds, order reversed:
+
+| p | 32 | 128 | 512 | 2048 | 4096 |
+|---|---:|---:|---:|---:|---:|
+| ROCm t/s | 473/504 | 1117/1139 | 1847/1798 | 2119/2117 | 1825/2028 |
+| Vulkan t/s | 543/530 | 1331/1330 | 2329/2363 | 2883/2887 | 2845/2820 |
+
+Fitting t(p): per-token cost **0.449 ms (ROCm) vs 0.319 (Vulkan) = 1.40x**, while the intercept is *smaller*
+on ROCm (47.6 vs 56.4 ms). So per-graph launch overhead is not the cause, and the earlier ub 512/2048
+comparison never tested it (both scale together). ROCm also degrades at depth: 2 x t(2048) = 1932 ms but
+t(4096) = 2244, i.e. +16%, where Vulkan is flat.
+
+### The HIP ledger, against Vulkan's at identical flags
+
+Fair-share attribution over the dispatch timeline (sums exactly to GPU busy, and busy equals the naive sum,
+so nothing overlaps). Shares are usable; **absolute ms are inflated ~1.45x by profiling** (1454 t/s under
+`rocprofv3` against 2119 without), so read them against the unprofiled 966 ms chunk:
+
+| family | HIP share | HIP ms/chunk | Vulkan ms/chunk | delta |
+|---|---:|---:|---:|---:|
+| MMQ q8_0 dense | 36.0% | 348 | 234 | **+114** |
+| MMQ q4_K (MoE gate/up) | 14.4% | 139 | 137 | +2 |
+| GDN | 10.8% | 104 | 52 | **+52** |
+| MMQ q5_K (MoE down) | 7.8% | 75 | 88 | -13 |
+| quantize q8_1 | 5.8% | 56 | **0** | **+56** |
+| rocBLAS/Tensile | 4.5% | 43 | ~28 | +15 |
+| SSM conv | 4.0% | 39 | 20 | +19 |
+| silu | 3.3% | 32 | merged | - |
+| flash-attn | 3.0% | 29 | 48 | -19 |
+| add/bcast | 2.8% | 27 | 43 | -16 |
+| MoE reduce | 2.6% | 25 | merged | - |
+| rmsnorm | 1.6% | 15 | 23 | -8 |
+
+Net of the positives and negatives this lands near the measured 256 ms gap, and it names three causes:
+
+1. **The dense q8_0 GEMM costs ~1.5-1.8x on HIP** (36% of the chunk against 14%). Not the int8-MMQ path:
+   `GGML_CUDA_DISABLE_MMQ=1` is a wash (2084/2109 vs 2073/2147 t/s), so the fallback is equally slow.
+2. **GDN is 2.4x** (4.23 vs 1.74 ms per call), matching the op-level 2x on 35/35 cases.
+3. **Fusion gaps that have no Vulkan counterpart**: activation quantization is a separate 5.8% kernel
+   because HIP's MMQ needs `q8_1` while Vulkan's dq8 dequantizes weights instead; conv runs without the
+   fused concat+silu Vulkan emits; silu is separate.
+
+**Caveat this note does not resolve.** The op-level test says q8_0 is only 1.18x at `m=4096 n=512 k=14336`,
+while the model's shapes are k=2048/4096. The ROCm `test-backend-ops` binary predates the perf cases added
+for those shapes and cannot be rebuilt, so the k-dependence of the loss is untested. Working hypothesis: the
+loss grows as k shrinks, which is exactly the regime both models run in.
