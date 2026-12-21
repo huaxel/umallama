@@ -3624,9 +3624,24 @@ dequantize matvec path is 10-35% slower there than MMVQ (`mul_mat_vecq`, q8_1 ac
 Gate change in `ggml-vulkan.cpp`: `mmvq_q6 = Intel || (AMD && architecture == AMD_RDNA3 && n > 1)`.
 `n=1` (draft steps) keeps the dequantize path; the shortlist/MTP draft machinery is untouched. Per-op
 correctness: `MUL_MAT type_a=q6_K` 81/81, `MUL_MAT_ID type_a=q6_K` 14/14, `qwen4exp` and `qwen35moe`
-arch tests 3/3 each (NMSE ~1.3e-7). Served decode gain is small (~1-2%) because q6_K is ~30% of the verify
-pass and draft blocks are unaffected; a clean 28-prompt served A/B is needed to pin the end-to-end number
-(the first clean round of the old-vs-new binary run read 97.81 -> 98.95 t/s, +1.2%, at load 1.6/3.1).
+arch tests 3/3 each (NMSE ~1.3e-7). Served decode gain is small: clean 28-prompt served A/B (2 rounds,
+rotated, load 1.8-3.9) gave old 97.59/97.73 t/s vs new 98.35/98.24 t/s, ratios 1.0078/1.0052 (median
++0.6%), pooled 97.66 -> 98.29 t/s (+0.6%, sem 1.7%), accuracy identical 8/12. Qwen3.6-vE is neutral:
+steady verify q6_K/control ratio old 0.558/0.532 vs new 0.534/0.528, inside old spread.
+
+Served decode is limited here because q6_K ops are only part of the verify pass and draft blocks are
+unaffected; the per-op ledgers (10-35% faster on q6_K ops, ~1.6-2% of the verify block) are the
+deterministic evidence. Installed as release `4bfa9875551f-slim-20261221-233750` (commit `4bfa98755`).
+
+### Next decode tail: recurrent-state cache GET_ROWS/CPY (not yet done)
+
+A one-shot node-name dump (`GGML_VK_DUMP_NODES` instrumentation, reverted) showed the 132 GET_ROWS and
+121 CPY per verify block are mostly `rs_replay` state maintenance for Qwen4's 30 GDN layers:
+`cache_spk/spv/spgb` gathers (3 per layer) for pending k/v/gate/beta, `conv_hist` gather for the recent
+window, plus 4 CPY `store_inputs` writes per layer and the `cache_s_l*` state update. Under load they were
+~2.9 ms of a ~50 ms verify block (~5.8%, similar share quiet). Reducing those launches needs graph/shader
+work (fusing the pending-input stores into GATED_DELTA_NET or removing the single-sequence copies), not a
+flag; recorded here because it is the largest structurally identified remaining decode chunk.
 
 ### Rejected in the same experiment: non-quant multi-column matvec loop reorder
 
