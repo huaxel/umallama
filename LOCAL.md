@@ -2712,3 +2712,36 @@ what their "tensor-aware presets" do), re-check the served number with MTP, then
 fork is worth losing upstream sync for a better bits-per-weight. Their non-format findings that we can adopt
 freely: `-ub 1024` peaked Vulkan prefill on that model (2048 was 24% slower), MTP `--spec-draft-n-max 5
 --spec-draft-p-split 0.10` (we run 3 / p-min 0.15), `--no-mmap`, and MTP costs ~15% prefill for ~70% decode.
+
+## The no-spec ranking does not predict the served ranking (2026-12-21)
+
+Protected-tensor hybrid for Qwen3.6: keep `attn_q/k/v`, `attn_output` and `ssm_out` at Q6_K, take
+`attn_qkv`, `attn_gate` and the shared-expert FFN to Q4_0. Everything else (experts, embeddings, head)
+untouched.
+
+| arm | PPL (12 chunks) | no spec, d0 | **served (MTP n3, p-min 0.15, shortlist, 131K, ub 2048)** |
+|---|---:|---:|---:|
+| original UD-Q4_K_M | 2.0506 | 68.9 | 114.3 |
+| dense Q6_K | 2.0629 (+0.60%) | 76.7 (+11.3%) | not run |
+| dense Q4_K | 2.0975 (+2.29%) | not run | not run |
+| dense Q4_0 | 2.0814 (+1.50%) | 87.3 (+27.6%) | not run |
+| **hybrid** | **2.0562 (+0.27%)** | **83.0 (+19.8%)** | **122.3 (+6.3%)** |
+
+Served ratio 1.0630 and 1.0626 on two rounds with the order reversed, so the +6.3% is solid. Draft
+acceptance falls 0.660 -> 0.626 while throughput rises, the same "cheaper steps, not likelier" pattern as
+the shortlist.
+
+**Why +19.8% collapses to +6.3%:** with `--spec-draft-n-max 3` one weight pass verifies up to four tokens,
+so per-emitted-token weight traffic is already amortised four-fold before the requant. What remains is
+dominated by the draft head and the small-batch verify, which are latency-bound. Any future bytes-per-weight
+change must be measured at the preset, never extrapolated from `llama-bench`, and this is the third time in
+this campaign that a per-token-bytes win failed to compose fully with MTP.
+
+Consequence for the comparison with the community: our served number is now **122.3 t/s** at the live
+preset against their 119/114 on an 18.5 GB custom-format file, with a stock GGUF (21.8 GB) that upstream
+llama.cpp can load. Their format advantage is real per bit but the speculation amortisation means it does
+not buy the decode multiple it appears to.
+
+Not yet done: the Qwen4 hybrid (its dense trunk is 2.06 GB/token, larger than Qwen3.6's, and it has the extra
+HC and indexer families to protect), installing this trunk into the catalog, and the `--spec-draft-n-max 5 /
+p-split 0.10` and `-ub 1024` sweeps the community reports.
