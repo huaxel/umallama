@@ -3113,3 +3113,39 @@ Two notes for whoever repeats this. `q5_K` needed the op case before the gate wo
 requant must check that whitelist first rather than reading a `-4%` as a property of the quant. And the first arm
 after a perplexity sweep reads 72-86 t/s instead of 91-96 because the page cache holds the previous 35 GB file:
 warm one arm and discard it, which is what the runs above do.
+
+## Installed 2026-12-21 18:22 — release `a7a9cfb4a358` with the Q5_K output head
+
+`/opt/halo-box/releases/a7a9cfb4a358-slim-20261221-182224`, commit `a7a9cfb4a` (build 13565), installed in an
+idle window (GPU 0%, zero router requests in 30 min, nothing resident). Unit `ExecStart` now names the new
+release, `vm.ttm.pages_limit` still 11534336 (44 GiB), `/etc/halo-box/models.ini` untouched by the switch.
+
+Adopted in one step with the head swap, because either alone is a regression: an older binary refuses the row
+list for a q5_K head (**-4.4%**) and the head on the old preset saves nothing.
+
+This closes the artifact item that was left open at packaging time. `~/bench36/release-smoke.sh` with no `MODEL`
+override ran the **staged** artifact through the unit's own `bwrap` on port 8010 with the real 24 GiB
+`Qwen3.6-35B-A3B-MTP` preset: health OK, 86.5 then 114.1 tok/s (the first request pays the `load-mode none`
+page-in), **124 drafts accepted** on both requests, `logits for 32768 of 248320 rows`, no errors. So the
+shortlist and the MTP draft path are exercised on this artifact, not just its 2B smoke.
+
+Live after the swap, through the router at the served preset (`n-max 2`, 131K, shortlist 32768, ub 2048):
+
+| check | result |
+|---|---|
+| model arg | `/catalog/Qwen4-35B-A3B/Qwen4-35B-A3B-head-q5K.gguf` |
+| shortlist | `logits for 32768 of 248320 rows of the output head` — no `1-row experts` warning |
+| warm decode, 5 prompts x 320 tokens | **91.1 tok/s** mean (86.4-96.4), acceptance 0.622 |
+| output | coherent on all six (merge/complexity, hash collisions, SQL+index, mutex vs spinlock, Rust reverse, vector clocks) |
+| GTT | 26.2 GiB of the 44 GiB cap |
+
+The live 91.1 sits on top of the 89.2-90.3 measured for the vC trunk with the q8_0 head, which is the expected
+direction of the +4.1% paired result rather than an independent measurement of it; the paired A/B above is the
+number to quote.
+
+Rollback, two lines and a restart: `sudo cp /etc/halo-box/models.ini.before-qwen4-headswap /etc/halo-box/models.ini`
+and point the unit back at `/opt/halo-box/releases/0eea3b5e91b8-slim-20261220-230749` (dotfiles
+`nixos/framearch/ai-stack.nix`, commit `475527e` there). Both releases remain on disk.
+
+Not measured: long-context behaviour with the q5_K head beyond the 131K preset load, and Qwen3.6, whose head is
+already q6_K and so is untouched by this.
