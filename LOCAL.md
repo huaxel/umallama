@@ -2870,3 +2870,37 @@ different sizes, and only /etc carries the new line, so a `nixos-switch` or `hom
 revert it.
 
 Qwen3.6 is untouched and still the preset that has no `model =` override; its trunk was never installed.
+
+### Two community knobs tested on Qwen4 and rejected (2026-12-21)
+
+Community Strix Halo reports for this family lean on `-ub 1024` and a wider speculative draft. Both were measured
+on the installed hybrid preset and both lose.
+
+Prefill ubatch sweep, `pp4096` on the Qwen4 hybrid, one variable at a time (mean of the default repeats):
+
+| `-b` / `-ub` | pp4096 t/s |
+|---|---:|
+| 2048 / 1024 (community) | 1898.19 ± 7.15 |
+| 2048 / **2048** | **2004.44 ± 6.33** |
+| 4096 / 2048 (shipped) | 1991.78 ± 4.40 |
+| 4096 / 4096 | 1896.09 ± 7.32 |
+| 1024 / 1024 | 1903.00 ± 4.93 |
+
+The shipped `b=4096 ub=2048` is within noise of the best cell and `-ub 1024` costs **5.6%**, so the community
+value does not transfer: it is tuned for their quantised V-cache layout, and this model's shortlist draft path
+prefers the larger ubatch. Nothing to adopt.
+
+Draft-parameter A/B, 28 prompts, two rounds, order alternated (`~/bench36/q4-draft-sweep.out`):
+
+| arm | round 1 | round 2 | acceptance |
+|---|---:|---:|---:|
+| shipped: n-max 3, p-min 0.15 | **88.04** | **78.49** | 0.499 |
+| candidate: n-max 5, p-min 0.15, p-split 0.10 | 67.70 | 70.14 | 0.311 |
+
+The candidate is 11-23% slower in both rounds and agreement is in direction, not marginal: acceptance collapses
+from 0.499 to 0.311 because the extra depth spends tokens the shortlist cannot supply, while `step` time barely
+moves (86.9 vs 87.6 ms). Deeper drafting is negative at this acceptance rate regardless of round noise.
+
+Both negative results mean the installed preset is at a local optimum for the two knobs the community cites.
+The remaining distance to their numbers is *weight format* (their `Q4_0_ROCMFP4`, 4.50 bpw, unloadable by
+upstream) and non-llama.cpp engines, not configuration. Recorded so a later session does not re-open either.
