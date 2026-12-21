@@ -3016,3 +3016,44 @@ shortlist width (neutral) and cache dtype (inert) have now all been measured.
 Harness caveat worth keeping: two of roughly twenty arms in these sweeps came back at 70-77 t/s with sd ~20 while
 their acceptance and tokens/pass were unchanged, i.e. pure timing artefacts (both were the last arm of a round).
 Acceptance and tokens/pass are the trustworthy columns; a single t/s pair on this box is not.
+
+### Decode byte budget, measured (2026-12-21)
+
+Every earlier decode figure in this file was inferred. This is the first measured ledger: Qwen4 on the vC trunk,
+`--spec-type none`, `-c 4096 -b 4096 -ub 2048 -fa on`, q8_0 KV, `GGML_VK_PERF_LOGGER=1`, 8 steady decode
+blocks parsed by `~/bench36/q4dec-analyze.py` from `~/bench36/q4dec-ledger.log`.
+
+Two facts have to be kept apart, because the perf logger's numbers are GPU timestamps written *between* nodes:
+the interval between two timestamps includes any idle gap, so the sum always equals wall time and cannot show
+dispatch loss. The idle has to come from the sysfs busy counter, sampled without the profiler.
+
+| reading | value |
+|---|---|
+| wall, no speculation, unprofiled (3 reps) | 15.72 / 15.78 / 15.86 ms per token |
+| **gpu_busy_percent during those reps** | median 86 / 67 / 65, p90 84-93, max 93 |
+| weight+activation traffic per pass | **2.643 GB** |
+| achieved over profiled kernel intervals | 156 GB/s (74% of 210) |
+| lm_head `q8_0 m=248320 n=1 k=2048` alone | **540 MB, 2.29 ms, 236 GB/s** |
+| floor at 236 GB/s (lm_head's own rate) | 11.2 ms/pass -> 89 t/s |
+
+So the DRAM roof is at least **236 GB/s**, not the 210 recorded earlier: the output head is the largest single
+stream in the graph and it runs above the old number. Against 236 GB/s the pass floor is 11.2 ms and we run
+15.7 ms, and the 4.5 ms difference is GPU idle (busy 65-86%), not slow kernels. While kernels run, the graph
+streams at 156-185 GB/s.
+
+Per-pass composition, by bytes: lm_head 540 MB (20%), `attn_qkv_gate` q5_K 519 MB (20%, 97% of roof), MoE
+experts 629 MB (24%, 83-92%), `q6_K m=2048 k=4096` 275 MB (94%), then a long tail. The sub-roof entries worth
+attention are all small-K GEMVs: `q6_K m=8192 k=256` 128 GB/s (61%), `q6_K m=512 k=2048` 144 GB/s (69%),
+`q6_K m=2048 k=512` 131 GB/s (62%). Those three are 258 MB in 1.94 ms, so bringing them to 200 GB/s is ~0.6 ms,
+about 4% of the pass.
+
+Node count is the other half. A pass is ~500 dispatches, and the marginal cost of one more verified position
+(15.0 -> 22.8 ms for three positions) prices a node at roughly 7 us, which is the same order as the 4.5 ms of
+idle spread over 500 nodes. That is why fusion pays out of proportion to the bytes it saves, and why the
+`ADD+ADD+...` and `MUL_MAT+[...]` chains in the log are already fused into single nodes.
+
+Corollary that supersedes the "~92 t/s ceiling" note above: that ceiling assumed bytes were the only constraint.
+At 236 GB/s and 2.643 GB/pass the byte floor is 89 t/s *un-speculated*, and MTP n-max 2 already reaches 90.9, so
+the speculation is what buys the margin. The reachable decode work is (a) the 4.5 ms of dispatch idle, which is
+a fusion project, (b) the three sub-roof GEMVs, ~4%, and (c) bytes: the 540 MB head is 20% of the pass and is
+read in full every pass, so requantising `output.weight` alone is worth more than any kernel on this list.
