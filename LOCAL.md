@@ -2848,3 +2848,25 @@ discarded while only the wrapper's `echo` reached the log file, so two arms ran 
 `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf`, so the extra file changes nothing by itself; adoption needs an
 explicit `model = /catalog/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC.gguf` in the preset plus a router restart.
 Rollback is removing that line. Back up `/etc/halo-box/models.ini` before editing.
+
+### Installed 2026-12-21 (Qwen4 only)
+
+Qwen4 now serves the requantised trunk. `/etc/halo-box/models.ini` gained one `model =` line in
+`[Qwen4-35B-A3B]` pointing at `/catalog/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC.gguf` (hardlink, same sha256 as
+the experiment file, no extra space). Backup: `/etc/halo-box/models.ini.before-qwen4-hybrid`. Rollback is
+deleting that line and restarting `halo-box`; the original two-shard file is untouched in the same directory.
+
+Verified after `systemctl restart halo-box`:
+
+- router resolves `Qwen4-35B-A3B` to the hybrid, no shard-2 argument, shortlist intact
+  (`--spec-draft-shortlist`, n 32768) and `--spec-type draft-mtp` with n-max 3
+- `logits for 32768 of 248320 rows` in the journal; zero error/abort/assert/failed lines since restart
+- a live 400-token completion at **89.4 tok/s**, reasoning present and coherent
+
+Durability checked, because `/etc/halo-box/models.ini` looked like it might be generated: it is not. The Nix
+module takes it as a *string* path (`haloBox.preset`), and the Home Manager `renderLlamaModels` activation
+writes a different file (`~/.config/llama.cpp/models.ini`) from `dotfiles/llama-models.ini`. Different inodes,
+different sizes, and only /etc carries the new line, so a `nixos-switch` or `home-manager switch` will not
+revert it.
+
+Qwen3.6 is untouched and still the preset that has no `model =` override; its trunk was never installed.
