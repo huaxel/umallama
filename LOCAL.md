@@ -3259,3 +3259,65 @@ not have (`perf` is absent and `perf_event_paranoid=2`).
   reproduces each block's Total to the digit (ratio 1.00), so the caution that "a 20 ms block reports 3.1 ms
   of ops" was a parser artifact, not a property of the format. What Total excludes is inter-node gaps, which
   is why wall clock exceeds it.
+
+## KV cache dtype on Vulkan: q8_0 is both the fastest and the smallest error (2026-12-21)
+
+Depth was the one place a large fraction of decode bytes looked movable: at 120K context the attention
+reads dominate, so halving the KV cache looked like ~27% fewer bytes per token. It is not a win.
+
+Measured in **one** `llama-bench` invocation, so all four configurations share a single model load and run
+minutes apart (prefill 512, decode 64, depth 120000, -r 2, sd shown):
+
+| ctk / ctv | prefill t/s | decode t/s |
+|---|---:|---:|
+| q8_0 / q8_0 (live preset) | 1268.9 ± 33.4 | **51.77 ± 1.38** |
+| q8_0 / q4_0 | 1208.9 ± 0.5 | 51.20 ± 0.71 |
+| q4_0 / q8_0 | 1222.1 ± 28.4 | 52.83 ± 1.83 |
+| q4_0 / q4_0 | 1154.8 ± 98.2 | **36.17 ± 0.55** |
+
+Quality moves the same way (PPL, ctx 8192, 6 chunks, same corpus): q8_0/q8_0 **2.0213 ± 0.02314**,
+q8_0/q4_0 2.0199 ± 0.02311, q4_0/q4_0 2.0254 ± 0.02321. All three sit inside one standard error of each
+other, so the smaller cache buys nothing in quality either.
+
+Why q4_0/q4_0 is 30% *slower*: the 0.55 sd says it is not noise. This backend's FA has a fast path for
+q8_0 K/V; q4_0 K forces a dequant in the dot product, so the saved bytes are repaid in the kernel.
+
+**A drift trap that produced a false +36% first.** Running each configuration as a separate `llama-bench`
+process gave `q8_0/q8_0 39.17 t/s` in round 1 and `51.34 t/s` in round 2 for the *same* arm, and the
+q4_0 arm read 53.4 then 44.8. Ambient load on this box moves a depth benchmark by ~30%, which is larger
+than any KV effect, so only same-process comparisons are usable here. The round-1 "gain" was that drift.
+
+## Speculation at depth is a large win, not a cost (2026-12-21)
+
+The 3-position verify reads the KV prefix three times, so I expected speculation to lose at depth. It wins
+big. Same server argv as the preset, same 63,489-token probe, arms differ only in `--spec-draft-n-max`
+(3/3 needles retrieved in every arm, so this is not a quality shortcut):
+
+| arm | prefill | decode |
+|---|---:|---:|
+| n-max 2 (installed) | 1677 t/s | **86.5 t/s** |
+| n-max 1 | 1419 t/s | 48.8 t/s |
+| no speculation | 1503 t/s | 48.0 t/s |
+
+So `spec-draft-n-max = 2` is correct at depth as well as at short context, and the earlier reading that
+"served MTP at 122K (47.0) is slower than no-spec bench at 120K (51.8)" compared two different probes at
+two different depths, not two configurations. Prefill in this probe varies 1419-1677 across arms for an
+identical prompt, so a single prefill number is worth nothing; decode at 86.5 against 48.0/48.8 is not.
+
+## earlyoom is what kills long benchmarks on this box (2026-12-21)
+
+Every failed benchmark in this campaign ended in SIGTERM with no log line explaining it. The cause is
+`earlyoom.service` (enabled, default 10% policy) on a 62 GiB machine that other tenants share:
+
+```
+earlyoom: mem avail: 3125 of 34334 MiB (9.10%)  ->  sending SIGTERM to "llama-perplexit"
+           oom_score 1469, VmRSS 25958 MiB
+```
+
+A 34.5 GiB Qwen4 load beside a resident 26 GiB model cannot fit, and the daemon kills the largest RSS
+process 12 s into the run. Two practices that make benchmarks possible:
+
+* unload the router model, then `sync; echo 1 > /proc/sys/vm/drop_caches` before a 34 GiB load: this took
+  MemAvailable from 20 GiB to **55 GiB** and the same PPL run then completed;
+* check `MemAvailable` before each load rather than discovering the kill afterwards. Qwen4 alone needs
+  ~26 GiB resident plus its page cache, so anything below ~9 GiB available is a guaranteed SIGTERM.
