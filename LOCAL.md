@@ -2612,3 +2612,62 @@ dense kernel at the same shape, attention 182 ms at the dense kernel's own rate 
 137 ms at ~168 GB/s. What is left is the HC chain's f16 residual stream (~12-15 ms, numerics-sensitive) and
 the ~2% folds. Nothing in the Qwen4 prefill path is an unknown any more; the remaining gains need new kernels
 for short-KV attention and small-m GEMM, not dispatch fixes.
+
+## Decode is the only lever left, and it is bytes: dense Q8_0 -> Q6_K is +11% for nothing measurable (2026-12-21)
+
+Prefill is at its shape ceiling (above), so the remaining Qwen4/Qwen3.6 work is decode, which is pure weight
+streaming. Parsing the GGUFs (`~/bench36/ggufsum.py`, mmap-based) gives the per-token byte ledger, and it is
+dominated by one family:
+
+| Qwen4 tensor family | type | per-token bytes |
+|---|---|---:|
+| `attn_qkv_gate.weight` x30 | Q8_0 | 802 MB |
+| HC projections (`hc_{attn,ffn}_{up,down_inject}`) x160 | Q8_0 | 359 MB |
+| `ssm_out` x30 | Q8_0 | 267 MB |
+| `attn_q/output` + k/v | Q8_0 | 301 MB |
+| shared-expert FFN x120 | Q8_0 | 134 MB |
+| **all Q8_0 except `output.weight`** | | **1.861 GB** |
+| active MoE (8/256) | q4_K/q5_K | ~0.61 GB |
+| `output.weight` after the 32768-row shortlist | Q8_0 | ~0.07 GB |
+
+`per_layer_token_embd` is 11.5 GB of `IQ4_NL` but is a row lookup, not a stream - it does not enter the
+per-token budget. `token_embd` is likewise a lookup.
+
+**What was tried:** requantize every Q8_0 tensor except `output.weight` (kept for logit fidelity, and already
+shortlisted) to Q6_K. That is 1.861 -> 1.437 GB per token, **-22.8%** of the dense stream.
+
+- Qwen4: PPL **1.9616 -> 1.9644** (+0.14%, sigma 0.022) over 12 chunks of a fixed mixed corpus; decode
+  **56.9 -> 62.5 t/s**, 4/4 pairs, median **+10.2%**, arms adjacent, order alternating.
+- Qwen3.6: PPL **2.0506 -> 2.0629** (+0.60%); decode **68.9 -> 76.7 t/s**, **6/6 pairs, median +11.3%**
+  (spread 1.106..1.117). The 68.9 baseline reproduces the recorded 68.4 t/s, so both arms are right.
+- Depth dependence (Qwen3.6, 2 passes x 2 rounds at d16384): 60.5 -> ~64.6 t/s, **+7-8%**. KV reads dilute
+  the weight saving as context fills, so the gain is ~11% at no context and ~8% at 16K.
+
+Q6_K *is* selected per tensor: it is a k-quant with `ncols % 256` required, which is fine for every attention
+projection here.
+
+### Two traps in `llama-quantize --tensor-type` that silently do the wrong thing
+
+1. **Patterns are `regex_search`, not exact names.** `token_embd\.weight` matches inside
+   `per_layer_token_embd.weight`, so the first (wrong) entry wins and the 11.5 GB PLE table was requantized to
+   Q5_1, growing the file by 3.9 GB. Anchor every pattern as `^name$`.
+2. **A pattern for an incompatible shape is not an error.** `ncols % block_size != 0` silently falls back
+   (`Q5_K -> Q5_1`, `Q6_K -> Q8_0`, ...) and only logs a warning among 900 lines. Verify the output GGUF's
+   per-tensor types against intent afterwards; do not trust the exit code.
+
+Both are why the emitted map is verified with a full 912-tensor type diff (0 mismatches) before anything is
+measured.
+
+### Reproduce
+
+Map generated from the source GGUF itself (never hand-written), every tensor locked so nothing unintended
+changes, with a self-check that each pattern matches exactly one tensor name:
+
+    llama-quantize --allow-requantize --tensor-type-file map.txt <src>.gguf <dst>.gguf q6_K 8
+
+Base ftype is irrelevant because every tensor is locked; verified by diffing types and byte counts afterwards.
+Candidate files (34.8 GB Qwen4, 22.2 GB Qwen3.6) are in `/mnt/ai_models/experiments/{q4,q36}-dense-q6k/`.
+They are **not** wired into `models.ini` - adoption is a model-file change, so it needs a decision.
+
+Ruled out first, so it is not retried: fewer MoE bytes (already q4_K/q5_K at ~4.5 bpw, the quality floor),
+keeping `output.weight` smaller (already shortlisted to 13% of rows), and KV quant (preset already q8_0).
