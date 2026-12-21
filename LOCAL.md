@@ -3656,3 +3656,26 @@ Measurement trap repeated: comparing `q4spec-default.log` (22:51) against `q4spe
 fake 20% verify-pass drop because the GPU clock/ambient load differed between runs (even unchanged controls
 moved 10-40%). Only interleaved arms plus normalization by the unchanged q5_K control ops gave the real
 ~2% q6_K saving above.
+
+## Upstream sync: Vulkan command-buffer replay and related ports (2026-12-22)
+
+Upstream `ggml-org/llama.cpp` had moved 187 commits past our base `4e3b93a4`; four commits applied or
+ported cleanly into slim as `a7d726d52`:
+
+- `0e2d1bcc0` (#34011) Vulkan capture/reuse of recorded command buffers for repeated graphs (two hunks
+  resolved against our custom descriptor dispatch / graph-compute entry). Disable with
+  `GGML_VK_DISABLE_GRAPH_REPLAY=1`; ignored when the perf logger or serialized submissions are on.
+- `1467ed50f` (#34507) narrow-N int8 MMQ tile configs.
+- `50e24fd01` (#34153) RDNA scalar flash-attention tuning (hsk 64/128).
+- `f48d38cc2` (#34898) ggml-alloc: skip zero-size free blocks so they don't block merging.
+
+Served A/B on one binary, replay off vs on (28 prompts x 2 rounds rotated, Qwen4 MTP preset, load
+2.0-3.8): off 96.30 / 100.13 t/s, on 98.98 / 103.28 t/s; ratios 1.0279 / 1.0314 (median **+3.0%**),
+pooled 98.21 -> 101.13 t/s (+3.0%, sem 1.9%), accuracy 8/12 both. `test-backend-tensor` Vulkan0 passes
+(including replay tests), `test-alloc`, qwen4exp/qwen35moe arch 3/3. Installed as release
+`a7d726d52227-slim-20261222-004116` (`b13584-a7d726d52`, Qwen4 live shortlist + response verified).
+
+Remaining upstream candidates not ported: `66ec94166` fused MoE matvec kernels (our MoE already at roof in
+the decode ledger, and our custom `mul_mm_id_glu/down` covers prefill), `6e5718293` bf16 activations
+(large, not needed for current weights), `298b8ae3f` small im2col rows (our custom im2col already covers
+Qwen4 PLE), `37ef73b56` device-lost handling (robustness, not perf).
