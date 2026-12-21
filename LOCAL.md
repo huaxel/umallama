@@ -3149,3 +3149,50 @@ and point the unit back at `/opt/halo-box/releases/0eea3b5e91b8-slim-20261220-23
 
 Not measured: long-context behaviour with the q5_K head beyond the 131K preset load, and Qwen3.6, whose head is
 already q6_K and so is untouched by this.
+
+## 2026-12-21 — decode ledger, and a cold-streaming benchmark for the ops in it
+
+Captured the first ledger of a speculative decode pass (served preset: q5_K head, MTP n-max 2, 131K,
+`GGML_VK_PERF_LOGGER=1`). 128 tokens ran at 11.19 ms/token (88.7 t/s) in 239 graph executions:
+
+| block | count | per block | per emitted token |
+|---|---:|---:|---:|
+| verify pass (3 positions) | 56 | 24.0 ms | 9.90 ms (88%) |
+| draft step (1 position) | 116 | 0.75 ms | 0.71 ms (6.3%) |
+
+So the draft path is 6%, not the 20% a per-position cost model predicts, and the verify pass is where
+decode time goes. It moves 2.31 GB of weights in 24.0 ms — **96 GB/s against the 236 GB/s this box
+reaches on a single large GEMV**.
+
+### Every existing op case measures a cached rate
+
+`test-backend-ops` perf re-reads one weights buffer, which stays in the 32 MB MALL, so it reports rates a
+real pass cannot reach: the router shape measures 3.3-4.5 us at n=1..4 cached, against 53 us in-model.
+Added cold cases that give each batch element its own matrix (`bs`), so the bytes must come from DRAM.
+Measured on gfx1151 (all runs ~80-135 MB of weights):
+
+| shape | n=1 | n=2 | n=3 | n=8 |
+|---|---:|---:|---:|---:|
+| f32 256x2048 (router) | **230 GB/s** | 84 | 88 | 81 |
+| q5_K 12288x2048 (attn_qkv_gate) | **225** | — | 99 | — |
+| q6_K 512x2048 | **230** | — | 90 | — |
+| q6_K 8192x256 (thin k) | 127 | — | 103 | — |
+
+Two hypotheses died on the way, both of which looked plausible from the ledger alone:
+
+- **Wrong path.** Forcing the tiled matmul instead of the vec GEMV at n=3 changes nothing (932 vs 951 us,
+  same bytes). The cached-only earlier comparison had the tiled path 5x worse, which does not transfer.
+- **Too few workgroups.** At n=3 a constant 134 MB stream moves at 101 GB/s with 1024 rows and 82 GB/s with
+  4096 rows — 16x the workgroups, no recovery. Not starvation.
+
+The step is at **n=1 -> n=2 and then flat through n=8**: the multi-column variant costs ~2.5x per byte
+regardless of width, which is also why an extra speculative position is nearly free inside a pass (the pass
+grew 11% from 3 to 4 positions) while deeper drafting still loses to acceptance.
+
+**What that implies.** Speculation's ceiling here is set by this path, not by acceptance alone: the pass
+would be ~10 ms instead of 24 if the multi-column GEMV streamed at the single-column rate, i.e. ~150-190
+tok/s at the current acceptance. Closing it is a shader change in `mul_mat_vec` (register pressure or a
+staged/split-k variant), not a dispatch rule, and it now has a benchmark that can measure progress.
+
+Cases added: the five in-model n=3 shapes to both sets (correctness oracle, all pass against the CPU
+reference) and the cold/width/row-scan variants to the perf set.

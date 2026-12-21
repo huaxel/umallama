@@ -18230,6 +18230,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // and at 127K context, the most of the advertised 131072 cap Qwen4 reaches: 32832 pools
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 32832, 2048, 1, 1, GGML_TYPE_F32));
 
+    // Qwen4 decode verify pass (MTP n-max 2) at n=3: correctness oracle for the shapes the
+    // vec-vs-tiled decision is measured on in the perf set.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -19213,6 +19221,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // Qwen4 decode verify pass (MTP n-max 2) at the shapes the model runs, plus cold-streaming
+    // variants. Every other case here re-reads one weights buffer, which stays in the 32 MB MALL
+    // and therefore measures a cached rate; a decode pass reads a different tensor in each of 40
+    // layers, so the cold variants use a batch of distinct matrices (bs) to force the bytes
+    // through DRAM. Measured 2026-12-21 on gfx1151 against a 236 GB/s roof: at n=1 these shapes
+    // stream at 225-237 GB/s, and at n>=2 they fall to 88-103 GB/s for the same bytes, flat from
+    // n=2 through n=8. That is why an extra speculative position is nearly free in a pass and why
+    // the vec-vs-tiled choice does not explain it (both paths measure the same at n=3).
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {1, 1}, {1, 1})); // router
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1})); // attn_qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    // cold: the same shapes at one column, and the width scan that locates the step
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 1, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 2, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 8, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 1, 2048, {8, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {8, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {64, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {64, 1}, {1, 1}));
+    // row-count scan at a constant stream: workgroups go 16x while the rate at n=3 stays ~90 GB/s,
+    // so the loss is not a shortage of parallel work
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 1, 2048, {4, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 3, 2048, {4, 1}, {1, 1}));
 
     return test_cases;
 }
