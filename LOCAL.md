@@ -3421,3 +3421,56 @@ bytes) buys **+10-12% served**, which does not close the gap to Ciru/Crucible/Gu
 engines are a whole-engine integration on a format upstream llama.cpp cannot load. Decision inputs:
 +10-12% for abandoning upstream-loadable GGUF.
 
+
+## Qwen3.6 dense trunk requantised and shipped (vE)
+
+Measured win that had been sitting unshipped since 2026-12-21 13:42 on a 6-prompt harness whose round
+agreement was deterministic (greedy output), not statistical. Re-derived with the powered harness first.
+
+Byte effect, per-token streamed dense (`attn_qkv` + `attn_gate` + `ssm_out` + `attn_q/k/v/output` + shexp):
+
+| arm | dense streamed | vs orig | what changed |
+|---|---:|---:|---|
+| orig (UD-Q4_K_M) | 1,500.8 MB | — | dense trunk at Q8_0 |
+| **vE (installed)** | **1,058.4** | **−29.5%** | qkv/gate Q5_K; ssm_out, attn_q/k/v/output, shexp Q6_K; embd untouched |
+| hybrid (older candidate) | 930.9 | −38.0% | same plus qkv/gate/shexp Q4_0 and `token_embd` Q4_0 |
+
+**Served decode, 28 prompts x 150 tokens, preset flags exactly, arms rotated, warm-up discarded:**
+
+| round | orig | vE | hybrid |
+|---|---:|---:|---:|
+| 1 (quiet, load ~7) | 113.31 (sd 13.0) | 124.33 (sd 16.2) | 126.43 (sd 15.3) |
+| 2 (heavy ambient load) | 85.96 | 94.37 | 90.67 |
+| **ratio per round** | 1.0000 | **1.0972 / 1.0978** | 1.1158 / 1.0548 |
+| short-answer check | 12/12 | **12/12** | 12/12 |
+
+vE is **+9.8% in both rounds** and is the more consistent arm; the hybrid's best-round reading is higher
+but it lost 5% of its gain in the contended round, so its median (+8.5%) is the honest number and the two
+files are not separable at this box's resolution. vE wins on construction: it keeps `token_embd` and every
+residual writer at higher precision.
+
+**Elasticity check:** vE removes ~19% of a 2.32 GB pass and yields +9.8%, i.e. 0.52 — the 0.45–0.50
+elasticity recorded above is confirmed a third time, now on Qwen3.6 rather than Qwen4.
+
+### Two claims retracted
+
+- **"hybrid PPL +0.27%"** is not resolvable and should not have been quoted. At 12 chunks this instrument
+  reports sd 0.0233 on a 2.05 mean (±1.1%), so anything under ~1% is inside the envelope. Measured in one
+  session: orig **2.0535**, vE **2.0562** (+0.13%), hybrid **2.0528** (−0.03%) — the aggressive file scores
+  *better* than the original, which is the signature of noise, not of quality. Earlier orig readings of
+  2.0506 vs 2.0535 today show the same drift. Resolving 0.1% would need ~1,000 chunks; use the behavioural
+  check for fidelity questions and treat PPL here as a ±1% instrument.
+- **`token_embd` was never worth requantising.** It is a row lookup: 540 MB of file, one row read per token.
+  The hybrid's Q4_0 copy cut 254 MB of *file size* and 0% of pass bytes, so it bought only quality risk.
+  That is why the hybrid's extra 8.5% of byte saving produced no extra speed.
+
+### Installed
+
+`/models/qwen36-35b-ve/Qwen3.6-vE.gguf` (hardlink of `/mnt/ai_models/experiments/q36-dense-q6k/`, 2 links,
+identical sha256), plus an explicit `model =` line in `[Qwen3.6-35B-A3B-MTP]`. An explicit path is used
+because `/catalog/Qwen3.6-35B-A3B-MTP/` resolves by convention and a second `.gguf` in that directory
+would read as a shard. Backup `models.ini.before-q36-trunk`; rollback is restoring it and restarting.
+
+Live after install: shortlist engaged (`logits for 32768 of 248320 rows`, 21290 ids), **144.1 t/s** at
+acceptance 0.824 on a short prompt, coherent output, zero journal errors. Qwen4 was restored as the
+resident model afterwards.
