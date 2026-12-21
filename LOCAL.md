@@ -2745,3 +2745,35 @@ not buy the decode multiple it appears to.
 Not yet done: the Qwen4 hybrid (its dense trunk is 2.06 GB/token, larger than Qwen3.6's, and it has the extra
 HC and indexer families to protect), installing this trunk into the catalog, and the `--spec-draft-n-max 5 /
 p-split 0.10` and `-ub 1024` sweeps the community reports.
+
+## Qwen4 hybrid: +10.7% served decode for +0.74% PPL (2026-12-21)
+
+Same manoeuvre as Qwen3.6, translated to this model's families: protect the residual-stream writers at Q6_K
+(`attn_q/k/v`, `attn_output`, `ssm_out`, and all four `hc_*` projections), take the big fused projection and
+the shared expert to Q4_0 (`attn_qkv_gate` 802 MB, `ffn_{gate,up,down}_shexp` 134 MB). Experts, PLE table,
+embeddings and head untouched.
+
+Dense stream per token: **1.861 -> 1.208 GB (-35.1%)**. File only 35.17 -> 34.53 GB, because the 11.5 GB PLE
+table and 20.7 GB of experts dominate the file while contributing little to a token.
+
+| arm | PPL (12 chunks) | **served (MTP n3, p-min 0.15, shortlist, c 131K, b 4096, ub 2048)** |
+|---|---:|---:|
+| original UD-Q4_K_M | 1.9616 | 80.2 t/s (80.61 / 79.72) |
+| **hybrid** | **1.9761 (+0.74%)** | **88.7 t/s (88.24 / 89.25)** |
+
+Served ratio 1.0946 and 1.1195 with the order reversed, median **+10.7%**. Unlike Qwen3.6, draft acceptance
+*improves* here (0.486 -> 0.502), and every one of the six prompts gained in both rounds.
+
+**The MTP composition rule holds and is the important result.** Qwen3.6's hybrid showed +19.8% without
+speculation and only +6.3% with it; Qwen4 shows +10.7% with speculation. So the served gain depends on how
+much of the per-token traffic the requant removes *relative to what MTP already amortises*, and it cannot be
+predicted from `llama-bench`. Measure at the preset, always.
+
+A harness bug worth remembering: I pointed the A/B at `experiments/q36-dense-q6k/Qwen4-hybrid.gguf` while the
+build wrote to `q4-dense-q6k/`, and the harness then sat for 400 s waiting on `/health` of a server that had
+died in 0.08 s. It now polls `proc.poll()` and fails fast. The load error was one line at the top of the arm
+log and easy to miss because the loop kept printing nothing.
+
+Candidate: `/mnt/ai_models/experiments/q4-dense-q6k/Qwen4-hybrid.gguf` (34.5 GB, 912 tensors verified against
+the intended type map). Not wired into `models.ini`; adoption is a catalog copy plus one `model =` line, and it
+is a permanent fidelity change (+0.74% perplexity) so it needs an explicit decision.
