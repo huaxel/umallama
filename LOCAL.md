@@ -2574,3 +2574,41 @@ Net of the positives and negatives this lands near the measured 256 ms gap, and 
 while the model's shapes are k=2048/4096. The ROCm `test-backend-ops` binary predates the perf cases added
 for those shapes and cannot be rebuilt, so the k-dependence of the loss is untested. Working hypothesis: the
 loss grows as k shrinks, which is exactly the regime both models run in.
+
+## The Qwen4 prefill ledger is at its shape ceiling, and two of my own comparisons were wrong
+
+Both corrections come from adding the control each claim had been missing, on an idle box, same binary,
+alternating rounds. Neither is a tuning result; both retire work I had queued.
+
+**Attention: the "2.2x rows gap" does not exist.** I had booked 98 ms (9.6% of the chunk) as recoverable by
+comparing the rows path (8.0 TF in-model) against a dense 17.4 TF figure. That dense figure was measured at
+`kv=32768`, where 8x the keys amortize the tile prologue over 8x the FLOPs. At the shape the model actually
+runs, the dense control with *identical* FLOPs (146.03 GFLOP: `hsk=hsv=256, nh=2, gqa=8, kv=4352, 2048
+queries, mask, q8_0`) measures **7.2-8.6 TF** (17.0-20.2 ms over three rounds). So does the rows case. The
+rows indirection costs ~1.3x against dense at equal work (24.9 ms with the case's random list order vs 19 ms
+dense), and in-model the pool-ordered list already recovers most of that at 18.2 ms.
+
+Consequence: short-KV attention on this engine is ~8 TF for **any** kernel in the tree, rows or dense. The
+182 ms bucket cannot be halved by fixing the indirect load. Beating it needs a faster short-KV prefill
+attention kernel generally, which is a different project from the rows-specific one, and it would lift every
+model rather than Qwen4 alone.
+
+Also corrected: the `Bc=16` flip rule (`ggml-vulkan.cpp:1475`) never applies to this call. It requires
+`n_rows >= 64`, and after the GQA fold the rows case passes `n_rows = 16` (8 heads x 2 tokens). Setting
+`block_cols` to 8/16/32/64 changed the op time by 0.15% - it is not the live path at all. My earlier note
+calling the 16-column tile "the rows path's tile width" was wrong; the live config is coopmat1, Br 16,
+Bc 64, row_split 4, flip off.
+
+**MoE: routing is not the loss either - the routed path is *faster* than dense at the same per-expert shape.**
+I had recorded "11.5 TF vs 20.8 TF for dense q4_K at the same m=512, k=2048". The dense 20.8 TF figure is
+`n=2048`; the model gives each expert ~64 rows, so the comparable dense case is `n=64`, which runs at
+**8.62 TF**. The routed case (256 experts, top-8, 2048 tokens) runs at **12.35 TF** against that. Routing
+therefore *adds* efficiency over the dense kernel at the same rows per expert, because it amortises weight
+streaming across experts. There is no ~50 ms to recover here; the bucket is limited by 64 rows per expert and
+would only move with a wider tile (measured flat) or a deeper pipeline (measured 2x worse at BK_STEP 4).
+
+Net for the ledger: dense GEMM 252 ms at its family ceiling, MoE gate/up 129 ms and down 80 ms above the
+dense kernel at the same shape, attention 182 ms at the dense kernel's own rate for that shape, elementwise
+137 ms at ~168 GB/s. What is left is the HC chain's f16 residual stream (~12-15 ms, numerics-sensitive) and
+the ~2% folds. Nothing in the Qwen4 prefill path is an unknown any more; the remaining gains need new kernels
+for short-KV attention and small-m GEMM, not dispatch fixes.

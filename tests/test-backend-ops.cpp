@@ -18810,6 +18810,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_F16));
 
+    // Dense control for the two rows cases directly above: same K/V heads, GQA, key count, query count,
+    // dtype and mask, with no row list. It is the ceiling the rows path would reach if the indirection
+    // cost nothing, so it decides whether "rows at 8.0 TF" is a kernel defect or the shape's ceiling.
+    // Perf only: the rows cases above already carry the CPU-reference check for this kernel.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4352, 2048, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true));
+
     // prefill over a quantized K/V cache in the cache layout, which flash attention converts to f16 first
     for (int64_t kv : {8192, 32768}) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false));
