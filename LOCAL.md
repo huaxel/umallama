@@ -2956,3 +2956,42 @@ Backup: `models.ini.before-qwen4-n2`. Verified live after restart: child argv ca
 shortlist still resolves 32768 of 248320 rows, no error/abort lines, and live decode 89.2 / 89.4 / 90.3 t/s at
 acceptance 0.610. The first request after a load reads 58.8 t/s because `load-mode = none` pages weights in
 lazily; that is a load artefact, not steady state.
+
+### Qwen4 vs Qwen3.6 on the same harness: the gap is the draft head (2026-12-21)
+
+Both models measured on identical 28 prompts x 2 rounds with their own production flags (Qwen3.6 with
+`--swa-full -b 2048`, its UD-Q4_K_M file; Qwen4 with the installed vC trunk).
+
+| model | raw (no spec) | best speculative | accept | tokens/pass | ms per pass |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.6-35B-A3B, n-max 3 | 66.4 | **110.3** | 0.644 | **2.87** | 26.0 |
+| Qwen4-35B-A3B, n-max 2 | 62.4 | **90.9** | 0.652 | **2.27** | 25.0 |
+
+Raw decode is only **6%** apart (66.4 vs 62.4), which is the requantised trunk doing its job: Qwen4 is a 56.4B
+model that still reads nearly the same bytes per token as the 35.5B one. And the *pass cost is the same*
+(26.0 vs 25.0 ms). The entire served gap is **tokens per pass**: 2.87 against 2.27, i.e. Qwen4's MTP head
+converts a verified pass into 21% fewer tokens. Qwen4's optimum depth is 2 while Qwen3.6's is 3 (its n2 vs n3 is
+a wash, -2.1% with opposite signs), which is the same fact from the other side: the third draft pays for itself on
+Qwen3.6 and does not on Qwen4.
+
+That also reproduces the community figure without any of their machinery: Qwen3.6 at 110-114 t/s on this box is
+what the reported 114-119 t/s numbers are, on a plain UD-Q4_K_M file. Nothing about their format is required to
+reach it; what they have is a model whose draft head accepts better.
+
+### Two further tuning knobs closed
+
+- **Shortlist width 32768 -> 65535** (legal at n-max 2: 3 outputs x 65535 < 248320 vocabulary; at n-max 3 the
+  server rejects the list and computes the whole 248320-row head, which cost an 11-minute arm and a warning to
+  prove): acceptance rises 0.652 -> 0.676 and tokens/pass 2.27 -> 2.32, but served rate is unchanged
+  (91.66 against 91.56 / 90.95). The extra output-head work cancels the acceptance gain, so 32768 stays.
+- **Draft-head precision is not testable here.** The MTP layer is `blk.40` and is stored **Q5_K** throughout
+  (attn 11.5 MB, three 256-expert FFN tensors at 184.5 MB each). A single draft step reads ~36 MB of it after the
+  top-8 routing, which at 160 GB/s is **0.22 ms**, while the marginal cost of a draft step is ~2.5 ms
+  (nospec 16.0 -> n2 25.0 ms per pass). So the draft path is dispatch/occupancy-bound, not bandwidth-bound, and
+  requantising that block upward from a Q4_K-valued source would not add real precision anyway. Raising
+  acceptance needs a BF16/Q8_0 Qwen4 source, which is not on disk (only two UD-Q4_K_M snapshots exist), so this
+  lever is blocked on a download rather than on an experiment.
+
+Corollary for expectations: at ~2.3 tokens per 25 ms pass, Qwen4's decode ceiling with this draft head is ~92 t/s.
+Further engine work on the trunk cannot move it much; the two honest options are a fused/cheaper draft step
+(~2 ms per step, an engine project) or a different draft head.
