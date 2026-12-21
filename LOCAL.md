@@ -3057,3 +3057,59 @@ At 236 GB/s and 2.643 GB/pass the byte floor is 89 t/s *un-speculated*, and MTP 
 the speculation is what buys the margin. The reachable decode work is (a) the 4.5 ms of dispatch idle, which is
 a fusion project, (b) the three sub-roof GEMVs, ~4%, and (c) bytes: the 540 MB head is 20% of the pass and is
 read in full every pass, so requantising `output.weight` alone is worth more than any kernel on this list.
+
+### The output head is 20% of decode, and the draft shortlist is a type whitelist (2026-12-21)
+
+The decode ledger puts `output.weight` at **540 MB of the 2.643 GB read per pass — 20%, the largest single
+stream** — and it is read in full on every pass, because verification needs the whole vocabulary. It is also the
+one op running at the DRAM roof (232-236 GB/s across every quant type tried), so fewer bytes translate straight
+into time:
+
+| head type | bytes/pass | op time | bytes saved | perplexity |
+|---|---:|---:|---:|---:|
+| q8_0 (shipped) | 540 MB | 2285 us | - | 1.9657 |
+| q6_K | 417 MB | 1800 us | -123 MB | +0.025% |
+| **q5_K** | 350 MB | 1489 us | **-190 MB** | **+0.081%** |
+| q4_K | 286 MB | - | -254 MB | +0.407% |
+| q4_0 | 286 MB | - | -254 MB | +0.595% |
+
+**The first two candidates I built were the two that silently lose the draft shortlist.** `logits_rows_form`
+(`src/llama-context.cpp`) admits a head type to the row list only if the op suite has run `MUL_MAT_ID` at
+`m = 1, k = 2048` for it, and that list held q8_0, q6_K, q4_K, f16, f32 and bf16 — not q5_K, not q4_0. A head of
+an unlisted type drafts with the **whole** vocabulary instead:
+
+```
+W set_logits_rows: the row list (32768 rows) is not used, the logits keep the whole vocabulary:
+  the backend or the head type cannot take 1-row experts
+W spec sl_init: the draft context does not take the shortlist, drafting with the whole output head
+```
+
+The ledger shows what that costs: with a q5_K head the run carries **119 extra n=1 calls of the full
+`m=248320` head at 1454 us each** — about 1.35 ms per emitted token — while the same model at q8_0 has none.
+That is why a q5_K head measured **-4.4%** and a q4_0 head **-3.9%** at the preset despite reading 35-47% fewer
+bytes: the byte saving (0.44-0.80 ms per pass) is smaller than the drafting cost it triggers.
+
+So the exclusion was an untested-type gap, not a limitation. Added the `MUL_MAT_ID(type_a=q5_K, m=1, k=2048)`
+cases to the op suite and admitted q5_K (commit `b8e905bc2`). Verified on Vulkan against the CPU reference at
+n=1 and n=3 (the shapes the MTP head runs), full `MUL_MAT_ID` suite green, and end to end: a q5_K head now logs
+`logits for 32768 of 248320 rows`, and the file's perplexity reproduces **1.9673 +/- 0.02242**, identical to the
+whole-head measurement, so gathering rows does not change the logits.
+
+Measured at the served preset (28 prompts, arms adjacent, order alternating, vC = q8_0 head):
+
+| arm | rounds | ratio per round | median | PPL cost |
+|---|---|---|---:|---:|
+| q5_K head | 93.66 / 95.73 / 95.78 / 96.31 vs 91.26 / 91.96 / 92.09 / 92.16 | 1.0263 1.0410 1.0401 1.0450 | **+4.1%** | +0.081% |
+| q4_K head | 86.95 / 95.87 / 97.19 vs 86.07 / 91.57 / 91.03 | 1.0102 1.0470 1.0677 | +4.7% | +0.407% |
+| q6_K head | 83.62 / 94.61 / 90.60 vs 86.07 / 91.57 / 91.03 | 0.9715 1.0332 0.9953 | +0% (unresolved) | +0.025% |
+
+Accuracy was identical in every arm and round (4/6 per round, `111001`). Draft acceptance moves slightly with
+the head's precision (0.661 -> 0.653 at q5_K), which is expected: the MTP block reads the same tensor.
+
+So q5_K is the trade to take, and q4_K is within noise of it for five times the perplexity. q6_K's +2.4% is
+predicted by the bytes and not resolvable here (sem 2.2%).
+
+Two notes for whoever repeats this. `q5_K` needed the op case before the gate would admit it, so any future head
+requant must check that whitelist first rather than reading a `-4%` as a property of the quant. And the first arm
+after a perplexity sweep reads 72-86 t/s instead of 91-96 because the page cache holds the previous 35 GB file:
+warm one arm and discard it, which is what the runs above do.
