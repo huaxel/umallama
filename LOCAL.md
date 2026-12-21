@@ -2777,3 +2777,34 @@ log and easy to miss because the loop kept printing nothing.
 Candidate: `/mnt/ai_models/experiments/q4-dense-q6k/Qwen4-hybrid.gguf` (34.5 GB, 912 tensors verified against
 the intended type map). Not wired into `models.ini`; adoption is a catalog copy plus one `model =` line, and it
 is a permanent fidelity change (+0.74% perplexity) so it needs an explicit decision.
+
+## Qwen4 quality/speed frontier: the requant can be made almost free (2026-12-21)
+
+The first hybrid (both `attn_qkv_gate` and the shared expert at Q4_0) cost +0.74% perplexity. Since Qwen4's
+capability is the reason to run it at all, I isolated which tensors carry that cost and built the frontier:
+
+| variant | `attn_qkv_gate` | shexp | dense GB/tok | PPL (12 ch) | no spec | **served (live preset)** |
+|---|---|---|---:|---:|---:|---:|
+| original UD-Q4_K_M | Q8_0 | Q8_0 | 1.861 | 1.9616 | 55.9 | 78.9 |
+| **vC** | Q5_K | Q6_K | 1.336 (-28%) | **1.9652 (+0.18%)** | 62.6 | **82.2 (+4.2%)** |
+| **vA** | Q4_0 | Q6_K | 1.241 (-33%) | 1.9678 (+0.32%) | 64.1 | **83.0 (+5.3%)** |
+| **vD** | Q4_0 | down Q6_K, gate/up Q4_0 | 1.218 (-35%) | 1.9704 (+0.45%) | 65.8 | not run |
+| hybrid | Q4_0 | Q4_0 | 1.208 (-35%) | 1.9761 (+0.74%) | 62.4 | **88.3 (+11.9%)** |
+
+So quality is nearly free if the shared expert stays at Q6_K: **+0.18% perplexity buys +4.2% served**, and
++0.32% buys +5.3%. The last 6 points of speed cost 0.42% of perplexity, which is where the judgement lies.
+
+All residual-writers (`attn_q/k/v`, `attn_output`, `ssm_out`, the four `hc_*`) sit at Q6_K in every variant.
+
+**Resolution limit, stated plainly:** served gains are +4.2% to +11.9% across variants, but per-prompt
+throughput inside one arm spans ~15 t/s because MTP acceptance is content-dependent, so with six prompts the
+standard error on the mean is roughly 7%. Cross-run repeats are tight (vC 1.0416/1.0421, vA 1.0564/1.0488,
+hybrid 88.24/89.25/88.31, orig 78.73..80.61), so the *ordering* holds, but I would not defend a difference
+smaller than about 5% from this harness. Ranking vA against vC at 1% is inside the noise.
+
+Also worth noting: plain Q4_K and Q5_K on the big fused projection were both worse than Q4_0 at equal or more
+bits (dense Q4_K PPL 2.0975 on Qwen3.6's trunk, Q5_K here costs 7.6% more bytes for 1.4 points of PPL), so
+"higher k-quant is better" is not true for these requants.
+
+Candidates are in `/mnt/ai_models/experiments/q4-dense-q6k/` (`Qwen4-vA`, `-vC`, `-vD`, `-hybrid`). Not wired
+into `models.ini`.
