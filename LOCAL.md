@@ -3535,3 +3535,43 @@ capability benchmark. It ranks quant variants far better than PPL does; it does 
 contention behind it. A waiter keyed on rc 4 therefore started a served A/B on a box at load 26. That run
 was killed before its numbers were used, and the harness now requires `os.getloadavg() < 3`, re-checks the
 guard after unloading, and withholds its verdict entirely if any arm ran at load ≥ 4.
+
+## The decode long tail, measured per op (2026-12-21, installed vC+q5_K head, no speculation)
+
+A single steady block from `~/bench36/q4dec-ledger-h5K.log`, 16.26 ms wall, and its node sum equals
+wall (16.53 ms) — so there is **no idle outside the nodes** at n=1. The pass is bytes plus per-launch
+ramp, nothing else. Roughly 2.1 GB of weights per token, i.e. ~132 GB/s aggregate against the 236 GB/s
+that the output head reaches in the same pass.
+
+| op (per token) | calls | ms | MB | GB/s |
+|---|---:|---:|---:|---:|
+| `attn_qkv_gate` q5_K 12288x2048 (`+[CONCAT,x]`) | 30 | 2.553 | 519 | 203 |
+| output head q5_K 248320x2048 | 1 | 1.485 | 350 | **235** |
+| `ssm_out` q6_K 2048x4096 | 40 | 1.389 | 260 | 187 |
+| MoE gate/up `MUL_MAT_ID_VEC` q4_K 512x2048 | 48 | 1.263 | 227 | 180 |
+| MoE down `MUL_MAT_ID+MUL` q5_K 2048x512 | 32 | 0.987 | 185 | 187 |
+| **hc_up q6_K 8192x256** | 80 | **1.076** | 133 | **124** |
+| hc down q6_K 8192x2048 (`+[CONT+SIGMOID,x]`) | 10 | 0.759 | 136 | 179 |
+| q6_K 512x2048 | 100 | 0.596 | 85 | 143 |
+| router f32 256x2048 | 40 | 0.464 | 80 | 172 |
+| `GATED_DELTA_NET` | 30 | 0.504 | — | — |
+| `CPY` | 61 | 0.280 | — | — |
+| `HC_POST_SIGMOID_GATE_NORM` / `DSV4_HC_PRE` / `GLU` | 78/80/80 | 0.310/0.182/0.153 | — | — |
+| `FLASH_ATTN_EXT` | 10 | 0.252 | — | — |
+
+475 dispatches per token. Two conclusions that change the ranking carried in this file:
+
+- **There is no single large item left.** The largest bandwidth shortfall is `hc_up` (124 GB/s, 1.08 ms,
+  6.6%) and it is a *ramp* problem, not a bandwidth one: one 210-byte row per row-index, 13.4 us against a
+  7.2 us byte floor. Everything else is 2-5%: `attn_qkv_gate` +15% over floor, MoE 21% of the pass at
+  180-187 GB/s, the three HC elementwise passes 0.65 ms for buffers of a few tens of KB.
+- **The HC chain is 15% of a decode token** (2.5 ms across 320 dispatches) and `HC_UP_MIX` does not reach
+  it: that epilogue is gated on `quantize_y` (the int8 GEMM path), and decode takes `MUL_MAT_VEC`. This is
+  the same shape of gap as the `ssm_conv` `n_t <= 32` gate fixed in `a46d8021f` — a fusion that exists on
+  one path only. It is the best-defined remaining target, worth ~4-5% of decode, but it is shader work in
+  the vec path and cannot be certified for speed on a contended box.
+
+**vA rejected.** Its byte saving is 90 MB, not the 146 MB recorded: `attn_qkv_gate` reads 519 MB/token at
+q5_K and would read 425 MB at q4_0 (-18%), i.e. 4.3% of the pass and ~+2% served by the 0.5 elasticity,
+not +3.5%. For **+0.0079 KLD** — 45% of the entire installed trunk's damage, for a fifth of its speed
+gain — that is a bad trade, and its queued A/B was stopped rather than spending a quiet window on it.
