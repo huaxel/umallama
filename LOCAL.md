@@ -3761,3 +3761,13 @@ The scalar replay `GATED_DELTA_NET` shader now optionally writes both the replay
 - Scalar shader writes new k/v/g/b while it already has them in registers, and writes the post-replay state directly to the state cache (`direct_state`, keep-only, K=1). `keep` packs bit0 keep / bit1 direct_state / bits8..15 n_store / bits16..31 n_pend; CM GDN shaders read the same packed struct (s_off derived).
 - Verification: full Vulkan op suite **27,988/27,988**, full Vulkan arch **176/176**, full CPU arch **166/166**, ROCm build + qwen4exp arch pass. Fused path engaged (`n_store=2/3`) and matched CPU reference in qwen4exp/qwen35moe Roundtrip and Mixed/multi-seq tests.
 - In-model Qwen4 MTP verify ledger (64-token decode, 32 verify blocks): off median **21,523.7 us**, CPY 341 us / GATED_DELTA_NET 530.7 us; on median **20,475.8 / 20,649.2 us**, CPY gone, GDN ~509 us. Served wall A/B on a clean round: off 102.03 -> on 104.37 tok/s (+2.3%); another off round was contaminated by load 8.5 and excluded. Clean in-model reduction ~4-5% of the verify pass; expected end-to-end gain ~2-3%.
+
+
+## 2026-12-22 — updated Unsloth MTP head grafted into production Qwen4 model (+6.5% decode)
+
+The built-in `blk.40` MTP layer in the old UD-Q4_K_M file predates Unsloth's Dec-7 updated MTP head. Downloaded `MTP/mtp-Qwen4-35B-A3B-Q5_K.gguf` from `unsloth/Qwen4-35B-A3B-GGUF` and tested two ways on the production vC+head-q5K model (8 prompts x 128 tokens, 2 rotated rounds, production MTP preset, quiet box):
+
+- external `-md` Q5_K file: acceptance 0.666 -> 0.741, tps 105.8/106.4 -> 112.7/113.6 (+6.6/6.7%).
+- grafted updated 30 `blk.40` tensors into a copy of the main GGUF (only 593,886,208 MTP bytes changed; all target weights/header untouched): acceptance 0.666 -> 0.746, draft proposals 867 -> 811, tps 107.1 -> 114.1 (+6.5%; first old arm outlier excluded).
+
+Adopted the grafted file `/mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf` (hardlinked to `/mnt/ai_models/experiments/q4-hybrid-vC-mtp-updated/`), preset backup `/etc/halo-box/models.ini.before-q4-mtp-updated`. Live: Qwen4 loaded at 131K, shortlist engaged, first request acceptance 0.8125 (78/96), zero errors. Rollback: restore `models.ini.before-q4-mtp-updated` and restart.
