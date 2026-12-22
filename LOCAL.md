@@ -3835,3 +3835,16 @@ Ported halo-box `b17e680c3` into `ggml/src/ggml-cuda/fattn.cu` / `fattn-common.c
 Also evaluated halo-box `5206263ac` (short-row `rms_norm_small.comp` + `RMS_NORM_MUL_MUL` / `RMS_NORM_SCALE`) against the synced tree: reverted. On our newer tree the generated-epilogue planner already claims every model RMS_NORM node (`fusion=EPILOGUE` with add=1/2/4/5, including RMS_NORM+MUL), so the small-kernel/fusion path never engaged on Qwen3.6/Qwen4; leaving it would add dead pipelines and bypass-epilogue bugs.
 
 Verification: ROCm build passed; `test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT` 4753/4753 passed; ROCm `qwen4exp` NMSE 1.78e-07 and `qwen35moe` 2.17e-07 passed; Vulkan binaries rebuilt clean after the revert.
+
+
+## 2026-12-22 — upstream merge 471dec17a and merged install
+
+Merged current `llama.cpp` master `471dec17a` (13 commits: Vulkan `faster get_rows for short rows` #34419, `keep views before their readers when placing an epilogue` #35448, `add missing copy sync` #35202, `fix partial KV tiles in coopmat1 flip FA` #35044, plus OpenCL/convert/CUDA IM2COL/docs). Conflicts resolved in:
+- `ggml-vulkan.cpp`: kept our multi-row FA branch before the new Intel flip branch; combined `!use_mr` with upstream RDNA3/Intel KV interleave.
+- `ggml-vulkan-shaderc.cpp`: kept our persistent SPIR-V cache and our extra no-spirv-opt shader names, combined with upstream's `optimize` driver flag; added `optimize` to the cache key.
+
+Verification: full Vulkan op suite `28004/28004` passed; Vulkan `qwen4exp` and `qwen35moe` arch passed; ROCm rebuild passed; ROCm `qwen4exp`/`qwen35moe` NMSE ~1.93e-07/2.37e-07 and `IM2COL` passed; `test-backend-tensor` and `test-alloc` passed.
+
+Current ROCm vs Vulkan Qwen4 production model pp4096 ub2048 (interleaved, CPU load ~8): ROCm 1450/1478 vs Vulkan 2004/2065 t/s (~0.71x). Residual-ADD fusion A/B (`hip_noadd` vs current library, same binary): noadd 1465.7/1510.5 vs current 1512.8/1520.3 t/s; direction positive but within noise, correctness already verified.
+
+Installed release `3cfd7a364f35-slim-20261222-155650`; 2B sandbox smoke passed; live Qwen4 loaded at 131K, shortlist engaged (`logits for 32768 of 248320 rows`), request OK, zero error/abort lines; restored prior resident Qwen3.5-4B model.
