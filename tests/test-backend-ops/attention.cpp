@@ -2136,6 +2136,13 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+    // prefill tiles cut in both dimensions, several streams sharing one mask
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 100, 4, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 3, 129, 17, 1, 1, GGML_TYPE_F32));
+    // the Qwen4 QSA prefill shape at 45K context: 11328 pools by 2048 tokens, four indexer heads
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, 2048, 1, 1, GGML_TYPE_F32));
+    // and at 127K context, the most of the advertised 131072 cap Qwen4 reaches: 32832 pools
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 32832, 2048, 1, 1, GGML_TYPE_F32));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2145,6 +2152,26 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
+    // Qwen4-35B-A3B QSA prefill at 32K and 96K context (kpool 4)
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 8448, 1024, 1, 1, GGML_TYPE_F32));
+    test_cases.emplace_back(new test_lightning_indexer(128, 4, 24832, 1024, 1, 1, GGML_TYPE_F32));
+    // Qwen4-35B-A3B QSA prefill at 45K context, where the indexer is 10% of a chunk: 11328 pools.
+    // The token sweep separates a cost that follows the tokens from one that follows the
+    // work-group count, which is what the shader's 52 KB of shared memory decides.
+    for (int64_t nb : {64, 256, 1024, 2048}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, nb, 1, 1, GGML_TYPE_F32));
+    }
+    // The same sweep at 32832 pools, the pool count Qwen4 reaches at 127K of its advertised cap.
+    // There was no case here, which is why the subgroup-versus-scalar choice was being settled on
+    // shapes the model does not run at depth.
+    for (int64_t nb : {64, 1024, 2048}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 32832, nb, 1, 1, GGML_TYPE_F32));
+    }
+    // head sweep at a prefill row: the subgroup path's shared memory does not grow with the head
+    // count, so this is where it should overtake the scalar path if it ever does
+    for (int64_t nh : {4, 8, 16, 32, 64}) {
+        test_cases.emplace_back(new test_lightning_indexer(128, nh, 4224, 512, 1, 1, GGML_TYPE_F32));
+    }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F8_E4M3));
 
@@ -2208,6 +2235,22 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 2304, 1, 1, GGML_TYPE_Q8_0));   // 32k decode
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8704, 18432, 8, 64, GGML_TYPE_Q8_0));  // 8k prefill
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33024, 18432, 8, 64, GGML_TYPE_Q8_0)); // 32k prefill
+    // The call the graph actually makes at 32K depth, which none of the cases above express: prompt_group_for
+    // gives n_group = 16/gqa = 2, so a 2048-token ubatch is 1024 lists of n_res = 4352 cells (kpool 4,
+    // 512 pools per token plus the 3-cell tail, padded to a 256 boundary), 2 queries each, 16 query heads
+    // over 2 K/V heads. Measured in the model at 18.22 ms per call, 8.0 TF.
+    // The q8_0/f16 pair is the bandwidth test: the rows path re-reads K/V per list, so 4.85 GB of traffic
+    // for a 37.9 MB working set. f16 is 1.88x the bytes, so a bandwidth-bound kernel must be ~1.88x
+    // slower and a compute-bound one must match. Perf only - the shorter q8_0 rows cases above already
+    // carry the CPU-reference check for this kernel.
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_F16));
+
+    // Dense control for the two rows cases directly above: same K/V heads, GQA, key count, query count,
+    // dtype and mask, with no row list. It is the ceiling the rows path would reach if the indirection
+    // cost nothing, so it decides whether "rows at 8.0 TF" is a kernel defect or the shape's ceiling.
+    // Perf only: the rows cases above already carry the CPU-reference check for this kernel.
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 4352, 2048, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 1, 2, 3}, true));
 
     // prefill over a quantized K/V cache in the cache layout, which flash attention converts to f16 first
     for (int64_t kv : {8192, 32768}) {

@@ -1703,7 +1703,7 @@ struct test_dsv4_hc : public test_case {
                 continue;
             }
 
-            GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16);
+            GGML_ASSERT(t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_BF16 || t->type == GGML_TYPE_F16);
             std::mt19937 rng(tensor_seed(t));
             std::uniform_real_distribution<float> dist(lo, hi);
             std::vector<float> data(ggml_nelements(t));
@@ -1714,6 +1714,10 @@ struct test_dsv4_hc : public test_case {
                 std::vector<ggml_bf16_t> data_bf16(data.size());
                 ggml_fp32_to_bf16_row(data.data(), data_bf16.data(), data.size());
                 ggml_backend_tensor_set(t, data_bf16.data(), 0, data_bf16.size()*sizeof(ggml_bf16_t));
+            } else if (t->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> data_f16(data.size());
+                ggml_fp32_to_fp16_row(data.data(), data_f16.data(), data.size());
+                ggml_backend_tensor_set(t, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
             } else {
                 ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
             }
@@ -1760,6 +1764,9 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    gated;
     const ggml_type type;
+    // the gated form accepts an f16 x against an f32 gate, which is what the
+    // Vulkan hc stream emits; the other forms require x and weights to match
+    const bool    x_f16;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1767,14 +1774,17 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(type, n_embd, n_hc, n_tokens, gated);
+        return VARS_TO_STR6(type, n_embd, n_hc, n_tokens, gated, x_f16);
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type) {}
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32, bool x_f16 = false)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type), x_f16(x_f16) {
+        GGML_ASSERT(!x_f16 || gated);
+        GGML_ASSERT(!x_f16 || type == GGML_TYPE_F32);
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * x = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, x_f16 ? GGML_TYPE_F16 : type, n_embd, n_hc, n_tokens);
         ggml_set_name(x, "x");
 
         if (gated) {
@@ -4000,6 +4010,11 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, 21, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, false, GGML_TYPE_BF16));
     test_cases.emplace_back(new test_dsv4_hc_pre(31, 4, 17, true,  GGML_TYPE_BF16));
+    // f16 x against an f32 gate: the shape the Vulkan hc stream emits, and the one whose
+    // cpu kernel and shader both need a dedicated read path
+    test_cases.emplace_back(new test_dsv4_hc_pre(31,   4, 17, true, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1,  true, GGML_TYPE_F32, true)); // decode
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 64, true, GGML_TYPE_F32, true)); // prefill
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));
@@ -4716,6 +4731,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     // a selection of the indexer of sparse attention, with more ties at the threshold than slots
     test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {1088, 2048, 1, 1}, 512, true));
+    // the same selection at depth: qwen4exp picks 512 of 11328 pools, the corner where the
+    // ratio says "tournament" and the absolute k says "radix"
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {11328, 2048, 1, 1}, 512, true));
 
     for (int i = 0; i < 20; ++i) {
         for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
@@ -5276,6 +5294,25 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // launch-overhead isolation: single L2_NORM launch vs batched siblings at the GDN
     // production shape (strided qkv views) -- perf-mode only, the eval list has its own
     // 2/4-wide coverage
+    // the ratio the QSA indexer selects at (k = 512), across the point where 8*k stops covering
+    // the row: 11328 is the row qwen4exp has at 45k tokens, where the ratio alone used to pick
+    // the slower of the two algorithms
+    for (auto cols : {4096, 8192, 8692, 11328, 16384}) {
+        for (auto nrows : {16, 2048}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, nrows, 1, 1}, 512));
+        }
+    }
+    // which of the two knobs decides: the ratio or the absolute width. Hold the ratio narrow
+    // (k = 512 of 5196 and 6144, both above 8*k) and widen k at a fixed row.
+    for (auto cols : {5196, 6144}) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 2048, 1, 1}, 512));
+    }
+    for (auto k : {128, 256, 1024}) {
+        for (auto cols : {8192, 16384}) {
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 16,   1, 1}, k));
+            test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {cols, 2048, 1, 1}, k));
+        }
+    }
     for (int n : { 128, 256 }) {
         test_cases.emplace_back(new test_l2_norm(GGML_TYPE_F32, { n, 16, 16, 1 }, 1e-12f, false, false));
     }

@@ -1995,6 +1995,57 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
                                                   256, 16, 16, {ne2, 1}, {1, 1}));
     }
 
+    for (int64_t m : {4096, 8192, 8200}) {
+        for (int64_t k : {256, 512}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+    // Prefill MoE as the large sparse models actually run it: many experts and nearly all of them
+    // touched, so each one gets only a few rows. The existing cases keep n_used at 4-8, which leaves
+    // the per-expert loop and the routed accumulate almost unexercised at prompt batch sizes.
+    for (const int64_t n : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 256, false, 768, n, 2048));
+    }
+    // Qwen4-35B-A3B MoE routing as it runs at prefill: 256 experts, top-8, ~64 rows per expert at 2048 tokens
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
+
+    // the row list of an MTP head (llama_set_logits_rows): the output head as one 1-row expert per
+    // vocabulary entry, the ids pick the candidate rows and the products are read as their logits
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 3}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 512, false, 1, n, 2048));
+        }
+    }
+
+    // Qwen4 decode verify pass (MTP n-max 2) at n=3: correctness oracle for the shapes the
+    // vec-vs-tiled decision is measured on in the perf set.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    // the remaining Qwen4 decode shapes: full-attn q, ssm_out/attn_output, hc_down, shexp down
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 3, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3,  512, {1, 1}, {1, 1}));
+    // and the same at n=1 (no-spec decode and MTP draft steps)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {1, 1}, {1, 1}));
+    // MoE routed projections at the verify-pass token count (3) and one token
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS,GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 1, 2048));
+    // bf16 PLE and lightning-indexer projections, the non-quant multi-column matvecs
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  2048, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   128, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
     // nr2 sweep to cover the cublasSgemmBatched pointer-array path (dps2 > 1)
     for (int64_t nr2 : {8, 16, 32}) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
@@ -2093,6 +2144,111 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // Qwen4 dense projections at prefill (n = 2048 tokens). The dq8 shape gate keys on m and k,
+    // so these four are the shapes that decide whether the fast path is taken: two take it, two do not.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 2048, {1, 1}, {1, 1})); // control: dq8 taken
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 4096, {1, 1}, {1, 1})); // ssm_out / attn_output
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   512, 2048, 2048, {1, 1}, {1, 1})); // shared expert / attn_k,v
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   128, 2048, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   256, 2048, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  1024, 2048, 2048, {1, 1}, {1, 1}));
+
+    // The f16 twin at the two shapes that carry most of q8_0's time. q8_0 pays a dequant per k-block,
+    // and a spec peak cannot say whether the remainder is that dequant or the shape itself (tiling,
+    // the 100 MB output write). The same-shape f16 rate is the ceiling that question needs. Perf only:
+    // this case exists to time a roof, and f16 matmul correctness is already covered in the eval set.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32,  2048, 2048, 4096, {1, 1}, {1, 1})); // ssm_out / attn_output
+
+    // Prefill MoE where all experts are touched: 256 experts over a prompt batch, so every expert gets
+    // only a few rows. The qwen3-30b-a3b block below tops out at 8 used experts of 128, which leaves the
+    // per-expert loop and the routed accumulate almost unexercised at prompt sizes.
+    for (int64_t bs : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 256, false, 768, bs, 2048));
+    }
+
+    // Qwen4-35B-A3B MoE routing as it actually runs at prefill: 256 experts, top-8, so 2048 tokens give
+    // ~64 rows per expert. All-touched cases above spread the rows evenly over every expert instead, which
+    // is a different balance of weight streaming to routing. [2048 -> 512] is gate/up, [512 -> 2048] is down.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
+
+    // Qwen4-35B-A3B GEMM shapes at the token counts the graph actually runs, dense so the
+    // ceiling is the MMA path itself rather than routing. qkv_gate [12288 x 2048], down
+    // [2048 x 4096], and the two per-expert projections at 64 tokens/expert.
+    for (int64_t n : {64, 512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 1024, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+    }
+    // Same shape and byte count as q8_0's half, across every 4-6 bit format we could quantize
+    // experts to: separates "K-quant super-block unpacking" from "4 bits streaming".
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_K,
+                             GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, 512, 2048, {1, 1}, {1, 1}));
+    }
+    // Same shape, rising output rows: isolates how much of the q4_K/q8_0 gap is the m dimension.
+    for (int64_t m : {2048, 4096, 8192}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, m, 512, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 512, 2048, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {512, 2048}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, n, 4096, {1, 1}, {1, 1}));
+    }
+
+    // Qwen4 decode verify pass (MTP n-max 2) at the shapes the model runs, plus cold-streaming
+    // variants. Every other case here re-reads one weights buffer, which stays in the 32 MB MALL
+    // and therefore measures a cached rate; a decode pass reads a different tensor in each of 40
+    // layers, so the cold variants use a batch of distinct matrices (bs) to force the bytes
+    // through DRAM. Measured 2026-12-21 on gfx1151 against a 236 GB/s roof: at n=1 these shapes
+    // stream at 225-237 GB/s.
+    //
+    // Careful with the bs>1 variants: a batch of matrices leaves ne12 != 1, which the vec GEMV
+    // path does not accept (it asserts ne11 == 1 || ne12 * ne13 == 1), so n>=2 goes to the tiled
+    // MUL_MAT instead -- the log names MUL_MAT_VEC at n=1 and MUL_MAT at n>=2. They therefore
+    // compare two different kernels, not one kernel at two widths, and their 88-103 GB/s says
+    // nothing about the multi-column GEMV. The model runs n=3 with ne12 = ne13 = 1, which does
+    // take the vec path: the in-model ledger has the same shape at 213 GB/s at n=3 against 222 at
+    // n=1 (q6_K m=8192 k=2048), so the multi-column GEMV is not a bandwidth defect.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {1, 1}, {1, 1})); // router
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {1, 1}, {1, 1})); // attn_qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 3, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 3,  512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  8192, 1,  256, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 1, 4096, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   260, 1, 8192, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,  2048, 1,  512, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_XS,GGML_TYPE_F32, 256, 8, false,  512, 3, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,  GGML_TYPE_F32, 256, 8, false, 2048, 3,  512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,  GGML_TYPE_F32, 256, 8, false, 2048, 1,  512));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  8192, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,  2048, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   128, 3, 2048, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32,   512, 3, 2048, {1, 1}, {1, 1}));
+    // cold: the same shapes at one column, and the width scan. The step these locate at n=1 -> n=2
+    // is the kernel switch (vec GEMV to tiled MUL_MAT) that a bs>1 batch forces, not a width effect.
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 1, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 2, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 3, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,   256, 8, 2048, {40, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 1, 2048, {8, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 3, 2048, {8, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 1, 2048, {64, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32,   512, 3, 2048, {64, 1}, {1, 1}));
+    // row-count scan at a constant stream: workgroups go 16x while the tiled path's rate at n=3
+    // stays ~90 GB/s, so that path is not short of parallel work
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 1, 2048, {4, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32,  GGML_TYPE_F32,  4096, 3, 2048, {4, 1}, {1, 1}));
     // gpt-oss-20b
     for (int bs : {1, 4, 8, 512}) {
         for (ggml_type type_a : {GGML_TYPE_MXFP4}) {
