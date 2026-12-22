@@ -3771,3 +3771,8 @@ The built-in `blk.40` MTP layer in the old UD-Q4_K_M file predates Unsloth's Dec
 - grafted updated 30 `blk.40` tensors into a copy of the main GGUF (only 593,886,208 MTP bytes changed; all target weights/header untouched): acceptance 0.666 -> 0.746, draft proposals 867 -> 811, tps 107.1 -> 114.1 (+6.5%; first old arm outlier excluded).
 
 Adopted the grafted file `/mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf` (hardlinked to `/mnt/ai_models/experiments/q4-hybrid-vC-mtp-updated/`), preset backup `/etc/halo-box/models.ini.before-q4-mtp-updated`. Live: Qwen4 loaded at 131K, shortlist engaged, first request acceptance 0.8125 (78/96), zero errors. Rollback: restore `models.ini.before-q4-mtp-updated` and restart.
+
+
+### Pending re-check: draft depth with the updated MTP head
+
+After the updated MTP graft, depth 3's old acceptance penalty may no longer outweigh the extra token per pass. A partial sweep on 2026-12-22 gave deterministic acceptance n1 .842, n2 .746, n3 .653, n4 .539, with one r0 n3 115.3 vs n2 112.2 t/s and r1 n3 96.95 vs n2 108.62 t/s; the r1 result ran while another session's GPU job held the device at 99%, so it is not a verdict. Re-run n2 vs n3 cleanly when the GPU and user traffic are idle; production remains `spec-draft-n-max = 2`.
