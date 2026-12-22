@@ -40,7 +40,7 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #endif
 layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
-#ifndef D16
+#if !defined(D16) && !defined(DATA_D_BF16)
 // f32 output: four adjacent rows of a column go out as one 128-bit store
 layout (binding = 2) writeonly buffer D4 {vec4 data_d4[];};
 #endif
@@ -170,7 +170,7 @@ const uint CM_ELEMS = (TM * TN) / WARP;
 #define ACC_BIAS_BITS 0x4B400000
 #define ACC_BIAS_F    12582912.0f
 
-#ifndef D16
+#if !defined(D16) && !defined(DATA_D_BF16)
 // RDNA3/3.5 wave32 accumulator: lane l holds column l % 16, rows (l / 16) + 2e. Two shuffles with the lane 16 away
 // give each lane four adjacent rows of its column: for element group e..e+3 the low half stores rows 2e..2e+3 and the
 // high half rows 2e+4..2e+7, so every lane writes one vec4 per four elements instead of four scattered dwords.
@@ -635,7 +635,7 @@ void main() {
     }
 #endif
 
-#ifndef D16
+#if !defined(D16) && !defined(DATA_D_BF16)
     if (PACK_F32 != 0) {
         if ((p.stride_d % 4) == 0 && (offsets % 4) == 0) {
             const bool lo_half = gl_SubgroupInvocationID < 16;

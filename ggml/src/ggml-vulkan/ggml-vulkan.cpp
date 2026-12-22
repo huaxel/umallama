@@ -3411,33 +3411,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 configs.push_back({wt, {bm, bn, 1}, bk, bn});
             }
         };
-        auto add_narrow_n_cm1_mmq_tile = [&](std::vector<vk_tile_config>& configs, ggml_type type, uint32_t bm, uint32_t bn) {
-            constexpr uint32_t bk = 32;
-            const uint32_t itm = device->coopmat_int_m;
-            const uint32_t itn = device->coopmat_int_n;
-            const uint32_t itk = device->coopmat_int_k;
-            const uint32_t wm = std::max(itm, 16u);
-            const uint32_t wn = std::min(bn, std::max(itn, 16u));
-            if (itm == 0 || itn == 0 || itk == 0 ||
-                bm % wm != 0 || bn % wn != 0 ||
-                wm % itm != 0 || wn % itn != 0 || bk % itk != 0) {
-                return;
-            }
-            const uint32_t subgroup_count = (bm / wm) * (bn / wn);
-            const uint32_t workgroup_size = subgroup_count * cm1_sg;
-            if (cm1_sg == 0 || cm1_sg > itm * itn || (itm * itn) % cm1_sg != 0 ||
-                workgroup_size > device->properties.limits.maxComputeWorkGroupInvocations ||
-                workgroup_size > device->properties.limits.maxComputeWorkGroupSize[0]) {
-                return;
-            }
-            const std::vector<uint32_t> wt = {
-                workgroup_size, bm, bn, bk, wm, wn, 2,
-                itm, itn, itk, cm1_sg, (uint32_t)device->architecture, cm1_magic_bias
-            };
-            if (ggml_vk_matmul_cm1_int_shmem_support(device, wt, false, type)) {
-                configs.push_back({wt, {bm, bn, 1}, bk, bn});
-            }
-        };
         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
         // spec constant WARP_SIZE_IDX+1), subgroup size pinned to the warptile WARP element, no aligned variant.
         auto cm1_create_mmq = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
@@ -8608,7 +8581,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const bool disable_split_k = split_m;
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
-    const bool can_quantize_y = ggml_vk_can_use_mmq(ctx->device, dst);
+    bool can_quantize_y = ggml_vk_can_use_mmq(ctx->device, dst);
     const ggml_tensor * weight_scale = ggml_get_src_scale(dst, 0);
     const ggml_tensor * input_scale = ggml_get_src_scale(dst, 1);
     const auto & limits = ctx->device->properties.limits;
@@ -8712,7 +8685,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) :
                          (can_align && ne10 == kpad && (!y_rowstride || (src1->nb[1] / sizeof(ggml_fp16_t)) % kalign == 0));
     const bool aligned_k_tail = can_align && !ctx->device->coopmat2 && ctx->device->coopmat_support &&
-                                f16_cm1 && mmp_type_a == GGML_TYPE_F16 && ne10 % matmul_fp16_vector_width == 0;
+                                mmp_type_a == GGML_TYPE_F16 && ne10 % matmul_fp16_vector_width == 0;
     const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
     // Keep using the smaller tile if a column of large tiles would leave SMs idle.
     const uint32_t fp8_small_tile_n_max =
@@ -8741,7 +8714,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
             // hc pre while never writing the mixed stream.
             const std::vector<vk_matmul_pipeline_pair> * hc_map =
-                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, true, hc_x_f16);
+                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, GGML_TYPE_F32, true, hc_x_f16);
             GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
             if (hc_map != nullptr) {
                 pipeline = select_pipeline(*hc_map);
@@ -10275,7 +10248,7 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         const bool hc_x_f16 = x->type == GGML_TYPE_F16;
         if (!ggml_vk_matmul_quantizes_y(ctx, mm->src[0], mm->src[1], mm) ||
             ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mm->src[0]->type, GGML_TYPE_Q8_1,
-                                                 ggml_prec_get_acc(mm), false, false, true, hc_x_f16) == nullptr) {
+                                                 ggml_prec_get_acc(mm), false, false, GGML_TYPE_F32, true, hc_x_f16) == nullptr) {
             continue;
         }
         return k;
@@ -20912,12 +20885,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             continue;
         }
         if (match_pattern(hc_post_sigmoid_gate_norm_cpy_pattern, first_unused)) {
-            add_pattern_alloc_deps(hc_post_sigmoid_gate_norm_cpy_pattern, first_unused + (int) hc_post_sigmoid_gate_norm_cpy_pattern.size() - 1);
+            add_pattern_alloc_deps((int) hc_post_sigmoid_gate_norm_cpy_pattern.size(), first_unused + (int) hc_post_sigmoid_gate_norm_cpy_pattern.size() - 1);
             keep_pattern(hc_post_sigmoid_gate_norm_cpy_pattern);
             continue;
         }
         if (match_pattern(hc_post_sigmoid_gate_norm_pattern, first_unused)) {
-            add_pattern_alloc_deps(hc_post_sigmoid_gate_norm_pattern, first_unused + (int) hc_post_sigmoid_gate_norm_pattern.size() - 1);
+            add_pattern_alloc_deps((int) hc_post_sigmoid_gate_norm_pattern.size(), first_unused + (int) hc_post_sigmoid_gate_norm_pattern.size() - 1);
             keep_pattern(hc_post_sigmoid_gate_norm_pattern);
             continue;
         }
