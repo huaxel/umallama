@@ -7927,15 +7927,16 @@ void ggml_vk_matmul(
                 };
                 init_pushconst_fastdiv(pc);
                 if (hc != nullptr) {
-                    // The dense int8 path leaves these seven trailing slots at zero; the hc epilogue
-                    // takes them for the mix, so the shared push-constant struct does not grow.
-                    pc.padded_N               = hc->n_embd;
-                    pc.k_units_per_tile       = hc->x_offset;
-                    pc.work_units_per_group   = hc->x_s1;
-                    pc.groups_with_extra_unit = hc->x_s2;
-                    pc.k_units_mp             = hc->d_offset;
-                    pc.blocks_m_mp            = hc->d_s1;
-                    memcpy(&pc.blocks_n_mp, &hc->scale, sizeof(float));
+                    // The HC_EPI push-constant layout starts right after broadcast3, while the host
+                    // struct has scale_per_expert/scale_ne0 before padded_N/...; map the seven HC
+                    // fields from the first slot of that trailing block.
+                    pc.scale_per_expert       = hc->n_embd;
+                    pc.scale_ne0              = hc->x_offset;
+                    pc.padded_N               = hc->x_s1;
+                    pc.k_units_per_tile       = hc->x_s2;
+                    pc.work_units_per_group   = hc->d_offset;
+                    pc.groups_with_extra_unit = hc->d_s1;
+                    memcpy(&pc.k_units_mp, &hc->scale, sizeof(float));
                 }
                 dispatch(b_chunk, d_chunk, hc != nullptr ? hc->x : d_chunk, pc, { m, n_chunk, groups_z });
                 base_work_group_z += groups_z;
