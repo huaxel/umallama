@@ -3848,3 +3848,11 @@ Verification: full Vulkan op suite `28004/28004` passed; Vulkan `qwen4exp` and `
 Current ROCm vs Vulkan Qwen4 production model pp4096 ub2048 (interleaved, CPU load ~8): ROCm 1450/1478 vs Vulkan 2004/2065 t/s (~0.71x). Residual-ADD fusion A/B (`hip_noadd` vs current library, same binary): noadd 1465.7/1510.5 vs current 1512.8/1520.3 t/s; direction positive but within noise, correctness already verified.
 
 Installed release `3cfd7a364f35-slim-20261222-155650`; 2B sandbox smoke passed; live Qwen4 loaded at 131K, shortlist engaged (`logits for 32768 of 248320 rows`), request OK, zero error/abort lines; restored prior resident Qwen3.5-4B model.
+
+
+## 2026-12-22 — single-thread CPU backend for fully offloaded graphs (from halo 6d5d75b3b)
+
+Ported halo-box `6d5d75b3b`: when every node assigned to `backend_cpu` is only `GET_ROWS`/views/reshapes, `process_ubatch` sets `cpu_light` and `graph_compute` gives the CPU backend one thread; `ggml-cpu.c` runs one-thread graphs on the calling thread without waking/polling workers. Escape hatch `LLAMA_CPU_LIGHT=0`.
+
+Interleaved A/B on Qwen4-MTP (`hybrid-vC-mtp.gguf`, `-p 4096 -n 128 -b/-ub 2048 -fa 1 -ctk/-ctv q8_0 -r 2`, CPU load 8-11, same binary):
+old (`LLAMA_CPU_LIGHT=0`) prefill 1955.0 / 1935.7 t/s, decode 64.4 / 66.2 t/s; new 1993.7 / 2005.1 t/s (+2.2-3.6%), decode 66.8 / 67.4 t/s (+1-4%). Full Vulkan arch suite passed; CPU arch suite passed.
