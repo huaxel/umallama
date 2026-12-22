@@ -3010,7 +3010,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
 // [TAG_CONVERT_SCRATCH]
 // the producer of src1: src1 itself or the source of a view/reshape of all of it
-static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
+const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) {
     if ((src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src != nullptr && src1->view_offs == 0) {
         return src1->view_src;
     }
@@ -3137,25 +3137,41 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
+    // shared MMVQ q8_1 inputs: the first matmul that reads a producer lazily quantizes its output into this scratch,
+    // the remaining readers reuse it in the same graph evaluation (e.g. QKV+gate projection + ssm_beta_alpha).
+    struct lazy_info {
+        int first = -1;
+        int last = -1;
+        bool ok = true;
+        int64_t ne0 = 0;
+        int64_t nrows = 0;
+        ggml_type type = GGML_TYPE_F32;
+    };
+    std::unordered_map<const ggml_tensor *, lazy_info> lazy;
+
+    // links left from an earlier split or optimization of the same graph
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        cgraph->nodes[i]->extra = nullptr;
+    }
+
+    std::unordered_map<const ggml_tensor *, int> node_pos;
+    node_pos.reserve(cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        node_pos[cgraph->nodes[i]] = i;
+    }
+
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
         ggml_tensor * mul  = cgraph->nodes[i + 1];
         if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
             continue;
         }
-        // a link left from an earlier split of the same graph
-        mul->extra = nullptr;
-
         // only checks that do not depend on the batch size, the norm kernel checks the rest
         const int64_t ne0 = mul->ne[0];
         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
         producers[mul] = { i, -1 };
-    }
-
-    if (producers.empty()) {
-        return;
     }
 
     for (int j = 0; j < cgraph->n_nodes; ++j) {
@@ -3168,7 +3184,8 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
             continue;
         }
-        auto it = producers.find(ggml_cuda_convert_producer(src1));
+        const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+        auto it = producers.find(producer);
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
             if (node->op == GGML_OP_MUL_MAT) {
@@ -3179,6 +3196,31 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
                     it->second.has_d4 = true;
                 } else {
                     it->second.mmq_unsupported = true;
+                }
+            }
+            continue;
+        }
+        if (it == producers.end() && enabled && producer->op != GGML_OP_NONE &&
+                (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+                src1->ne[0] % QK8_1 == 0 && ggml_nrows(src1) <= MMVQ_MAX_BATCH_SIZE &&
+                producer->type == src1->type && producer->data == src1->data &&
+                producer->ne[0] == src1->ne[0] && ggml_nelements(producer) == ggml_nelements(src1)) {
+            auto pnode = node_pos.find(producer);
+            if (pnode != node_pos.end()) {
+                const int64_t ne0 = src1->ne[0];
+                const int64_t nrows = ggml_nrows(src1);
+                auto [it_lazy, inserted] = lazy.emplace(producer, lazy_info{});
+                lazy_info & li = it_lazy->second;
+                if (inserted) {
+                    li.first = pnode->second;
+                    li.ne0 = ne0;
+                    li.nrows = nrows;
+                    li.type = src1->type;
+                } else if (li.ne0 != ne0 || li.nrows != nrows || li.type != src1->type) {
+                    li.ok = false;
+                }
+                if (li.ok) {
+                    li.last = std::max(li.last, ggml_cuda_convert_chain_end(cgraph, j));
                 }
             }
         }
@@ -3210,6 +3252,22 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         }
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_REQ, (int32_t) req);
+        const_cast<ggml_tensor *>(producer)->extra = scratch;
+        scratch->extra = const_cast<ggml_tensor *>(producer);
+    }
+
+    for (auto & [producer, info] : lazy) {
+        if (!info.ok || info.last < 0) {
+            continue;
+        }
+        const int64_t ne0_padded = GGML_PAD(info.ne0, MATRIX_ROW_PADDING);
+        const size_t nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * (ne0_padded/QK8_1) * sizeof(block_q8_1);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.first], cgraph->nodes[info.last]);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS,  0);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE,   0);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT, 0);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE01,   0);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_REQ, (int32_t) GGML_CUDA_CONVERT_LAYOUT_MMVQ);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }

@@ -2082,9 +2082,51 @@ static void mul_mat_vec_q_switch_type(
     }
 }
 
+// [TAG_CONVERT_SCRATCH] lazy writer for a shared MMVQ q8_1 scratch: the first reader quantizes, the rest reuse it
+static const void * mmvq_try_shared_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream) {
+    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1) ||
+            (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || src1->ne[0] % QK8_1 != 0) {
+        return nullptr;
+    }
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(producer);
+    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0] ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_REQ) != GGML_CUDA_CONVERT_LAYOUT_MMVQ) {
+        return nullptr;
+    }
+    const int64_t nrows = ggml_nrows(src1);
+    if (nrows > MMVQ_MAX_BATCH_SIZE) {
+        return nullptr;
+    }
+    const int64_t ne0_padded = GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING);
+    const size_t need = (size_t) nrows * (ne0_padded/QK8_1) * sizeof(block_q8_1);
+    if (need > ggml_nbytes(scratch)) {
+        return nullptr;
+    }
+    const int32_t written = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS);
+    if (written == nrows &&
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) == GGML_TYPE_Q8_1 &&
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT) == GGML_CUDA_CONVERT_LAYOUT_MMVQ) {
+        return scratch->data;
+    }
+    if (written != 0) {
+        return nullptr;
+    }
+    const size_t ts = ggml_type_size(src1->type);
+    quantize_row_q8_1_cuda(src1->data, src1->type, scratch->data, src1->ne[0],
+        src1->nb[1] / ts, src1->nb[2] / ts, src1->nb[3] / ts,
+        ne0_padded, src1->ne[1], src1->ne[2], src1->ne[3], stream);
+    ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1, GGML_CUDA_CONVERT_LAYOUT_MMVQ, src1->ne[1]);
+    return scratch->data;
+}
+
 // [TAG_CONVERT_SCRATCH] the q8_1 rows of src1 for MMVQ: the ones its producer wrote, else src1 quantized into src1_q8_1
 static const void * mmvq_get_src1_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_cuda_pool_alloc<char> & src1_q8_1, cudaStream_t stream) {
     if (const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1)) {
+        return src1_q8_1_d;
+    }
+    if (const void * src1_q8_1_d = mmvq_try_shared_q8_1(ctx, src1, stream)) {
         return src1_q8_1_d;
     }
     const size_t  ts_src1     = ggml_type_size(src1->type);

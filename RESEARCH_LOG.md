@@ -135,3 +135,37 @@ shortlist head 205 us, cycle busy median 26.3 ms (vs 27.0 ms pre-`kq_wide`), ver
 Query note: Q6_K `few_wmma` from n=4 was also tried and reverted (verify busy 23.41 -> 23.9 ms; slower).
 Verified after both changes: ROCm `MUL_MAT` Q5_K OK, `qwen4exp` (1.91e-07), `qwen35moe` (2.28e-07),
 full ROCm arch suite 175/175.
+
+## Shared MMVQ q8_1 scratch across matmul readers (2026-12-22)
+
+`ggml_cuda_convert_add_scratch` now also registers a lazy MMVQ q8_1 scratch for any producer whose
+output is read by multiple `MUL_MAT`/`MUL_MAT_ID` nodes in the same graph split (F32/BF16, contiguous,
+k multiple of 32, rows <= `MMVQ_MAX_BATCH_SIZE`, shape-compatible views unwrapped). The first reader
+quantizes the producer output into the graph-owned scratch and marks it via `convert_scratch_set`; the
+remaining readers reuse it; the scratch is invalidated at graph_compute end as before. Producer-written
+RMSNorm->MUL q8_1 conversion is unchanged.
+
+On the Qwen4 MTP verify graph (n=4, production preset) this removes duplicate quantize launches for
+shared activations such as `DSV4_HC_PRE -> attn_qkv_gate + ssm_beta_alpha + MoE gate_up` and the shared
+expert pair:
+
+- `quantize_q8_1` launches per verify pass: **492.4 -> 366.3** (-126)
+- quantize kernel busy: **0.899 -> 0.542 ms** per verify pass
+- Served Qwen4 MTP A/B (14 prompts, warmup discarded): ratios after warmup **1.007-1.017** (median
+  **+1.2%**), all generated-text hashes identical between arms. First two post-load requests were noisy
+  (page-in/startup); the steady prompts are consistent.
+- Verification: `test-llama-archs -b ROCm0` **175/175**; Qwen4 greedy outputs identical on 14 prompts.
+
+## Qwen4 ROCm prefill trace and Q6_K MMQ threshold experiment (2026-12-22)
+
+Prefill kernel trace (`llama-bench -p 2048 -b 2048 -ub 2048 -fa 1`, Qwen4 hybrid-vC-mtp) shows ~30% of
+kernel busy time in rocBLAS f16 GEMMs (`Cijk_Alik_Bljk_HB_MT128x128x32_MI16`) plus ~8% in f16 conversion
+kernels and q6_K weight dequantization: on RDNA3.5 `ggml_cuda_should_use_mmq` routes Q6_K batches >256 to
+`ggml_cuda_mul_mat_cublas` (dequant q6_K->f16 + rocBLAS), while Q5_K goes through `mul_mat_q` MMQ.
+GDN prefill is ~117 ms per 2048-token pass (still ~2x Vulkan even after `cols_per_warp=8`); HC pre+post
+~121 ms; norms ~54 ms; MoE weighted reduction ~34 ms.
+
+Tested changing the RDNA3.5 Q6_K threshold to use MMQ for all prefill batch sizes (`pp4096 -r 2`):
+Qwen4 1456 -> 1474 t/s (+1.2%) but Qwen3.6-vE 2060 -> 2030 t/s (-1.5%). Not a clear win; reverted and
+kept the upstream threshold. Next prefill lead is the Q6_K dense path (rocBLAS vs MMQ tile tuning) rather
+than simply flipping the threshold.
