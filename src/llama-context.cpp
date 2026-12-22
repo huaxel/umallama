@@ -1123,6 +1123,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    graph_alt_reset(true);
     gf_res_prev_active = nullptr;
 
     gf_res_reserve->set_max_nodes(max_nodes);
@@ -1419,6 +1420,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
+        graph_alt_reset(false);
         for (auto & res : gf_res_prev) {
             res->reset();
         }
@@ -2982,6 +2984,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         ggml_status status;
 
+        // MTP draft context: a small batch without outputs (the K/V-only catch-up over the verified rows) runs on a
+        // second scheduler (LLAMA_MTP_GRAPH_SLOT); the context's own scheduler is restored when this iteration ends.
+        struct graph_alt_restore {
+            llama_context * c;
+            ~graph_alt_restore() { c->graph_alt_select(false); }
+        } graph_alt_guard { this };
+        graph_alt_select(graph_alt_want(ubatch));
+
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
@@ -3557,7 +3567,52 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
+    if (galt.in) {
+        if (!galt.res) {
+            galt.res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+        }
+        return galt.res.get();
+    }
     return gf_res_prev[n_outputs > 0].get();
+}
+
+bool llama_context::graph_alt_want(const llama_ubatch & ubatch) {
+    if (galt.mode < 0) {
+        const char * e = getenv("LLAMA_MTP_GRAPH_SLOT");
+        galt.mode = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !(e && atoi(e) == 0) ? 1 : 0;
+        if (galt.mode == 1) {
+            LLAMA_LOG_INFO("%s: MTP graph slot on: batches of <= %u tokens without outputs keep their own scheduler and graph\n",
+                    __func__, galt.max_tokens);
+        }
+    }
+    return galt.mode == 1 && n_outputs == 0 && ubatch.n_tokens <= galt.max_tokens;
+}
+
+void llama_context::graph_alt_select(bool on) {
+    if (on == galt.in) {
+        return;
+    }
+    if (on && !galt.sched) {
+        galt.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                gf_res_reserve->get_max_nodes(), false, cparams.op_offload));
+        ggml_backend_sched_set_copy_callback(galt.sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(galt.sched.get(), sched_graph_realloc, this);
+        galt.active = nullptr;
+    }
+    std::swap(sched, galt.sched);
+    std::swap(gf_res_prev_active, galt.active);
+    galt.in = on;
+}
+
+void llama_context::graph_alt_reset(bool drop_sched) {
+    graph_alt_select(false);
+    if (galt.res) {
+        galt.res->reset();
+    }
+    galt.active = nullptr;
+    if (drop_sched) {
+        galt.sched.reset();
+    }
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3627,6 +3682,7 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    graph_alt_reset(false);
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -5035,6 +5091,7 @@ void llama_context::opt_epoch_iter(
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
+            graph_alt_reset(false);
             gf_res_prev_active = nullptr;
             res->reset();
 

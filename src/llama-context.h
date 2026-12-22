@@ -306,6 +306,22 @@ public:
 private:
     llm_graph_result * get_gf_res_prev();
 
+    // MTP draft context: keep the K/V-only catch-up graph on its own scheduler so it does not evict
+    // the one-token draft graph every round (LLAMA_MTP_GRAPH_SLOT=0 disables)
+    struct graph_alt_state {
+        int      mode = -1;                // -1 not read yet, 0 off, 1 on
+        bool     in   = false;             // the alt scheduler is the one currently in `sched`
+        uint32_t max_tokens = 64;          // larger batches (prompt catch-up) stay on the context's own scheduler
+        ggml_backend_sched_ptr sched;      // the scheduler that is not currently in `sched`
+        llm_graph_result_ptr   res;        // the alt slot's graph result
+        llm_graph_result *     active = nullptr; // the active result of the scheduler that is not in `sched`
+    };
+    graph_alt_state galt;
+
+    bool graph_alt_want(const llama_ubatch & ubatch);
+    void graph_alt_select(bool on);
+    void graph_alt_reset(bool drop_sched);
+
     llm_graph_params graph_params(
                         llm_graph_result * res,
                       const llama_ubatch & ubatch,
