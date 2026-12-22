@@ -3798,3 +3798,9 @@ Depth verification of the adopted `n-max 3` preset (updated MTP, production mode
 - 52,065 tokens: n2 100.3 t/s / n3 111.2 t/s, needles 3/3 both
 - 116,328 tokens: n3 1509 t/s prefill / 91.5 t/s decode, needles 3/3, zero errors
 All runs restored production Qwen4 afterward.
+
+Follow-up p-min check with updated MTP + n-max 3 (2 rotated rounds, 8 prompts x 128):
+- p-min 0.15: 120.74 / 119.41 t/s, acceptance 0.653 (670/1026)
+- p-min 0.00: 115.34 / 118.56 t/s, acceptance 0.653 (670/1026)
+- p-min 0.30: 114.98 / 112.10 t/s, acceptance 0.661 (667/1009)
+Keep `spec-draft-p-min = 0.15`; 0.30 is 5-6% slower and 0.00 gives no acceptance gain.
