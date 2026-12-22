@@ -71,3 +71,41 @@ on an argmax flip or NMSE > 1e-4, so it guards against a real verify-path bug, n
 Existing measurements, not re-run: `~/bench36/ub-sweep.log` (2026-12-21, Qwen4 vC, pp4096) b2048/ub2048
 2004.4, b4096/ub2048 1991.8, b4096/ub4096 1896.1 (-5%); `~/bench36/ubdepth.raw` (2026-12-20, two rotated
 rounds) ub 2048/3072/4096 level within +-1% at pp16384 and ub4096 1-4% slower at pp32768. ub 2048 stays.
+
+## RDNA3.5 decode matvec + fused MoE router/top-k (halo-box `d6bb84b43`, `8ca42550e`, `3003e0714`, `73ca6605c`) — 2026-12-22
+
+Ported two gfx1151 ROCm decode optimizations into the HIP backend:
+
+1. **`mul_mat_vec_q_kq_wide`** (`ggml/src/ggml-cuda/mmvq.cu`): RDNA3.5 single-column K-quant (`Q4_K`/`Q5_K`/`Q6_K`)
+   `MUL_MAT` and `MUL_MAT_ID` with in-kernel activation quantization into shared memory (`V=4` adjacent lanes per
+   thread, 16 warps/block = 64 rows/block, exact `warp_reduce_sum<32>` butterfly). Skips the separate
+   `quantize_q8_1` launch. Long rows (`K > 2048`, except dense `nrows <= 2048` up to `K <= 4096`) and
+   LM-head-sized matrices (`ne01 >= 65536`, where per-64-row-block re-quantization made Q5_K 1668 vs 1496 µs)
+   keep the existing path. Negative expert ids (`ids[channel_dst] < 0`) zero output rows and return early.
+2. **`topk_moe_router_cuda`** (`topk-moe.cu`, `fusion.cu`, `common-context.cuh`, `ggml-cuda.cu`): fuses the F32
+   router `MUL_MAT` (one token) + `topk_moe` selection into one launch via an arrival counter (`topk_counter`),
+   plus optional fused `RMS_NORM -> MUL` input. Uses `hipStreamIsCapturing` guard so the counter is allocated
+   before graph capture.
+
+Also prototyped and removed `mul_mat_vec_q_kq_group_wide` (0 hits on Qwen4/Qwen3.6 without halo's `graph_optimize`
+Q/K/V reorder) and `gdn_decode_fused_cuda` (0 hits: `umallama-slim` already uses in-kernel GDN prologue + state
+store fusion).
+
+### Verified on ROCm0 (gfx1151)
+- `test-backend-ops test -b ROCm0 -o MUL_MAT -p "type_a=(q4_K|q5_K|q6_K),type_b=f32"`: 344/344 passed
+- `test-backend-ops test -b ROCm0 -o MUL_MAT_ID -p "type_a=(q4_K|q5_K|q6_K),type_b=f32"`: 225/225 passed
+- `test-backend-ops test -b ROCm0 -o TOPK_MOE`: 694/694 passed
+- `test-llama-archs -b ROCm0`: **175/175 passed** (`qwen4exp` NMSE ~2.0e-7, `qwen35moe` ~2.2e-7)
+
+### Measured (`llama-bench -p 0 -n 128 -r 3 -fa 1 -ngl 99`, interleaved `libggml-hip.so` swap)
+- **Qwen4-35B-A3B-hybrid-vC-mtp.gguf**:
+  - `rocprofv3` (`tg64`, idle): dispatches/tok **1914 → 1511** (`quantize_q8_1` 453 → 90; `topk_moe_router_cuda`
+    40/40 layers), token wall median **20.97 → 19.07 ms** (min 20.81 → 18.84 ms).
+  - `llama-bench`: **50.78 ± 0.31 → 51.99 ± 1.53 t/s** (interleaved pair, earlier pair 49.75 → 52.23 t/s), ~+2.4–5%.
+- **Qwen3.6-vE.gguf**:
+  - `rocprofv3` (`tg16`): `quantize_q8_1` 0 calls (all K-quant matvecs in-kernel), `topk_moe_router_cuda`
+    40/40 layers.
+  - `llama-bench`: **57.88 / 56.35 → 59.87 / 58.48 t/s** (+3.4% / +3.8%).
+
+Caveat: some `llama-bench` rounds had ambient CPU load (`node-MainThread` ~1300%) inflating variance; cpu/profiler
+min-time and dispatch reductions are deterministic. Production remains on Vulkan release `4a0c35707`.
