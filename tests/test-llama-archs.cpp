@@ -193,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --mtp-rows               Check the vocabulary row list of the MTP draft head (CPU, or -b <device>)\n");
+    LOG("  --verify-invariance      Compare MTP-verify-shaped batched logits with one-token decode\n");
     LOG("  --kv-unified             Run with a unified KV cache and two sequences (K/V row lists, compact mask)\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2395,6 +2396,79 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// verify-batch invariance: an MTP verify pass decodes the next few tokens as one ubatch, and the target's
+// logits for those rows decide which drafts are accepted. If they differ from the logits one-token decode
+// gives at the same positions, greedy output under speculation is not the output without it. This reports
+// how far apart the two are (bit-identical rows, max abs diff, argmax agreement) and fails only if the
+// argmax differs or the NMSE is beyond numeric noise.
+//   test-llama-archs --verify-invariance [-a arch] [-b device] [-s seed]
+static int test_verify_invariance(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    const uint32_t n_prefix = 24;
+    const uint32_t n_verify = 4; // production verify width: n-max 3 drafts + 1
+    int n_fail = 0;
+    for (llm_arch arch : { LLM_ARCH_QWEN35MOE, LLM_ARCH_QWEN4EXP }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = target_backend != nullptr ? ggml_backend_dev_by_name(target_backend)
+                                                           : ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true);
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, { dev });
+        const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(n_prefix + n_verify, n_vocab, seed);
+
+        auto make_ctx = [&]() {
+            llama_context_params cp = llama_context_default_params();
+            cp.n_ctx = 0; cp.n_threads = 4; cp.n_threads_batch = 4; cp.n_ubatch = 64;
+            llama_context_ptr c(llama_init_from_model(model.get(), cp));
+            if (!c) { throw std::runtime_error("failed to create llama context"); }
+            return c;
+        };
+        auto row = [&](llama_context * c, int32_t i) {
+            const float * l = llama_get_logits_ith(c, i);
+            return std::vector<float>(l, l + n_vocab);
+        };
+
+        llama_context_ptr batched = make_ctx();
+        decode_range(batched.get(), tokens.data(), n_prefix, 0, 0, false);
+        decode_range(batched.get(), tokens.data() + n_prefix, n_verify, n_prefix, 0, true);
+        std::vector<std::vector<float>> rb;
+        for (uint32_t j = 0; j < n_verify; ++j) { rb.push_back(row(batched.get(), j)); }
+
+        llama_context_ptr single = make_ctx();
+        decode_range(single.get(), tokens.data(), n_prefix, 0, 0, false);
+        std::vector<std::vector<float>> rs;
+        for (uint32_t j = 0; j < n_verify; ++j) {
+            decode_range(single.get(), tokens.data() + n_prefix + j, 1, n_prefix + j, 0, true);
+            rs.push_back(row(single.get(), -1));
+        }
+
+        uint32_t n_identical = 0, n_argmax = 0;
+        float max_abs = 0.0f;
+        std::vector<float> fa, fb;
+        for (uint32_t j = 0; j < n_verify; ++j) {
+            bool same = true;
+            for (uint32_t v = 0; v < n_vocab; ++v) {
+                const float d = std::fabs(rb[j][v] - rs[j][v]);
+                max_abs = std::max(max_abs, d);
+                same = same && rb[j][v] == rs[j][v];
+            }
+            n_identical += same;
+            n_argmax += std::max_element(rb[j].begin(), rb[j].end()) - rb[j].begin() ==
+                        std::max_element(rs[j].begin(), rs[j].end()) - rs[j].begin();
+            fa.insert(fa.end(), rs[j].begin(), rs[j].end());
+            fb.insert(fb.end(), rb[j].begin(), rb[j].end());
+        }
+        const double err = nmse(fa, fb);
+        const bool ok = n_argmax == n_verify && err < 1e-4;
+        n_fail += !ok;
+        LOG("%-10s %-10s verify=%u identical=%u/%u argmax=%u/%u max_abs=%.3e nmse=%.3e %s\n",
+            llm_arch_name(arch), ggml_backend_dev_name(dev), n_verify, n_identical, n_verify, n_argmax, n_verify,
+            max_abs, err, ok ? "OK" : "FAIL");
+    }
+    return n_fail == 0 ? 0 : 1;
+}
+
 // the row list of the MTP draft head (llama_set_logits_rows): the head is computed for n_rows vocabulary ids
 // instead of the whole vocabulary, and the logits of those rows must be the logits the whole head gives for
 // the same ids. Nothing else covers the graph, which is why the gate that admits a head type has no test.
@@ -2656,6 +2730,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool mtp_rows = false;
+    bool verify_invariance = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2737,6 +2812,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--mtp-rows") == 0) {
             mtp_rows = true;
+        } else if (strcmp(argv[i], "--verify-invariance") == 0) {
+            verify_invariance = true;
         } else if (strcmp(argv[i], "--kv-unified") == 0) {
             g_kv_unified = true;
         } else {
@@ -2762,6 +2839,9 @@ int main(int argc, char ** argv) {
         }
         if (mtp_rows) {
             return test_mtp_rows(seed, stdev, target_backend);
+        }
+        if (verify_invariance) {
+            return test_verify_invariance(arch_filter, seed, stdev, target_backend);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

@@ -54,3 +54,14 @@ Same build, only `libggml-hip` swapped (pre-merge vs merged), `llama-bench -p 0 
 interleaved nogroup/group/nogroup/group on an idle box. Qwen4 vC-mtp: 47.94/49.75 -> 50.59/50.25 t/s (~+3%,
 group arms also tighter, sd 0.6 vs 2-4.6). Qwen3.6-vE: 61.85/63.84 -> 63.10/63.10 t/s (neutral). Kept.
 Merge fix: the new grouping check now passes the weight shape to our 5-argument `ggml_cuda_should_use_mmvq`.
+
+## Verify-batch invariance (Crucible's batch-row-invariance gate, halo-box `97a3ce0d5`) (2026-12-22)
+
+New `test-llama-archs --verify-invariance [-a arch] [-b dev]`: decode a 24-token prefix, then the next 4 tokens
+(production verify width, n-max 3 + 1) as one batch vs one token at a time, compare target logits.
+CPU: bit-identical 4/4 rows on qwen35moe and qwen4exp. Vulkan0 (4 seeds): 0/4 rows bit-identical, argmax 4/4,
+NMSE 1.2-2.0e-7, max abs 2e-4 (qwen35moe) / 4-6e-5 (qwen4exp). So under MTP the accepted tokens equal greedy
+one-token decode except on near-ties inside that noise; this explains the late greedy-text divergence seen when
+toggling speculation. Making them bit-identical means running verify rows through the n=1 kernels
+(`NUM_COLS=1` matvec, no q6_K MMVQ), which is what makes batched verify cheap; not adopted. The test fails only
+on an argmax flip or NMSE > 1e-4, so it guards against a real verify-path bug, not this noise.
