@@ -3773,9 +3773,16 @@ The built-in `blk.40` MTP layer in the old UD-Q4_K_M file predates Unsloth's Dec
 Adopted the grafted file `/mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf` (hardlinked to `/mnt/ai_models/experiments/q4-hybrid-vC-mtp-updated/`), preset backup `/etc/halo-box/models.ini.before-q4-mtp-updated`. Live: Qwen4 loaded at 131K, shortlist engaged, first request acceptance 0.8125 (78/96), zero errors. Rollback: restore `models.ini.before-q4-mtp-updated` and restart.
 
 
-### Pending re-check: draft depth with the updated MTP head
+### Resolved: draft depth with the updated MTP head (adopted n-max 3)
 
-After the updated MTP graft, depth 3's old acceptance penalty may no longer outweigh the extra token per pass. A partial sweep on 2026-12-22 gave deterministic acceptance n1 .842, n2 .746, n3 .653, n4 .539, with one r0 n3 115.3 vs n2 112.2 t/s and r1 n3 96.95 vs n2 108.62 t/s; the r1 result ran while another session's GPU job held the device at 99%, so it is not a verdict. Re-run n2 vs n3 cleanly when the GPU and user traffic are idle; production remains `spec-draft-n-max = 2`.
+After the updated MTP graft, n3 wins cleanly despite lower acceptance. Three rotated rounds on an idle GPU (GPU 0, CPU 0.6, no traffic), 8 prompts x 128 tokens, production preset:
+
+- n3: 121.25 / 120.71 / 115.72 t/s (acceptance 0.653, mean len 2.959)
+- n2: 114.11 / 108.95 / 111.96 t/s (acceptance 0.746, mean len 2.492)
+- ratios 1.0626 / 1.1079 / 1.0336 (median +6.3%); every round n3 ahead.
+- Unsloth's updated MTP card also says the gain comes from draft tokens 2 and 3 and benchmarks with 3 draft tokens.
+
+Adopted `spec-draft-n-max = 3` in `/etc/halo-box/models.ini` (backup `models.ini.before-q4-nmax3`), restarted router, verified live argv has `--spec-draft-n-max 3`, shortlist engaged, coherent reply, zero errors.
 
 
 ## 2026-12-22 — sync to llama.cpp 726e634cf
