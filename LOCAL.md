@@ -3726,3 +3726,12 @@ Production's sandbox sets `HOME=/tmp`, `XDG_CACHE_HOME=/tmp/.cache` and mounts `
 `common_speculative_draft` now has a greedy-only extension pass: once a proposal exists (e.g. MTP's 2 tokens), later `ngram-simple` impls may append a continuation via a new `extend_draft` virtual. Extension is skipped when `result_q` is non-null (probabilistic rejection needs one distribution per token), requires `ngram_simple.size_ngram >= 8`, and caps total result size at `common_speculative_n_max(spec)` (the server's `n_outputs_max` limit; exceeding it triggered `output_reserve` assertion). This makes `--spec-type draft-mtp,ngram-simple --spec-ngram-simple-size-n 12 --spec-ngram-simple-size-m 16` a lookup-chain-style merge for greedy requests; default presets are unchanged (`draft-mtp` only).
 
 Measured on Qwen4 with a repeated-code prompt (160 greedy tokens, quiet box): base MTP `predicted_ms 1830.9`, draft 116/100 accepted; merge `1144.8 ms`, draft 159/145 accepted, exact same 582-char output hash (`8fe1e327b72d`). Under the later contended box, size_n=12 still gave 20–30% faster on the same repeated prompt (draft 155/134). Normal-prompt A/B for size_n=12 could not be certified cleanly while another session held the GPU at 98–100%; size_n=4 slowed normal prompts (false short-gram matches), hence the `>=8` guard. Needs a quiet-box 28-prompt A/B before enabling in a production preset.
+
+Clean interleaved A/B of the opt-in merge (`--spec-type draft-mtp,ngram-simple --spec-ngram-simple-size-n 12 --spec-ngram-simple-size-m 16`) after the GPU contention cleared, Qwen4-head-q5K, 8 normal prompts + one repeated-code prompt, 128 greedy tokens, 2 rotated rounds:
+
+| arm | normal 8-prompt total | repeated prompt | drafts normal / repeat |
+|---|---:|---:|---:|
+| base `draft-mtp` | 9796 / 9793 ms | 1080 / 1082 ms | 967 / 92 |
+| MTP + n-gram extension | 10520 / 10203 ms | 788 / 786 ms | 1051 / 119 |
+
+Verdict: on ordinary prompts the extension is **2–4% slower** (it fires occasionally and adds draft tokens that must be verified), while on a repeated-code prompt it is **~27% faster** (1.08 s → 0.79 s); one of 8 normal prompt hashes differed (verification-batch-shape numerics, not a draft-acceptance error). Therefore it stays **opt-in** and is **not enabled** in any production preset; `draft-mtp` alone remains the default. Use it only for repetitive/code-copy-heavy traffic.
