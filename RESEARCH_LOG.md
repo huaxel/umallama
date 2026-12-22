@@ -184,3 +184,25 @@ by rocBLAS. Setting `ROCBLAS_USE_HIPBLASLT=1` dispatches those GEMMs to hipBLASL
 Not made a default in code; it is an environment switch (`ROCBLAS_USE_HIPBLASLT=1`) with a small Qwen3.6
 tradeoff on this ROCm 7.2.4 / hipBLASLt 1.2.2 stack. Strata ships gfx1151 tuning tables only for hipBLASLt
 1.4.0/1.4.1/1.5.0 (100400/100401/100500), not this 1.2.2 (100202), so no tuning table was applied.
+
+## ROCm: enabled the f16 HC stream on Qwen4 prefill (2026-12-22)
+
+`build_hc_mix` already had an f16 HC stream (norm output `xn` stored F16, padded row stride) but allowed it
+only on Vulkan; CUDA/ROCm kept F32 because `dsv4_hc_pre` assumed x and dst had the same type and
+`MUL_MAT` support rejected quantized weights with an F16 activation. Implemented the missing ROCm/CUDA
+pieces:
+
+- `dsv4_hc_pre_f32_v4` now accepts F16 or F32 `x` (F32 gate/weights/dst); scalar fallback instantiates
+  `T_x=half` too. `supports_op` accepts `DSV4_HC_PRE` with F16 x / F32 dst, and `MUL_MAT` with quantized A
+  and F16 B (goes straight to the existing cublas dequant-A + F16 GEMM path).
+- `qwen4exp.cpp` enables `hc_norm_f16` on ROCm/CUDA as well as Vulkan (`LLAMA_HC_NORM_F16=0` overrides).
+
+Measured on gfx1151, `Qwen4-hybrid-vC-mtp`, `llama-bench -p 4096 -b 4096 -ub 2048 -fa 1 -r 2`,
+four interleaved runs off/on/on/off under load ~3:
+- off: 1477.5 / 1485.9 t/s
+- on: 1539.7 / 1527.0 t/s -> **+3.5-4.2% Qwen4 prefill**
+
+Quality/correctness:
+- Qwen4 1-chunk PPL 1.6557 (off) vs 1.6556 (on), same spread.
+- `test-llama-archs -b ROCm0`: **175/175 passed** (qwen4exp NMSE 1.98e-07).
+- `test-backend-ops -b ROCm0 -o DSV4_HC_PRE -o DSV4_HC_POST`: passed.

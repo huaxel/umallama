@@ -106,9 +106,9 @@ static __global__ void dsv4_hc_comb_f32(
 }
 
 // affine: weights = w_scale_out*sigmoid(weights*w_scale_in + w_base) + w_bias_out, the fused MUL -> ADD -> SIGMOID -> SCALE chain
-template <bool gated, bool affine, typename T>
+template <bool gated, bool affine, typename T, typename T_x = T>
 static __global__ void dsv4_hc_pre(
-        const T * x,
+        const T_x * x,
         const T * weights,
         T * dst,
         int64_t n_embd,
@@ -215,11 +215,25 @@ static __global__ void dsv4_hc_post(
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
 }
 
-// F32 only: one float4 per thread over n_embd, one grid row per token. Drops the 64-bit modulo/division of the
-// scalar kernels, and dsv4_hc_post reads each residual stream once per (col4, token) instead of once per output.
-template <bool gated>
+template <typename T_x>
+static __device__ __forceinline__ float4 dsv4_hc_pre_load4(const T_x * p) {
+    if constexpr (std::is_same_v<T_x, half>) {
+        const half2 h0 = *reinterpret_cast<const half2 *>(p);
+        const half2 h1 = *reinterpret_cast<const half2 *>(p + 2);
+        const float2 f0 = __half22float2(h0);
+        const float2 f1 = __half22float2(h1);
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+        return *reinterpret_cast<const float4 *>(p);
+    }
+}
+
+// F32 dst, F32 or F16 x: one float4 per thread over n_embd, one grid row per token. Drops the 64-bit
+// modulo/division of the scalar kernels, and dsv4_hc_post reads each residual stream once per (col4, token)
+// instead of once per output.
+template <bool gated, typename T_x>
 static __global__ void dsv4_hc_pre_f32_v4(
-        const float * __restrict__ x,
+        const T_x * __restrict__ x,
         const float * __restrict__ weights,
         float * __restrict__       dst,
         int64_t n_embd,
@@ -242,7 +256,7 @@ static __global__ void dsv4_hc_pre_f32_v4(
 
     float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (int64_t ih = 0; ih < hc; ++ih) {
-        const float4 xv = *(const float4 *) (x + it*sx2 + ih*sx1 + col4);
+        const float4 xv = dsv4_hc_pre_load4(x + it*sx2 + ih*sx1 + col4);
         if constexpr (gated) {
             const float4 w = *(const float4 *) (weights + it*sw2 + ih*sw1 + col4);
             sum.x += xv.x * (1.0f / (1.0f + expf(-w.x)));
@@ -433,7 +447,8 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     const ggml_tensor * mul     = affine ? add->src[0] : nullptr;
     const ggml_tensor * weights = affine ? mul->src[0] : dst->src[1];
 
-    GGML_ASSERT(x->type == dst->type);
+    const bool x_f16 = x->type == GGML_TYPE_F16;
+    GGML_ASSERT(x->type == dst->type || (std::is_same_v<T, float> && x_f16));
     GGML_ASSERT(weights->type == dst->type);
 
     GGML_TENSOR_LOCALS(size_t, nbx, x,       nb);
@@ -452,25 +467,38 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
     if constexpr (std::is_same_v<T, float>) {
         // the v4 kernel has no affine variant: when the weights chain is fused into hc_pre, the raw weights have
         // to be transformed with scale_in, base, scale_out and bias_out, which only the scalar kernel below does
+        const bool x_ok = x_f16
+            ? (std::is_same_v<T, float> && nbx0 == sizeof(half) &&
+               ((uintptr_t) x->data % 4) == 0 && (nbx1 % 4) == 0 && (nbx2 % 4) == 0)
+            : (nbx0 == sizeof(float) && ((uintptr_t) x->data % 16) == 0 && (nbx1 % 16) == 0 && (nbx2 % 16) == 0);
         const bool aligned_v4 =
             !affine && n_embd % 4 == 0 && n_tokens <= 65535 &&
-            nbx0 == sizeof(float) && nbd0 == sizeof(float) &&
-            ((uintptr_t) x->data % 16) == 0 && ((uintptr_t) dst->data % 16) == 0 &&
-            (nbx1 % 16) == 0 && (nbx2 % 16) == 0 && (nbd1 % 16) == 0 &&
+            x_ok && nbd0 == sizeof(float) && ((uintptr_t) dst->data % 16) == 0 && (nbd1 % 16) == 0 &&
             (!gated || (nbw0 == sizeof(float) && ((uintptr_t) weights->data % 16) == 0 && (nbw1 % 16) == 0 && (nbw2 % 16) == 0));
 
         if (aligned_v4) {
             const dim3 block_dims(block_size, 1, 1);
             const dim3 grid_dims((n_embd / 4 + block_size - 1) / block_size, (unsigned int) n_tokens, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
-            auto kernel = gated ? dsv4_hc_pre_f32_v4<true> : dsv4_hc_pre_f32_v4<false>;
-            ggml_cuda_kernel_launch(kernel, launch_params,
-                    (const float *) x->data, (const float *) weights->data, (float *) dst->data,
-                    n_embd, hc,
-                    nbx1 / sizeof(float), nbx2 / sizeof(float),
-                    nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
-                    nbd1 / sizeof(float),
-                    scale);
+            if (x_f16) {
+                auto kernel = gated ? dsv4_hc_pre_f32_v4<true, half> : dsv4_hc_pre_f32_v4<false, half>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const half *) x->data, (const float *) weights->data, (float *) dst->data,
+                        n_embd, hc,
+                        nbx1 / sizeof(half), nbx2 / sizeof(half),
+                        nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+                        nbd1 / sizeof(float),
+                        scale);
+            } else {
+                auto kernel = gated ? dsv4_hc_pre_f32_v4<true, float> : dsv4_hc_pre_f32_v4<false, float>;
+                ggml_cuda_kernel_launch(kernel, launch_params,
+                        (const float *) x->data, (const float *) weights->data, (float *) dst->data,
+                        n_embd, hc,
+                        nbx1 / sizeof(float), nbx2 / sizeof(float),
+                        nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+                        nbd1 / sizeof(float),
+                        scale);
+            }
             return;
         }
     }
@@ -482,6 +510,21 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 
     GGML_ASSERT(!(gated && affine));
 
+    if constexpr (std::is_same_v<T, float>) {
+        if (x_f16) {
+            auto kernel = gated ? dsv4_hc_pre<true, false, float, half> : (affine ? dsv4_hc_pre<false, true, float, half> : dsv4_hc_pre<false, false, float, half>);
+            ggml_cuda_kernel_launch(kernel, launch_params,
+                    (const half *) x->data, (const float *) weights->data, (float *) dst->data,
+                    n_embd, hc, n_tokens,
+                    nbx0 / sizeof(half), nbx1 / sizeof(half), nbx2 / sizeof(half),
+                    nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+                    nbd0 / sizeof(float), nbd1 / sizeof(float),
+                    scale,
+                    affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
+                    affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
+            return;
+        }
+    }
     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const T *) x->data, (const T *) weights->data, (T *) dst->data,

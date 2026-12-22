@@ -425,10 +425,9 @@ llama_model_qwen4exp::graph::build_hc_mix(
         const char * e = getenv("LLAMA_HC_NORM_F16");
         return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
     }();
-    // The f16 hc stream is implemented by the Vulkan shaders only. The CUDA/ROCm hc_pre kernel selects its
-    // template on dst->type and reads x in that same type, so it would read f16 activations as f32 and
-    // silently produce garbage; the CPU kernel handles the f16 pairing but only via its explicit case.
-    // Fail closed: any device that is not Vulkan keeps the f32 stream.
+    // The f16 hc stream is implemented by the Vulkan shaders and the CUDA/ROCm mixed-input hc_pre kernel
+    // (F32 dst/gate with F16 x). The CPU kernel handles the f16 pairing via its explicit case; other devices
+    // keep the f32 stream.
     const bool hc_f16_device_ok = [&] {
         if (il < 0) {
             return false;
@@ -436,7 +435,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_backend_dev_t dev = model.dev_layer(il);
         ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
         const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
-        return rname != nullptr && strcmp(rname, "Vulkan") == 0;
+        return rname != nullptr && (strcmp(rname, "Vulkan") == 0 || strcmp(rname, "ROCm") == 0 || strcmp(rname, "CUDA") == 0);
     }();
     const bool hc_norm_f16 = hc_norm_f16_env < 0 ? hc_f16_device_ok : hc_norm_f16_env != 0;
     static const int64_t hc_xn_pad = [] {
