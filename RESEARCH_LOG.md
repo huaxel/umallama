@@ -11,6 +11,7 @@ Question: what can be borrowed from the other Strix Halo (`gfx1151`) engines to 
   - Model pp4096: Qwen3.6 stock `2140.8/2107.8 -> 2197.1/2192.8 t/s` (+2.6/+4.0%); Qwen4 stock average `+1.7%` (3 of 4 warm pairs ahead).
   - Correctness: `GATED_DELTA_NET` ROCm op tests `100/100`, `test-llama-archs -b ROCm0` `175/175`.
   - `cols_per_warp=16` compiled but was slower (3648 vs 2378 us on 2048/v2), reverted.
+- `12ae1bb8c` (ROCm MoE epilogue): fused the F32 residual `ADD` after the MoE weighted reduction into the reduction kernel, adapted from halo-box `1be388445`. Removes one ADD launch and its intermediate read+write per MoE layer; arithmetic is the same sum after the expert weighted sum. Verified: ROCm `qwen4exp` and `qwen35moe` arch tests pass (~2e-7 NMSE), residual ADD op cases pass, and the fusion engaged 151 times in the Qwen4 arch harness. Model-level speed not measured yet because live router traffic was active.
 - `84c0d944d` records this survey in `LOCAL.md`.
 
 ### halo-box/strix-llama.cpp
