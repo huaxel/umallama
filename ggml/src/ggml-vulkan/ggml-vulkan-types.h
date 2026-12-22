@@ -194,6 +194,47 @@ static constexpr vk::DeviceQueueCreateFlagBits eInternallySynchronizedKHR = vk::
 
 static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
+// mul_mat_vec_moe.comp
+struct vk_moe_vec_key {
+    ggml_type type;
+    uint32_t K;
+    uint32_t sum_slots; // > 0 for MOE_DOWN_SUM
+    int32_t glu;        // >= 0 for MOE_GATE_UP
+    bool bias;
+    uint32_t ksplit;    // subgroups that split K for the same rows (MOE_GATE_UP)
+
+    bool operator<(const vk_moe_vec_key & o) const {
+        return std::tie(type, K, sum_slots, glu, bias, ksplit) < std::tie(o.type, o.K, o.sum_slots, o.glu, o.bias, o.ksplit);
+    }
+};
+
+// The fused MoE kernels (mul_mat_vec_moe.comp), see ggml_vk_moe_pattern.
+enum vk_moe_fusion {
+    VK_MOE_NONE,
+    VK_MOE_GATE_UP,
+    VK_MOE_DOWN_SUM,
+};
+
+// The node sequences of the fused MoE kernels, as llama-graph builds them. The down projection and expert sum has a
+// variable number of nodes, see vk_moe_down_sum.
+static constexpr std::initializer_list<ggml_op> moe_gate_up_pattern      { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static constexpr std::initializer_list<ggml_op> dense_gate_up_pattern    { GGML_OP_MUL_MAT,    GGML_OP_MUL_MAT,    GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_edges {
+    { 2, 0, 0 }, // glu->src[0] == gate
+    { 2, 1, 1 }, // glu->src[1] == up
+};
+
+// with the experts' biases (gpt-oss)
+static constexpr std::initializer_list<ggml_op> moe_gate_up_bias_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_MUL_MAT_ID, GGML_OP_ADD_ID,
+                                                                           GGML_OP_GLU };
+static constexpr std::initializer_list<std::array<int, 3>> moe_gate_up_bias_edges {
+    { 1, 0, 0 }, // gate's add_id->src[0] == gate
+    { 3, 0, 2 }, // up's add_id->src[0]   == up
+    { 4, 0, 1 }, // glu->src[0]           == gate's add_id
+    { 4, 1, 3 }, // glu->src[1]           == up's add_id
+};
+
 #define VK_VENDOR_ID_AMD 0x1002
 
 #define VK_VENDOR_ID_APPLE 0x106b
@@ -214,14 +255,18 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 
 #define VK_CHECK(err, msg, dev)                                     \
     do {                                                            \
+        if ((dev)->device_lost) {                                   \
+            break;                                                  \
+        }                                                           \
         vk::Result err_;                                            \
         try {                                                       \
             err_ = (err);                                           \
         } catch (vk::DeviceLostError &) {                           \
-            ggml_vk_print_device_lost_info(dev);                    \
-            GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",            \
-                #err, __FILE__, __LINE__);                          \
-            throw;                                                  \
+            if (ggml_vk_set_device_lost(dev)) {                     \
+                GGML_LOG_ERROR("ggml_vulkan: %s at %s:%d\n",        \
+                    #err, __FILE__, __LINE__);                      \
+            }                                                       \
+            break;                                                  \
         }                                                           \
         if (err_ != vk::Result::eSuccess) {                         \
             GGML_LOG_ERROR("ggml_vulkan: %s error %s at %s:%d\n",   \
@@ -257,6 +302,8 @@ static bool is_pow2(uint32_t x) { return x > 1 && (x & (x-1)) == 0; }
 struct vk_pipeline_struct;
 
 typedef std::shared_ptr<struct vk_pipeline_struct> vk_pipeline;
+using vk_mat_vec_pipelines = std::array<vk_pipeline, 2>; // F32 and BF16 dst
+using vk_mat_vec_input_pipelines = std::array<vk_mat_vec_pipelines, 2>; // F32 and BF16 src1
 
 struct vk_pipeline_struct {
     std::string name;
@@ -302,12 +349,13 @@ struct vk_matmul_pipeline_key {
     bool mul_mat_id;
     bool f16acc;
     bool stream_k = false;
+    ggml_type type_d = GGML_TYPE_F32;
     bool hc_epi   = false;
     bool hc_x_f16 = false;
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, hc_epi, hc_x_f16)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.hc_epi, o.hc_x_f16);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d, hc_epi, hc_x_f16)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d, o.hc_epi, o.hc_x_f16);
     }
 };
 
@@ -896,6 +944,7 @@ struct vk_device_struct {
     bool dot2_f16 {};
     bool ocp_fp4 {};
     bool float8_native {};
+    bool bf16_native {};
 
     bool workgroup_memory_explicit_layout {};
     bool workgroup_memory_explicit_layout_16bit {};
@@ -904,6 +953,9 @@ struct vk_device_struct {
 
     bool device_fault {};
     PFN_vkGetDeviceFaultInfoEXT pfn_vkGetDeviceFaultInfoEXT {};
+
+    // sticky, the backend has to be recreated
+    std::atomic<bool> device_lost {false};
 
     bool serialize_submissions {};
 
@@ -941,9 +993,12 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_dq8[2];
     vk_pipeline pipeline_matmul_dq8_f32;
     vk_pipeline pipeline_matmul_dq8_hcmix[2]; // [f32 x / f16 x]
+    vk_pipeline pipeline_matmul_split_k_reduce_bf16;
+    vk_pipeline pipeline_matmul_stream_k_fixup_bf16;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_mul_mat_scale_f32_fp8;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    vk_pipeline pipeline_quantize_q8_1_bf16_x4; // bf16 activations input
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f32;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_f16;
     std::array<vk_pipeline, 2> pipeline_quantize_f8_e4m3_bf16;
@@ -952,12 +1007,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_dequant_f16_transpose_vt; // f16 V -> per-head V^T scratch for the multi-row FA kernel
     vk_pipeline pipeline_fa_kv_rows_copy;
-    vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_f16_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
-
-    vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_pipeline_cols];
-    vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_f16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
+    vk_mat_vec_input_pipelines pipeline_dequant_mul_mat_vec_id_f32_bf16[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_mat_vec_pipelines pipeline_dequant_mul_mat_vec_id_q8_1[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
@@ -1012,9 +1066,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_cpy_transpose_16, pipeline_cpy_transpose_32;
     vk_pipeline pipeline_cpy_transpose_f32_f16;
     vk_pipeline pipeline_cpy_transpose_02_16, pipeline_cpy_transpose_02_32;
-    // [src0 0=fp32,1=fp16][dst]
-    vk_pipeline pipeline_set_rows_i32[2][GGML_TYPE_COUNT];
-    vk_pipeline pipeline_set_rows_i64[2][GGML_TYPE_COUNT];
+    // [src0 0=fp32,1=fp16,2=bf16][dst]
+    vk_pipeline pipeline_set_rows_i32[3][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_set_rows_i64[3][GGML_TYPE_COUNT];
     vk_pipeline pipeline_norm_f32;
     vk_pipeline pipeline_group_norm_f32;
     // [src/dst 0=fp32,1=bf16][mul]
@@ -1142,6 +1196,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_conv_bias_silu_f32;
     vk_pipeline pipeline_ssm_conv_direct_silu_f32;
     vk_pipeline pipeline_ssm_conv_tail_f32;
+    std::map<vk_moe_vec_key, vk_pipeline> pipeline_moe_vec;
     vk_pipeline pipeline_opt_step_adamw_f32;
     vk_pipeline pipeline_opt_step_sgd_f32;
     std::map<vk_conv2d_pipeline_state, vk_pipeline> pipeline_conv2d_f32[CONV_SHAPE_COUNT];
@@ -1170,6 +1225,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_coopmat_layout_check[2];
     vk_pipeline pipeline_mmid_glu[3][2][2];   // MUL_MAT_ID_PAIR_SWIGLU (mul_mm_id_glu.comp): [q4_K, q5_K, iq4_xs][f32 output][f32 B]
     vk_pipeline pipeline_mmid_down[2][2];     // streaming MUL_MAT_ID(+MUL) down (mul_mm_id_down.comp): [q5_K, q6_K][f32 B]
+    vk_pipeline pipeline_count_experts_bf16;
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1193,6 +1249,7 @@ struct vk_device_struct {
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
+    bool avoid_8bit_vectors;
     bool disable_descriptor_reuse;
     std::atomic<uint64_t> buffer_destroy_count {};
     bool disable_stream_k;
@@ -1618,6 +1675,7 @@ struct ggml_backend_vk_context {
     int fused_concat_tail {-1};
     int fused_ssm_conv_direct {-1};
     std::array<const ggml_tensor *, 2> fused_extra_srcs {};
+    vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;
