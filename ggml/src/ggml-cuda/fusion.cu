@@ -2147,6 +2147,34 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
+                // F32 weighted reduction followed only by the residual ADD: fold the ADD into the reduction.
+                if (match.dst->type == GGML_TYPE_F32 && ggml_node_has_n_uses(cgraph, output_idx, 1)) {
+                    int nadd = output_idx + 1;
+                    while (nadd < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[nadd])) {
+                        nadd++;
+                    }
+                    ggml_tensor * add = nadd < cgraph->n_nodes ? cgraph->nodes[nadd] : nullptr;
+                    if (add && add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32 && ggml_is_contiguous(add) &&
+                            ggml_are_same_shape(add, match.dst)) {
+                        const ggml_tensor * o = add->src[0] == match.dst ? add->src[1] :
+                                                (add->src[1] == match.dst ? add->src[0] : nullptr);
+                        if (o && o != match.dst && o->type == GGML_TYPE_F32 && ggml_is_contiguous(o) &&
+                                ggml_are_same_shape(o, match.dst)) {
+                            int out_nodes[] = { nadd };
+                            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, nadd - i + 1, out_nodes, 1)) {
+                                const char * a0 = (const char *) add->data;
+                                const char * a1 = a0 + ggml_nbytes(add);
+                                const char * o0 = (const char *) o->data;
+                                const char * o1 = o0 + ggml_nbytes(o);
+                                if (o0 == a0 || o1 <= a0 || a1 <= o0) {
+                                    ggml_cuda_op_moe_weighted_reduction(
+                                        *cuda_ctx, match.experts, match.expert_scale, match.weights, add, o);
+                                    return nadd - i;
+                                }
+                            }
+                        }
+                    }
+                }
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 return match.node_count - 1;
