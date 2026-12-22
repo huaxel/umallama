@@ -206,3 +206,12 @@ Quality/correctness:
 - Qwen4 1-chunk PPL 1.6557 (off) vs 1.6556 (on), same spread.
 - `test-llama-archs -b ROCm0`: **175/175 passed** (qwen4exp NMSE 1.98e-07).
 - `test-backend-ops -b ROCm0 -o DSV4_HC_PRE -o DSV4_HC_POST`: passed.
+
+
+## Qwen4 ROCm Q5_K MMQ J-tile sweep (2026-12-22, negative)
+
+Fresh `rocprofv3` on one pp2048 Qwen4 chunk showed `mul_mat_q<Q5_K,128>` (attn_qkv_gate) and
+`mul_mat_q<Q5_K,64>` as 12% + 8% of GPU kernel time. Tested capping RDNA3.5 Q5_K dense J at
+112/96/80/64 vs default 128 at the exact production shape (`MUL_MAT type_a=q5_K m=12288 n=2048 k=2048`):
+J128 5049/5002 us, J96 5058/5039, J112 5262/5348, J80 5499/5462, J64 5980/5970. Default J128 stays;
+added the production-shape Q5_K case to `tests/test-backend-ops/gemm.cpp` as regression/perf cover.

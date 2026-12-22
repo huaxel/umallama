@@ -2154,6 +2154,7 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Qwen4 dense projections at prefill (n = 2048 tokens). The dq8 shape gate keys on m and k,
     // so these four are the shapes that decide whether the fast path is taken: two take it, two do not.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate (vC)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 2048, {1, 1}, {1, 1})); // control: dq8 taken
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 4096, {1, 1}, {1, 1})); // ssm_out / attn_output
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   512, 2048, 2048, {1, 1}, {1, 1})); // shared expert / attn_k,v
