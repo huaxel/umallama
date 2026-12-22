@@ -13,6 +13,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2775,6 +2776,36 @@ static const ggml_tensor * ggml_cuda_convert_producer(const ggml_tensor * src1) 
     return src1;
 }
 
+static ggml_cuda_convert_layout ggml_cuda_convert_mmq_layout(const ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+            return GGML_CUDA_CONVERT_LAYOUT_MMQ_D4;
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ1_S:
+            return GGML_CUDA_CONVERT_LAYOUT_MMQ_DS4;
+        default:
+            return GGML_CUDA_CONVERT_LAYOUT_NONE;
+    }
+}
+
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
         return nullptr;
@@ -2787,9 +2818,36 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
         return nullptr;
     }
 
-    // written in the current graph_compute call, for all rows of src1
+    // written in the current graph_compute call, for all rows of src1, in the MMVQ row-major layout
     if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
-            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT) != GGML_CUDA_CONVERT_LAYOUT_MMVQ) {
+        return nullptr;
+    }
+
+    return scratch->data;
+}
+
+const void * ggml_cuda_convert_lookup_mmq(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        const ggml_cuda_convert_layout layout, const size_t min_bytes) {
+    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1) ||
+            layout == GGML_CUDA_CONVERT_LAYOUT_NONE || layout == GGML_CUDA_CONVERT_LAYOUT_MMVQ) {
+        return nullptr;
+    }
+
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0] ||
+            src1->ne[2] != 1 || src1->ne[3] != 1) {
+        return nullptr;
+    }
+
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != GGML_TYPE_Q8_1 ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT) != layout ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE01) != src1->ne[1] ||
+            min_bytes > ggml_nbytes(scratch)) {
         return nullptr;
     }
 
@@ -2828,10 +2886,13 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         return env == nullptr || atoi(env) != 0;
     }();
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ or MMQ
     struct producer_info {
         int norm; // the RMS_NORM, the MUL is norm + 1
         int last; // the last node that may read the converted rows, -1 if none
+        bool has_d4  = false;
+        bool has_ds4 = false;
+        bool mmq_unsupported = false;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -2869,6 +2930,16 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         auto it = producers.find(ggml_cuda_convert_producer(src1));
         if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+            if (node->op == GGML_OP_MUL_MAT) {
+                const ggml_cuda_convert_layout layout = ggml_cuda_convert_mmq_layout(src0->type);
+                if (layout == GGML_CUDA_CONVERT_LAYOUT_MMQ_DS4) {
+                    it->second.has_ds4 = true;
+                } else if (layout == GGML_CUDA_CONVERT_LAYOUT_MMQ_D4) {
+                    it->second.has_d4 = true;
+                } else {
+                    it->second.mmq_unsupported = true;
+                }
+            }
         }
     }
 
@@ -2876,10 +2947,28 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        const int64_t nrows = producer->ne[1]*producer->ne[2]*producer->ne[3];
+        ggml_cuda_convert_layout req = GGML_CUDA_CONVERT_LAYOUT_MMVQ;
+        if (nrows > MMVQ_MAX_BATCH_SIZE && producer->ne[2] == 1 && producer->ne[3] == 1 &&
+                producer->ne[0] % QK8_1_MMQ == 0 &&
+                !info.mmq_unsupported && (info.has_d4 != info.has_ds4)) {
+            req = info.has_d4 ? GGML_CUDA_CONVERT_LAYOUT_MMQ_D4 : GGML_CUDA_CONVERT_LAYOUT_MMQ_DS4;
+        } else if (nrows > MMVQ_MAX_BATCH_SIZE) {
+            // no single MMQ layout covers every reader; leave the producer unconverted
+            continue;
+        }
+
+        size_t nbytes = 0;
+        if (req == GGML_CUDA_CONVERT_LAYOUT_MMVQ) {
+            // sized for the largest MMVQ batch, so the size does not depend on the batch size
+            nbytes = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+        } else {
+            // column-chunk-major blocks (row, k_block) = row + k_block*nrows, plus padding for J
+            nbytes = ((size_t) nrows * (ne0_padded/QK8_1_MMQ) + 256) * sizeof(block_q8_1_mmq);
+        }
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_REQ, (int32_t) req);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }

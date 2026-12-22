@@ -37,3 +37,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// [TAG_CONVERT_SCRATCH] the rows of src1 as block_q8_1_mmq in layout, or nullptr
+const void * ggml_cuda_convert_lookup_mmq(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1,
+        ggml_cuda_convert_layout layout, size_t min_bytes);

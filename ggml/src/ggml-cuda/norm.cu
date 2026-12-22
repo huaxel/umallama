@@ -5,6 +5,7 @@
 #include "common-math.cuh"
 #include "norm.cuh"
 #include "convert.cuh"
+#include "quantize-types.cuh"
 #include <cstdint>
 
 template <int block_size, bool do_multiply = false, bool do_add = false>
@@ -134,6 +135,9 @@ struct rms_norm_convert_dst {
     int64_t     stride_row     = 0;
     int64_t     stride_channel = 0;
     int64_t     stride_sample  = 0;
+    // MMQ layout only: block_q8_1_mmq blocks are indexed as k_block * stride_kblock + row
+    int64_t     stride_kblock  = 1;
+    mmq_q8_1_ds_layout mmq_layout = MMQ_Q8_1_DS_LAYOUT_D4;
 };
 
 // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
@@ -174,7 +178,8 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
     static_assert(!do_scale || !do_multiply, "fusing scale is not supported with multiplying");
-    static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1>, "only q8_1 conversion is supported");
+    static_assert(!do_convert || std::is_same_v<T_convert, block_q8_1> || std::is_same_v<T_convert, block_q8_1_mmq>,
+                  "only q8_1 conversion is supported");
     static_assert(!do_convert || (do_vec && block_size % 8 == 0), "q8_1 output needs the vec path, 8 lanes per block");
 
     extern __shared__ float s_sum[];
@@ -254,51 +259,102 @@ static __global__ void __launch_bounds__(block_size, 1) rms_norm_f32(const T *  
                 }
 
                 if constexpr (do_convert) {
-                    block_q8_1 * q8c = convert.data + sample*convert.stride_sample + channel*convert.stride_channel + row*convert.stride_row;
+                    if constexpr (std::is_same_v<T_convert, block_q8_1>) {
+                        block_q8_1 * q8c = convert.data + sample*convert.stride_sample + channel*convert.stride_channel + row*convert.stride_row;
 
-                    // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0, so a group agrees on i < ncols4
+                        // one q8_1 block = 8 float4 on 8 consecutive lanes; ncols4 % 8 == 0, so a group agrees on i < ncols4
 #pragma unroll
-                    for (int k = 0; k < vpt; k++) {
-                        const int  i     = tid + k*block_size;
-                        const bool valid = i < ncols4;
+                        for (int k = 0; k < vpt; k++) {
+                            const int  i     = tid + k*block_size;
+                            const bool valid = i < ncols4;
 
-                        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        if (valid) {
-                            // quantize the value after the cast to T
-                            v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
-                                            ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
-                        }
+                            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (valid) {
+                                // quantize the value after the cast to T
+                                v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
+                                                ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
+                            }
 
-                        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                        amax = warp_reduce_max<8>(amax);
+                            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                            amax = warp_reduce_max<8>(amax);
 
-                        const float d = amax / 127.0f;
-                        const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
-                        const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
-                        const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
-                        const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
+                            const float d = amax / 127.0f;
+                            const int8_t q0 = amax == 0.0f ? 0 : roundf(v.x / d);
+                            const int8_t q1 = amax == 0.0f ? 0 : roundf(v.y / d);
+                            const int8_t q2 = amax == 0.0f ? 0 : roundf(v.z / d);
+                            const int8_t q3 = amax == 0.0f ? 0 : roundf(v.w / d);
 
-                        const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+                            const int sum = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
 
-                        if (valid) {
-                            block_q8_1 * b = q8c + i/8;
-                            char4 qv;
-                            qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
-                            ((char4 *) b->qs)[i % 8] = qv;
-                            if (i % 8 == 0) {
-                                b->ds = make_half2(d, d * sum);
+                            if (valid) {
+                                block_q8_1 * b = q8c + i/8;
+                                char4 qv;
+                                qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                                ((char4 *) b->qs)[i % 8] = qv;
+                                if (i % 8 == 0) {
+                                    b->ds = make_half2(d, d * sum);
+                                }
                             }
                         }
-                    }
 
-                    // zero padding blocks, as quantize_q8_1 writes them
-                    for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
-                        block_q8_1 * b = q8c + ib;
+                        // zero padding blocks, as quantize_q8_1 writes them
+                        for (int ib = ncols/QK8_1 + tid; ib < GGML_PAD(ncols, MATRIX_ROW_PADDING)/QK8_1; ib += block_size) {
+                            block_q8_1 * b = q8c + ib;
 #pragma unroll
-                        for (int j = 0; j < QK8_1/4; ++j) {
-                            ((int *) b->qs)[j] = 0;
+                            for (int j = 0; j < QK8_1/4; ++j) {
+                                ((int *) b->qs)[j] = 0;
+                            }
+                            b->ds = make_half2(0.0f, 0.0f);
                         }
-                        b->ds = make_half2(0.0f, 0.0f);
+                    } else {
+                        // block_q8_1_mmq, column-chunk-major: block (row, k_block) at k_block*stride_kblock + row.
+                        // The graph optimizer only enables this for 2-D producers (ne2 == ne3 == 1)
+                        // and columns that are a multiple of QK8_1_MMQ (128).
+#pragma unroll
+                        for (int k = 0; k < vpt; k++) {
+                            const int  i     = tid + k*block_size;
+                            const bool valid = i < ncols4;
+
+                            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            if (valid) {
+                                v = make_float4(ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].x)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].y)),
+                                                ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].z)), ggml_cuda_cast<float>(ggml_cuda_cast<T>(xs[k].w)));
+                            }
+                            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+                            amax = warp_reduce_max<8>(amax);
+
+                            const float d_inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+                            const float d = amax == 0.0f ? 0.0f : 1.0f / d_inv;
+                            const int8_t q0 = roundf(v.x * d_inv);
+                            const int8_t q1 = roundf(v.y * d_inv);
+                            const int8_t q2 = roundf(v.z * d_inv);
+                            const int8_t q3 = roundf(v.w * d_inv);
+                            const int sum_q = warp_reduce_sum<8>((int) q0 + q1 + q2 + q3);
+                            if (valid) {
+                                const int block = i / (QK8_1_MMQ / 4);
+                                const int lane4 = i % (QK8_1_MMQ / 4);
+                                block_q8_1_mmq * b = convert.data + row + (int64_t) block*convert.stride_kblock;
+                                char4 qv;
+                                qv.x = q0; qv.y = q1; qv.z = q2; qv.w = q3;
+                                ((char4 *) b->qs)[lane4] = qv;
+                                if (lane4 % 8 == 0) {
+                                    const int idx = lane4 / 8;
+                                    if (convert.mmq_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
+                                        b->ds4[idx] = make_half2(d, d * sum_q);
+                                    } else {
+                                        b->d4[idx] = d;
+                                    }
+                                }
+                            }
+                        }
+                        const int padded_blocks = GGML_PAD(ncols, MATRIX_ROW_PADDING) / QK8_1_MMQ;
+                        for (int ib = ncols/QK8_1_MMQ + tid; ib < padded_blocks; ib += block_size) {
+                            block_q8_1_mmq * b = convert.data + row + (int64_t) ib*convert.stride_kblock;
+#pragma unroll
+                            for (int j = 0; j < (int) (sizeof(block_q8_1_mmq)/sizeof(int)); ++j) {
+                                ((int *) b)[j] = 0;
+                            }
+                        }
                     }
                 }
             } else {
@@ -664,7 +720,7 @@ static void rms_norm_f32_cuda(
 }
 
 // with convert.data set: launches only if the q8_1 rows can be written too, returns whether it launched
-template <typename T>
+template <typename T, typename T_convert = block_q8_1>
 static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const ggml_tensor * mul_t,
                                   const ggml_tensor * add_t,
@@ -692,7 +748,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
                                   const uint32_t add_nsamples,
                                   const float    eps,
                                   cudaStream_t   stream,
-                                  const rms_norm_convert_dst<block_q8_1> & convert = {}) {
+                                  const rms_norm_convert_dst<T_convert> & convert = {}) {
     const dim3 blocks_num(nrows, MIN(nchannels, UINT16_MAX), MIN(nsamples, UINT16_MAX));
     if (mul_t == nullptr) {
         GGML_ASSERT(convert.data == nullptr);
@@ -707,7 +763,7 @@ static bool rms_norm_mul_f32_cuda(const ggml_tensor * x_t,
 
     if (convert.data != nullptr) {
         GGML_ASSERT(add_t == nullptr);
-        return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, block_q8_1>(
+        return rms_norm_f32_dispatch</*do_multiply*/true, /*do_add*/false, /*do_scale*/false, float, T_convert>(
             blocks_num, x_t, dst, ncols, nchannels, nsamples, stride_row, stride_channel, stride_sample, eps,
             mul_t, mul_stride_row, mul_stride_channel, mul_stride_sample,
             mul_ncols_packed, mul_nrows_packed, mul_nchannels_packed, mul_nsamples_packed,
@@ -1000,29 +1056,58 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     ggml_tensor * scratch = ggml_cuda_convert_scratch(mul_tensor);
     if (scratch != nullptr && ctx.curr_stream_no == 0) {
         const int64_t nrows = ne01*ne02*ne03;
+        const int req = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_REQ);
 
-        rms_norm_convert_dst<block_q8_1> convert;
-        convert.data           = (block_q8_1 *) scratch->data;
-        convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
-        convert.stride_channel = convert.stride_row*ne01;
-        convert.stride_sample  = convert.stride_channel*ne02;
+        if ((req == GGML_CUDA_CONVERT_LAYOUT_MMQ_DS4 || req == GGML_CUDA_CONVERT_LAYOUT_MMQ_D4) &&
+                ne02 == 1 && ne03 == 1 && ne00 % QK8_1_MMQ == 0) {
+            rms_norm_convert_dst<block_q8_1_mmq> convert;
+            convert.data          = (block_q8_1_mmq *) scratch->data;
+            convert.stride_kblock = nrows;
+            convert.mmq_layout    = req == GGML_CUDA_CONVERT_LAYOUT_MMQ_DS4
+                ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 
-        if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
-                ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
-            bool written = false;
-            rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
-                written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
-                                      ne00, ne01, ne02, ne03,
-                                      /*s00*/ s01, s02, s03,
-                                      /*mul_s00*/ mul_s01, mul_s02, mul_s03,
-                                      mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
-                                      /*add_s00*/ 0, 0, 0,
-                                      0, 0, 0, 0,
-                                      eps, stream, convert);
-            });
-            if (written) {
-                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
-                return;
+            if ((size_t) nrows * (GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1_MMQ) * sizeof(block_q8_1_mmq) <= ggml_nbytes(scratch) &&
+                    ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+                bool written = false;
+                rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+                    written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
+                                          ne00, ne01, ne02, ne03,
+                                          /*s00*/ s01, s02, s03,
+                                          /*mul_s00*/ mul_s01, mul_s02, mul_s03,
+                                          mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
+                                          /*add_s00*/ 0, 0, 0,
+                                          0, 0, 0, 0,
+                                          eps, stream, convert);
+                });
+                if (written) {
+                    ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1, (ggml_cuda_convert_layout) req, ne01);
+                    return;
+                }
+            }
+        } else {
+            rms_norm_convert_dst<block_q8_1> convert;
+            convert.data           = (block_q8_1 *) scratch->data;
+            convert.stride_row     = GGML_PAD(ne00, MATRIX_ROW_PADDING)/QK8_1;
+            convert.stride_channel = convert.stride_row*ne01;
+            convert.stride_sample  = convert.stride_channel*ne02;
+
+            if (nrows*convert.stride_row*(int64_t) sizeof(block_q8_1) <= (int64_t) ggml_nbytes(scratch) &&
+                    ggml_is_contiguous(mul_tensor) && ggml_are_same_shape(mul_tensor, rms_norm_src)) {
+                bool written = false;
+                rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
+                    written = rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
+                                          ne00, ne01, ne02, ne03,
+                                          /*s00*/ s01, s02, s03,
+                                          /*mul_s00*/ mul_s01, mul_s02, mul_s03,
+                                          mul_ncols, mul_nrows, mul_nchannels, mul_nsamples,
+                                          /*add_s00*/ 0, 0, 0,
+                                          0, 0, 0, 0,
+                                          eps, stream, convert);
+                });
+                if (written) {
+                    ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1, GGML_CUDA_CONVERT_LAYOUT_MMVQ, ne01);
+                    return;
+                }
             }
         }
     }

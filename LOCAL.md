@@ -3735,3 +3735,16 @@ Clean interleaved A/B of the opt-in merge (`--spec-type draft-mtp,ngram-simple -
 | MTP + n-gram extension | 10520 / 10203 ms | 788 / 786 ms | 1051 / 119 |
 
 Verdict: on ordinary prompts the extension is **2–4% slower** (it fires occasionally and adds draft tokens that must be verified), while on a repeated-code prompt it is **~27% faster** (1.08 s → 0.79 s); one of 8 normal prompt hashes differed (verification-batch-shape numerics, not a draft-acceptance error). Therefore it stays **opt-in** and is **not enabled** in any production preset; `draft-mtp` alone remains the default. Use it only for repetitive/code-copy-heavy traffic.
+
+## 2026-12-22 — ROCm prefill: RMS_NORM -> MUL emits MMQ q8_1 layout directly (TODO-54d8567f)
+
+`[TAG_CONVERT_SCRATCH]` originally wrote only the row-major `block_q8_1` scratch for MMVQ. It now also supports the MMQ prefill layout (`block_q8_1_mmq`, column-chunk-major, both DS4 and D4):
+
+- `ggml_cuda_convert_add_scratch` scans linked `MUL_MAT` readers. For a 2-D producer (`ne2 == ne3 == 1`, `ne0 % 128 == 0`, `rows > MMVQ_MAX_BATCH_SIZE`) whose dense readers all need the same supported layout (D4 for q8_0/q6_K/q3_K/iq4/...; DS4 for q4_K/q5_K/q4_0/...), it requests `MMQ_DS4` or `MMQ_D4`; mixed layouts, unsupported Q2_K/D2S6, or MMQ_INELIGIBLE cases skip the conversion. Decode (`rows <= 8`) keeps the existing MMVQ row-major scratch.
+- `rms_norm_f32` writes `block_q8_1_mmq` blocks at `k_block * nrows + row`, matching `quantize_mmq_q8_1`, with zeros in padding blocks. Rounding matches `quantize_mmq_q8_1` (`d_inv = 127/amax`, `d = 1/d_inv`, `sum = d * sum_q`).
+- `mul_mat_q` looks up the converted scratch for non-ID MMQ (`ggml_cuda_convert_lookup_mmq`) and skips `quantize_mmq_q8_1_cuda` when present; otherwise it falls back to the normal quantization. MUL_MAT_ID/MOE unpacked paths keep their existing quantization.
+
+Verified on ROCm0:
+- Qwen4-exp full architecture suite: **456/456 passed** (`test-llama-archs`, including qwen4exp/qwen35moe); Qwen4/Qwen3.6 arch tests passed.
+- Perplexity parity with conversion off vs on: MiniCPM5-1B-Q4_K_M `1.0079` vs `1.0079` (DS4 path exercised, `lookup_mmq` hit at rows=512); Qwen3.5-2B-Q6_K `1.0347` vs `1.0347` (D4 path).
+- Qwen4 prefill A/B on ROCm0 (`llama-bench -p 4096 -b/-ub 2048 -fa 1 -r 2`): off `1478.3 / 1473.7 t/s`, on `1491.3 / 1509.6 t/s` (about +1.3–2.4%; first on arm sd 16, second sd 0.1). Small but positive; the dedicated quantize pass is removed for eligible RMSNorm outputs.
