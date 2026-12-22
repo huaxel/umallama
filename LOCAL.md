@@ -3748,3 +3748,7 @@ Verified on ROCm0:
 - Qwen4-exp full architecture suite: **456/456 passed** (`test-llama-archs`, including qwen4exp/qwen35moe); Qwen4/Qwen3.6 arch tests passed.
 - Perplexity parity with conversion off vs on: MiniCPM5-1B-Q4_K_M `1.0079` vs `1.0079` (DS4 path exercised, `lookup_mmq` hit at rows=512); Qwen3.5-2B-Q6_K `1.0347` vs `1.0347` (D4 path).
 - Qwen4 prefill A/B on ROCm0 (`llama-bench -p 4096 -b/-ub 2048 -fa 1 -r 2`): off `1478.3 / 1473.7 t/s`, on `1491.3 / 1509.6 t/s` (about +1.3–2.4%; first on arm sd 16, second sd 0.1). Small but positive; the dedicated quantize pass is removed for eligible RMSNorm outputs.
+
+## 2026-12-22 — synced to upstream llama.cpp 06a0bf671
+
+Merged the remaining 7 upstream commits after 7ccfbb8c0 (OpenCL pointer/view fixes, Metal build cleanup, upstream CUDA conv-state tiling, Intel Xe FA prefill, docs). Conflict in `ggml/src/ggml-cuda/fusion.cu` / `ssm-conv.cu`: upstream's token-tiled conv-state fusion is the same idea as our `a46d8021f`; kept our adaptive chunk implementation and matcher (upstream comment only). Verified on Vulkan: full op suite **27,988/27,988**, qwen4exp and qwen35moe arch tests pass; ROCm rebuilt (fusion.cu/ssm-conv.cu compile) and qwen4exp `2.29e-07`. Merge commit `673101a36`.
