@@ -321,6 +321,10 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+
+    // the context checkpoint the current task was resumed from
+    std::shared_ptr<const common_prompt_checkpoint> ckpt_resumed;
+
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -471,6 +475,8 @@ struct server_slot {
         SLT_DBG(*this, "%s", "\n");
 
         spec_is_replay = false;
+
+        ckpt_resumed.reset();
 
         last_nl_pos    = 0;
         generated      = {};
@@ -2983,6 +2989,15 @@ private:
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
+        // the task continues right at the checkpoint it was resumed from: the state is still the same, do not save it again
+        //   except for one from a slot file (it can lack the draft state)
+        const auto & resumed = slot.ckpt_resumed;
+        if (resumed && resumed->id_task != -1 && resumed->n_tokens == slot.prompt.n_tokens() - n_tokens_cur &&
+                std::find(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), resumed) != slot.prompt.checkpoints.end()) {
+            SLT_TRC(slot, "keeping the restored context checkpoint at n_tokens = %" PRId64 "\n", resumed->n_tokens);
+            return;
+        }
+
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
         // before the last min-step tokens, only the newest checkpoint of every min-step span is kept
         {
@@ -2994,6 +3009,7 @@ private:
                 const auto & cur = **it;
 
                 const bool keep =
+                    *it == resumed ||
                     cur.id_task == id_task ||
                     it == slot.prompt.checkpoints.begin() ||
                     cur.n_tokens + params_base.checkpoint_min_step >= n_tokens_new ||
@@ -3012,20 +3028,25 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // make room for the new checkpoint, if needed; never evict the checkpoint this task was resumed from
+            auto it_evict = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                    [&](const auto & ckpt) { return ckpt != resumed; });
+            if (it_evict == slot.prompt.checkpoints.end()) {
+                break;
+            }
+            const auto & cur = **it_evict;
 
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(it_evict);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
         {
             const int64_t n_tokens_new = slot.prompt.n_tokens() - n_tokens_cur;
             for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
-                if ((*it)->n_tokens == n_tokens_new) {
+                if (*it != resumed && (*it)->n_tokens == n_tokens_new) {
                     SLT_TRC(slot, "superseding context checkpoint at n_tokens = %" PRId64 "\n", (*it)->n_tokens);
                     it = slot.prompt.checkpoints.erase(it);
                 } else {
@@ -4601,6 +4622,8 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+
+                                        slot.ckpt_resumed = reuse.ckpt;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
