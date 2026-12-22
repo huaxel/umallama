@@ -1726,6 +1726,13 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (min_ncols == 0 || ncols < min_ncols || ncols > max_ncols) {
         return false;
     }
+    // gfx1151 Q5_K K=2048 at n=3..4 (MTP verify widths): MMVQ reads each row once for all columns and beats the
+    // few-row WMMA tiles. Measured in-model: Qwen4 attn_qkv_gate 86.7 -> 80.7 us, head 1589 -> 1542 us
+    // (-0.22 ms/verify pass); Qwen3.6 60 Q5_K calls 3.00 -> 2.70 ms (-0.39 ms/verify pass).
+    if (GGML_CUDA_CC_IS_RDNA3_5(cc) && !ids && src0->type == GGML_TYPE_Q5_K &&
+            src0->ne[0] == 2048 && ncols <= 4) {
+        return false;
+    }
     // MUL_MAT: the src1 quantizer launches ne12*ne13 CUDA blocks in z, the limit is 65535
     if (!ids && src1->ne[2]*src1->ne[3] > 65535) {
         return false;

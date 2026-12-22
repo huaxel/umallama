@@ -2349,7 +2349,11 @@ void ggml_cuda_mul_mat_vec_q(
         const bool fusion_ok = !fusion ||
             (fusion->x_scale == nullptr && fusion->gate_scale == nullptr && fusion->shared_up == nullptr &&
              (!ids || (fusion->x_bias == nullptr && fusion->gate_bias == nullptr)));
+        // kq_wide packs MMVQ_KQW_NWARPS*MMVQ_KQW_V rows into one block; when the rows per channel are
+        // smaller (the shortlist logits-row head is MUL_MAT_ID with ne01 == 1 and nchannels == n_rows),
+        // every block would spend its warps on the same row. Keep those shapes on the stock matvec.
         const bool shape_ok =
+            ne01 >= (int64_t) (MMVQ_KQW_V*MMVQ_KQW_NWARPS) &&
             (ne00 <= MMVQ_KQW_MAX_NCOLS || (!ids && ne01 <= MMVQ_KQW_MAX_NROWS_LONG && ne00 <= MMVQ_KQW_MAX_NCOLS_LONG)) &&
             !(!ids && ne01 >= 65536);
         if (GGML_CUDA_CC_IS_RDNA3_5(cc) && warp_size == 32 &&

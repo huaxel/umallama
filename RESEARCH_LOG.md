@@ -109,3 +109,29 @@ store fusion).
 
 Caveat: some `llama-bench` rounds had ambient CPU load (`node-MainThread` ~1300%) inflating variance; cpu/profiler
 min-time and dispatch reductions are deterministic. Production remains on Vulkan release `4a0c35707`.
+
+## Production Qwen4 MTP verify-pass trace on ROCm and the row-list `kq_wide` regression (2026-12-22)
+
+Tracing the actual production path (`rocprofv3` on `llama-cli` with `--spec-type draft-mtp --spec-draft-n-max 3
+--spec-draft-p-min 0.15` and the shortlist; `-b 4096 -ub 2048`) showed that the verify pass is n=4 (1 + 3 drafts),
+so the single-column `kq_wide` / `topk_moe_router` optimizations from `124590c71` do not engage there (they help
+no-spec decode and n=1 draft steps only). The steady ROCm cycle was: verify pass 23.4 ms busy, catch-up 0.4 ms,
+three draft steps 0.9-1.0 ms each (after fix). Verify-pass top kernels: `mul_mat_vec_q_moe` ~9.0 ms (at DRAM roof),
+`mul_mat_vec_q<q6_K,4>` ~5.2 ms, `mul_mat_q_few_wmma<q5_K>` ~4.3 ms, `gated_delta_net` 1.05 ms, router/top-k
+~1.2 ms, flash-attn 0.47 ms.
+
+**Critical regression found and fixed:** `mul_mat_vec_q_kq_wide` intercepted the draft shortlist output head
+(`MUL_MAT_ID`, `ne01 == 1`, `nchannels == 32768`, `ncols_dst == 1`): its 64-rows-per-block layout launched 16 warps
+per block for a single row. The head took **3493-4020 us** instead of **205 us** on stock `mul_mat_vec_q`
+(16-20x slower), raising the ROCm MTP cycle busy median from 27.0 ms (pre-`kq_wide` base) to **40.3 ms**.
+Fixed by requiring `ne01 >= MMVQ_KQW_V*MMVQ_KQW_NWARPS` (64) in `kq_wide`'s shape gate (`mmvq.cu`). With the gate:
+shortlist head 205 us, cycle busy median 26.3 ms (vs 27.0 ms pre-`kq_wide`), verify 23.4 ms.
+
+**Q5_K `n=3..4` at `K=2048`: MMVQ beats few-row WMMA on gfx1151.** Disabling `few_wmma` for dense Q5_K `K=2048`
+`n<=4` (`mmq-few.cu`) sends the MTP verify projections to `mul_mat_vec_q<q5_K, n>`:
+- Qwen4: `attn_qkv_gate` 86.7 -> 80.7 us (30 calls), output head 1589 -> 1542 us; cycle busy
+  26.31 -> 26.10 ms; n=3 trace Q5_K total 25.96 -> 22.09 ms.
+- Qwen3.6-vE: 60 Q5_K verify calls 3.00 -> 2.70 ms; verify busy 22.19 -> 21.80 ms (-1.8%).
+Query note: Q6_K `few_wmma` from n=4 was also tried and reverted (verify busy 23.41 -> 23.9 ms; slower).
+Verified after both changes: ROCm `MUL_MAT` Q5_K OK, `qwen4exp` (1.91e-07), `qwen35moe` (2.28e-07),
+full ROCm arch suite 175/175.
