@@ -3826,3 +3826,12 @@ Model-level ROCm0 pp4096 interleaved pairs (stock UD-Q4_K_M files): Qwen3.6 2140
   - Many VRK PRs in halo main: q8_0 K/V FA head-dim 128, QSA prefill/decode with q8_0 KV, GDN decode fusion, Q/K norm+RoPE fusion, prefetch small decode weights.
 - **Crucible**: separate C++/HIP engine with EXL3/FP8 formats. Portable ideas are prefetching next weights into the 32 MB MALL on a side stream (1.15-1.21x on small chains), 16K prompt launches, exact batch-row invariance gates; most kernel code is format-specific.
 - **Strata**: separate `.strata`/GGUF engine. Its Strix Halo notes validate our GDN tiling direction (four lanes per column, two columns per lane, conv/norms fused), GDN split over four blocks per head, shared expert on a second stream, HC Q8, top-k register threshold 4096, hipBLASLt tuning table; not direct llama.cpp patches.
+
+
+## 2026-12-22 — ROCm flash-attention partial-tile mask bounds fix
+
+Ported halo-box `b17e680c3` into `ggml/src/ggml-cuda/fattn.cu` / `fattn-common.cuh`: `flash_attn_mask_to_KV_max` reads `ncols1` mask rows per tile and the mask is not padded to a multiple of `ncols1`, so a partial last query tile read past `ne01` (OOB/fault on large masks such as long ROCm prompts). The kernel now takes `ne01 = Q->ne[1]` and treats rows past it as fully masked.
+
+Also evaluated halo-box `5206263ac` (short-row `rms_norm_small.comp` + `RMS_NORM_MUL_MUL` / `RMS_NORM_SCALE`) against the synced tree: reverted. On our newer tree the generated-epilogue planner already claims every model RMS_NORM node (`fusion=EPILOGUE` with add=1/2/4/5, including RMS_NORM+MUL), so the small-kernel/fusion path never engaged on Qwen3.6/Qwen4; leaving it would add dead pipelines and bypass-epilogue bugs.
+
+Verification: ROCm build passed; `test-backend-ops test -b ROCm0 -o FLASH_ATTN_EXT` 4753/4753 passed; ROCm `qwen4exp` NMSE 1.78e-07 and `qwen35moe` 2.17e-07 passed; Vulkan binaries rebuilt clean after the revert.
