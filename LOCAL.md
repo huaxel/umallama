@@ -3776,3 +3776,10 @@ Adopted the grafted file `/mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-3
 ### Pending re-check: draft depth with the updated MTP head
 
 After the updated MTP graft, depth 3's old acceptance penalty may no longer outweigh the extra token per pass. A partial sweep on 2026-12-22 gave deterministic acceptance n1 .842, n2 .746, n3 .653, n4 .539, with one r0 n3 115.3 vs n2 112.2 t/s and r1 n3 96.95 vs n2 108.62 t/s; the r1 result ran while another session's GPU job held the device at 99%, so it is not a verdict. Re-run n2 vs n3 cleanly when the GPU and user traffic are idle; production remains `spec-draft-n-max = 2`.
+
+
+## 2026-12-22 — sync to llama.cpp 726e634cf
+
+Merged 11 upstream commits after 06a0bf671 (OpenCL/Metal/CUDA/CPU meta-view and multi_add fixes). Conflicts resolved in `ggml/src/ggml-cuda/fusion.cu` and `ggml/src/ggml-cuda/ssm-conv.cu`; kept our chunked conv-state kernel plus upstream's typed BF16 support and cast-aware matcher/gather, and restored the local strided `ssm_conv` reads that the upstream file replacement had dropped (verified by ROCm `qwen4exp` and `SSM_CONV`).
+
+Upstream's `eab7ba7ff` multi_add gate is neutral here: `vulkaninfo` shows `shaderRoundingModeRTEFloat16 = true` on RADV Strix Halo, so `device->multi_add` was already enabled under the previous gate. Merge commit `aac12a1cf`, strided-conv fix `81f6e4722`.
