@@ -1648,6 +1648,7 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    bool fused_fa_out_gate {};  // FLASH_ATTN_EXT+RESHAPE+VIEW+CONT+SIGMOID+MUL: attention output gate in FA store or fused sigmoid-mul
     bool fused_hc_post_gate {};
     bool fused_hc_post_norm {};
     bool fused_mmid_pair_glu {};      // MUL_MAT_ID+CPY(f16) x 2 + SWIGLU: gate, up and SwiGLU in one weight-streaming launch
