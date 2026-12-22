@@ -3708,3 +3708,9 @@ the HC_EPI override still wrote the seven HC fields starting at `padded_N`, so t
 fields (hc_n_embd=0, hc_scale=0). Fixed by mapping the HC fields from `scale_per_expert` onward in
 `ggml-vulkan.cpp`. Verified: QWEN4_HC_SITE 10/10, MOE_GLU_PAIR/MOE_DOWN_MUL 32/32, Vulkan qwen4exp and
 qwen35moe arch tests pass. This fix is required for Qwen4 prefill correctness in the synced release.
+
+## 2026-12-22 — persistent Vulkan SPIR-V cache (TODO-7445b4f7)
+
+Runtime shaderc compilation is now cached on disk by content. `ggml-vulkan-shaderc.cpp` hashes the complete embedded shader source set (new `ggml_vk_embedded_shader_sources_hash()`), the per-variant recipe, the generated epilogue GLSL and the epilogue slot count; cache entries live at `$LLAMA_VULKAN_SHADER_CACHE_DIR` or default `$XDG_CACHE_HOME/llama.cpp/vulkan-shaders` (fallback `$HOME/.cache/llama.cpp/vulkan-shaders`). Disable with `LLAMA_VULKAN_SHADER_CACHE=0`.
+
+Measured on the 2B test model with a clean temp cache: cold process `load+health 3.02s` and first prompt `1200 ms`, second process with the same cache `load+health 2.00s` and first prompt `517 ms`; codegen shaderc time fell from ~55 ms to ~1 ms per epilogue and output hashes matched (`cf56f17a559e`). Caveat: the very first process or a prompt shape not yet cached still pays compilation; this removes the per-restart/swap tax, not the first-ever one. Verified `MUL_MAT`/`MUL_MAT_ID q6_K` on Vulkan and `test-llama-archs` qwen35moe/qwen4exp 3/3 with the cache active.

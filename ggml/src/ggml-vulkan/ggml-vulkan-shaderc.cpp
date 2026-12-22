@@ -6,10 +6,16 @@
 #include <spirv-tools/libspirv.h>
 #endif
 
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -127,14 +133,113 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
     return result;
 }
 
+static uint64_t cache_hash(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots) {
+    uint64_t h = 1469598103934665603ULL;
+    const auto mix = [&](const void * p, size_t n) {
+        const auto * b = static_cast<const unsigned char *>(p);
+        for (size_t i = 0; i < n; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    const uint64_t sources_hash = ggml_vk_embedded_shader_sources_hash();
+    const uint32_t magic = 0x56504b31u; // "1KPV" cache format version
+    mix(&magic, sizeof(magic));
+    mix(&sources_hash, sizeof(sources_hash));
+    mix(&n_slots, sizeof(n_slots));
+    mix(data, size);
+    mix(epilogue, epilogue_size);
+    return h;
+}
+
+static std::string cache_dir() {
+    const char * disable = getenv("LLAMA_VULKAN_SHADER_CACHE");
+    if (disable && strcmp(disable, "0") == 0) {
+        return {};
+    }
+    const char * dir = getenv("LLAMA_VULKAN_SHADER_CACHE_DIR");
+    if (dir && *dir) {
+        return dir;
+    }
+    const char * xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && *xdg) {
+        return std::string(xdg) + "/llama.cpp/vulkan-shaders";
+    }
+    const char * home = getenv("HOME");
+    if (home && *home) {
+        return std::string(home) + "/.cache/llama.cpp/vulkan-shaders";
+    }
+    return {};
+}
+
+static bool cache_read(uint64_t key, std::vector<uint32_t> & out) {
+    const std::string dir = cache_dir();
+    if (dir.empty()) {
+        return false;
+    }
+    std::ifstream f(dir + "/" + std::to_string(key) + ".spv", std::ios::binary);
+    if (!f) {
+        return false;
+    }
+    f.seekg(0, std::ios::end);
+    const std::streamoff bytes = f.tellg();
+    if (bytes <= 0 || bytes % 4 != 0) {
+        return false;
+    }
+    f.seekg(0, std::ios::beg);
+    out.resize((size_t) bytes / 4);
+    f.read(reinterpret_cast<char *>(out.data()), bytes);
+    return f.good() && out.size() >= 5 && out[0] == 0x07230203u;
+}
+
+static void cache_write(uint64_t key, const std::vector<uint32_t> & words) {
+    const std::string dir = cache_dir();
+    if (dir.empty() || words.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        return;
+    }
+    const std::string path = dir + "/" + std::to_string(key) + ".spv";
+    const std::string tmp = path + ".tmp." + std::to_string(
+        (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) {
+            return;
+        }
+        f.write(reinterpret_cast<const char *>(words.data()), (std::streamsize) (words.size() * sizeof(uint32_t)));
+        if (!f) {
+            f.close();
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+    }
+}
+
 } // namespace
 
 void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots,
                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
+    const uint64_t key = cache_hash(size, data, epilogue, epilogue_size, n_slots);
+    std::vector<uint32_t> cached;
+    if (cache_read(key, cached)) {
+        receive(user, cached.data(), cached.size(), nullptr);
+        return;
+    }
+
     std::string error;
     auto result = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
     if (error.empty()) {
-        receive(user, result.cbegin(), result.cend() - result.cbegin(), nullptr);
+        std::vector<uint32_t> words(result.cbegin(), result.cend());
+        cache_write(key, words);
+        receive(user, words.data(), words.size(), nullptr);
     } else {
         receive(user, nullptr, 0, error.c_str());
     }

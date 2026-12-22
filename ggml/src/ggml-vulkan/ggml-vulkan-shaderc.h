@@ -19,6 +19,7 @@
 #endif
 
 const char * ggml_vk_embedded_shader_source(const char * name, size_t * size);
+uint64_t ggml_vk_embedded_shader_sources_hash();
 
 // Compile a recipe with an optional epilogue. The SPIR-V or error is valid during the callback.
 extern "C" GGML_VK_SHADERC_API void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue,
