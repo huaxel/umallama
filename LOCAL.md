@@ -3815,3 +3815,14 @@ Back-to-back `test-backend-ops perf` on ROCm0 (lib swap, same session):
 - head_count=32, hsk=128, n_seq_tokens=1024, v_repeat=1: 3271 -> 1780 us/run (1.84x)
 
 Model-level ROCm0 pp4096 interleaved pairs (stock UD-Q4_K_M files): Qwen3.6 2140.8/2107.8 -> 2197.1/2192.8 t/s (+2.6/+4.0%); Qwen4 1384.7-1547.7 -> 1435.6-1530.8 t/s (+1.7% average, 3 of 4 warm pairs ahead). Correctness: `test-backend-ops test -b ROCm0 -o GATED_DELTA_NET` 100/100; `test-llama-archs -b ROCm0` 175/175. `cols_per_warp=16` compiled but was slower (3648 vs 2378 us on 2048/v2), reverted.
+
+## 2026-12-22 — ROCm idea survey: halo-box / Crucible / Strata
+
+- **halo-box/strix-llama.cpp upstream** is a llama.cpp fork with its own branches not in ggml-org upstream. Most relevant for ROCm:
+  - `rocm/mmq-q8-j128-rdna35`: RDNA3.5 Q8_0 J128 tile switched to I64 with a 4-row x 2-col split wave layout, plus Q8_1 reuse and Q8_0 KV FA. Ported the tile change to our tree: Q8_0 `m=2048 k=4096` improved 15.98 -> 18.67 TFLOPS, but Qwen4 UD-Q4_K_M (stock Q8_0 trunk) regressed ~2.5% while Qwen3.6 stock gained ~5%; production Qwen4 vC and Qwen3.6 vE contain no Q8_0 dense weights. Reverted to avoid a stock Qwen4 regression; shape-gated variant would need a second J128 config.
+  - `hb/gfx1151-coder-prefill-2` / `hb/gfx1151-coder-decode-2`: RDNA3.5 K-quant decode matvec with in-kernel activation quant, one-launch decode MoE router/top-k, FFN/attention norm fused into matvec, head-dim-128 GQA8 WMMA FA, f16 split partials. Not in our upstream sync; strongest next decode targets.
+  - `hb/hip-gdn-fusion-revive`: GDN decode fusion with in-place state read (`gdn_decode_fused_cuda`, not present in our tree).
+  - `rocm/longctx-stability`: DeepSeek HC pre/post on GPU, QSA uint32 block ids and 1M depth bounds.
+  - Many VRK PRs in halo main: q8_0 K/V FA head-dim 128, QSA prefill/decode with q8_0 KV, GDN decode fusion, Q/K norm+RoPE fusion, prefetch small decode weights.
+- **Crucible**: separate C++/HIP engine with EXL3/FP8 formats. Portable ideas are prefetching next weights into the 32 MB MALL on a side stream (1.15-1.21x on small chains), 16K prompt launches, exact batch-row invariance gates; most kernel code is format-specific.
+- **Strata**: separate `.strata`/GGUF engine. Its Strix Halo notes validate our GDN tiling direction (four lanes per column, two columns per lane, conv/norms fused), GDN split over four blocks per head, shared expert on a second stream, HC Q8, top-k register threshold 4096, hipBLASLt tuning table; not direct llama.cpp patches.
