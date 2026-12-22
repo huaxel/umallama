@@ -3718,3 +3718,5 @@ Measured on the 2B test model with a clean temp cache: cold process `load+health
 ## 2026-12-22 — installed persistent shader cache (07d7d9b8f, release 07d7d9b8f453-slim-20261222-023859)
 
 Production's sandbox sets `HOME=/tmp`, `XDG_CACHE_HOME=/tmp/.cache` and mounts `/tmp` as tmpfs, so the cache default would vanish on every restart. `nixos/framearch/ai-stack.nix` now binds `/mnt/ai_models/cachy-kv-cache/vulkan-shaders` as `/cache-shaders` and sets `LLAMA_VULKAN_SHADER_CACHE_DIR=/cache-shaders`. Verified live: Qwen4 first load wrote 120 SPIR-V files (3.4 MB); `systemctl restart halo-box` + Qwen4 reload left the count at 120 and the same 27-token request completed in 3.34 s with the shortlist engaged. The very first uncached process still compiles; this removes the tax on later service/model restarts.
+
+2026-12-22 cache prewarm: swapped production through Qwen3.6 and back to Qwen4 (router idle, zero journal errors). The Qwen3.6 load/request added 32 SPIR-V entries (120 -> 152 files, 4.4 MB); Qwen4 restored and resident. Both served models now have warm persistent shader caches in `/mnt/ai_models/cachy-kv-cache/vulkan-shaders`.
