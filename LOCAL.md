@@ -3889,3 +3889,6 @@ Ported halo-box `a10121f5f`: `flops_per_submit` now uses the current graph's flo
 - Merged upstream `llama.cpp` `63cce872a` (9 commits): includes `1415ad311` density gate for non-coopmat2 Vulkan `MUL_MAT_ID` (vector path up to 64 tokens when `n_tokens * n_used <= 2 * n_experts`), `7106edaff` HIP staged upload batching, server hint injection and storage path changes.
 - Qwen4 incremental prompt of 62 tokens (agent append, 256 experts top-8: `62*8=496 <= 512`) now takes `MUL_MAT_ID_VEC` instead of tiled path. Interleaved old/new op perf under host load ~31 (not clean-box certified): old 1524.9 / 1539.1 us median vs new 1190.7 / 1172.6 us (~1.29x). Added 62-token production-shape eval+perf cases in `tests/test-backend-ops/gemm.cpp`; both pass correctness.
 - Verified: Vulkan full arch 176/176; `MUL_MAT_ID` and `MUL_MAT` tests pass; `test-alloc`, `test-batch-alloc`, `test-arg-parser` pass; qwen4exp/qwen35moe pass.
+
+- Model-level Qwen4 `llama-bench -p 62 -n 0 -b 62 -ub 62 -fa 1 -r 4` old vs new lib (host load ~7, ABAB):
+  old `741.76 ± 28.42` / `742.88 ± 35.17` t/s vs new `640.25 ± 27.11` / `644.67 ± 22.59` t/s -> **1.16x** prefill throughput on 62-token prompt.
