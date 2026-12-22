@@ -75,7 +75,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
-    do {
+
+    // the recurrent cache decodes the sequences of a ubatch in consecutive cells and moves the sequences in between out
+    //   of them. After an earlier ubatch decoded a sequence, a later ubatch can move it, which loses its rollback
+    //   snapshots: then split again with one sequence per ubatch, which moves no other sequence
+    enum split_mode { SPLIT_PLAIN, SPLIT_SINGLE };
+
+    for (int mode = SPLIT_PLAIN; mode <= SPLIT_SINGLE; ++mode) {
         balloc.split_reset();
 
         // follow the recurrent pattern for creating the ubatch splits
@@ -96,7 +102,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0, mode == SPLIT_SINGLE);
             }
 
             if (ubatch.n_tokens == 0) {
@@ -117,10 +123,15 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         }
 
         // prepare the recurrent batches first
-        if (!get_mem_recr()->prepare(ubatches)) {
+        bool moved_rs = false;
+        if (!get_mem_recr()->prepare(ubatches, embd_all ? nullptr : &moved_rs)) {
             // TODO: will the recurrent cache be in an undefined context at this point?
             LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
             return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+        }
+
+        if (moved_rs && mode < SPLIT_SINGLE) {
+            continue;
         }
 
         // prepare the attention cache
@@ -138,7 +149,7 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
 
         return std::make_unique<llama_memory_hybrid_idx_context>(
                 this, std::move(heads_attn), std::move(heads_idx), std::move(ubatches));
-    } while(false);
+    }
 
     return std::make_unique<llama_memory_hybrid_idx_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
 }
