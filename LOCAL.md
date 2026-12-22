@@ -3804,3 +3804,14 @@ Follow-up p-min check with updated MTP + n-max 3 (2 rotated rounds, 8 prompts x 
 - p-min 0.00: 115.34 / 118.56 t/s, acceptance 0.653 (670/1026)
 - p-min 0.30: 114.98 / 112.10 t/s, acceptance 0.661 (667/1009)
 Keep `spec-draft-p-min = 0.15`; 0.30 is 5-6% slower and 0.00 gives no acceptance gain.
+
+## 2026-12-22 — ROCm GDN: wider column tile (cols_per_warp 4 -> 8)
+
+Inspired by Gufo's GDN prefill design (fewer CTAs sharing q/k, more state rows per lane), changed `gdn_cols_per_warp` from 4 to 8 in `ggml/src/ggml-cuda/gated_delta_net.cu`. No numerical change; all GDN op tests and arch tests pass.
+
+Back-to-back `test-backend-ops perf` on ROCm0 (lib swap, same session):
+- head_count=16, hsk=128, n_seq_tokens=2048, v_repeat=2: 6348 -> 3302 us/run (1.92x)
+- head_count=16, hsk=128, n_seq_tokens=4096, v_repeat=2: 22245 -> 9536 us/run (2.33x)
+- head_count=32, hsk=128, n_seq_tokens=1024, v_repeat=1: 3271 -> 1780 us/run (1.84x)
+
+Model-level ROCm0 pp4096 interleaved pairs (stock UD-Q4_K_M files): Qwen3.6 2140.8/2107.8 -> 2197.1/2192.8 t/s (+2.6/+4.0%); Qwen4 1384.7-1547.7 -> 1435.6-1530.8 t/s (+1.7% average, 3 of 4 warm pairs ahead). Correctness: `test-backend-ops test -b ROCm0 -o GATED_DELTA_NET` 100/100; `test-llama-archs -b ROCm0` 175/175. `cols_per_warp=16` compiled but was slower (3648 vs 2378 us on 2048/v2), reverted.

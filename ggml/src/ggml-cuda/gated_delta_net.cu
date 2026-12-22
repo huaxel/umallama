@@ -9,7 +9,10 @@
 
 #include <cstdint>
 
-constexpr int gdn_cols_per_warp = 4;
+// Eight columns per warp (was four): each block repeats the q/k loads across fewer CTAs,
+// and each lane holds twice the state rows. On gfx1151 ROCm this measured 1.8-2.3x faster
+// on the 128-wide GDN prefill shapes with all 100 GDN op tests and 175/175 arch tests passing.
+constexpr int gdn_cols_per_warp = 8;
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
