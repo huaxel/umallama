@@ -3882,3 +3882,10 @@ Ported halo-box `a10121f5f`: `flops_per_submit` now uses the current graph's flo
 - Ported halo `9091df3c0` adapted to this tree (no `seq_stride` prerequisite): `llama_batch_allocr::split_equal` gains `single_seq`, `llama_memory_recurrent::prepare` reports `moved_rs` when a ubatch moves a sequence decoded by an earlier ubatch of the same batch, and `llama_memory_hybrid_idx::init_batch` retries with one sequence per ubatch when that happens.
 - Targeted unified-cache test (generated `qwen4exp-moe.gguf`, 3 sequences 16/4/16 tokens, `n_rs_seq=3`, `kv_unified=1`) triggered `MOVED_RS` and retried; decode rc=0 and `seq_rm(1,2,-1)=1` passed. This tree already swaps `rs_max`/`rs_pend` in `find_slot` (upstream GDN replay), so the original abort was not reproduced without retry; the retry is a defensive guard for moved pending/recurrent cells.
 - `test-batch-alloc` pass; Vulkan full arch 176/176; qwen4exp/qwen35moe `--kv-unified` pass.
+
+
+## 2026-12-22 — upstream sync 63cce872a and Vulkan small-batch MoE density gate
+
+- Merged upstream `llama.cpp` `63cce872a` (9 commits): includes `1415ad311` density gate for non-coopmat2 Vulkan `MUL_MAT_ID` (vector path up to 64 tokens when `n_tokens * n_used <= 2 * n_experts`), `7106edaff` HIP staged upload batching, server hint injection and storage path changes.
+- Qwen4 incremental prompt of 62 tokens (agent append, 256 experts top-8: `62*8=496 <= 512`) now takes `MUL_MAT_ID_VEC` instead of tiled path. Interleaved old/new op perf under host load ~31 (not clean-box certified): old 1524.9 / 1539.1 us median vs new 1190.7 / 1172.6 us (~1.29x). Added 62-token production-shape eval+perf cases in `tests/test-backend-ops/gemm.cpp`; both pass correctness.
+- Verified: Vulkan full arch 176/176; `MUL_MAT_ID` and `MUL_MAT` tests pass; `test-alloc`, `test-batch-alloc`, `test-arg-parser` pass; qwen4exp/qwen35moe pass.

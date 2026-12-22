@@ -2012,6 +2012,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // Qwen4-35B-A3B MoE routing as it runs at prefill: 256 experts, top-8, ~64 rows per expert at 2048 tokens
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
+    // 62-token incremental prompt (agent-loop append): 62 * 8 = 496 <= 2 * 256 triggers the
+    // non-coopmat2 MUL_MAT_VEC_ID density gate on Vulkan, so these exercise the vector path.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 62, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 62,  512));
 
     // the row list of an MTP head (llama_set_logits_rows): the output head as one 1-row expert per
     // vocabulary entry, the ids pick the candidate rows and the products are read as their logits
@@ -2176,6 +2180,10 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // is a different balance of weight streaming to routing. [2048 -> 512] is gate/up, [512 -> 2048] is down.
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 2048, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 2048,  512));
+    // 62-token incremental prompt (agent-loop append): 62 * 8 = 496 <= 2 * 256 triggers the
+    // non-coopmat2 MUL_MAT_VEC_ID density gate on Vulkan, so these exercise the vector path.
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K, GGML_TYPE_F32, 256, 8, false,  512, 62, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K, GGML_TYPE_F32, 256, 8, false, 2048, 62,  512));
 
     // Qwen4-35B-A3B GEMM shapes at the token counts the graph actually runs, dense so the
     // ceiling is the MMA path itself rather than routing. qkv_gate [12288 x 2048], down
