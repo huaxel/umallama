@@ -339,8 +339,8 @@ void main() {
     const uint tid     = gl_LocalInvocationID.x;
     const uint v0      = gl_WorkGroupID.x * V;
 
-    const uint iq1 = head_id % p.neq1;
-    const uint iq3 = seq_id / p.rq3;
+    const uint iq1 = head_id % gdn_neq1();
+    const uint iq3 = seq_id / gdn_rq3();
 
     const uint state_base = (seq_id * p.H + head_id) * (D * D);
 
@@ -479,6 +479,6 @@ void main() {
     [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
         const uint ti = sg + j * NSUB;
         coopMatPerElementEXT(state[j], state[j], StoreState,
-                            p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+                            gdn_s_off() + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
     }
 }

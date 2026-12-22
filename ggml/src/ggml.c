@@ -6580,6 +6580,10 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         struct ggml_tensor  * pend_v,
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
+        struct ggml_tensor  * pend_k_dst,
+        struct ggml_tensor  * pend_v_dst,
+        struct ggml_tensor  * pend_gb_dst,
+        struct ggml_tensor  * state_dst,
         int64_t               K,
         bool                  keep) {
     GGML_ASSERT(ggml_is_contiguous_rows(q));
@@ -6647,6 +6651,30 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
         result->src[7] = pend_v;
         result->src[8] = pend_gb;
         result->src[9] = n_rep;
+
+        const bool store = pend_k_dst != NULL;
+        GGML_ASSERT((pend_v_dst != NULL) == store && (pend_gb_dst != NULL) == store);
+        if (store) {
+            GGML_ASSERT(keep);
+            GGML_ASSERT(pend_k_dst->type  == GGML_TYPE_F32 && pend_v_dst->type  == GGML_TYPE_F32 && pend_gb_dst->type == GGML_TYPE_F32);
+            GGML_ASSERT(pend_k_dst->ne[0] == k->ne[0] && pend_k_dst->ne[1] == k->ne[1] && pend_k_dst->ne[2] == n_pend && pend_k_dst->ne[3] == n_seqs);
+            GGML_ASSERT(pend_v_dst->ne[0] == S_v      && pend_v_dst->ne[1] == H      && pend_v_dst->ne[2] == n_pend && pend_v_dst->ne[3] == n_seqs);
+            GGML_ASSERT(pend_gb_dst->ne[0] == g->ne[0] && pend_gb_dst->ne[1] == H     && pend_gb_dst->ne[2] == 2*n_pend && pend_gb_dst->ne[3] == n_seqs);
+            GGML_ASSERT(pend_k_dst->nb[0] == sizeof(float) && pend_v_dst->nb[0] == sizeof(float) && pend_gb_dst->nb[0] == sizeof(float));
+            // the shader reuses the pending input strides for the stores
+            GGML_ASSERT(pend_k_dst->nb[1] == pend_k->nb[1] && pend_k_dst->nb[2] == pend_k->nb[2] && pend_k_dst->nb[3] == pend_k->nb[3]);
+            GGML_ASSERT(pend_v_dst->nb[1] == pend_v->nb[1] && pend_v_dst->nb[2] == pend_v->nb[2] && pend_v_dst->nb[3] == pend_v->nb[3]);
+            GGML_ASSERT(pend_gb_dst->nb[1] == pend_gb->nb[1] && pend_gb_dst->nb[2] == pend_gb->nb[2] && pend_gb_dst->nb[3] == pend_gb->nb[3]);
+            result->src[10] = pend_k_dst;
+            result->src[11] = pend_v_dst;
+            result->src[12] = pend_gb_dst;
+            if (state_dst != NULL) {
+                GGML_ASSERT(state_dst->type == GGML_TYPE_F32);
+                GGML_ASSERT(state_dst->ne[0] == S_v * S_v * H && state_dst->ne[1] == n_seqs);
+                GGML_ASSERT(state_dst->nb[0] == sizeof(float) && state_dst->nb[1] == (size_t) state_dst->ne[0] * sizeof(float));
+                result->src[13] = state_dst;
+            }
+        }
     }
 
     return result;
@@ -6665,7 +6693,28 @@ struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_tensor  * pend_gb,
         struct ggml_tensor  * n_rep,
         bool                  keep) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, 1, keep);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep, NULL, NULL, NULL, NULL, 1, keep);
+}
+
+struct ggml_tensor * ggml_gated_delta_net_ext_store(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * beta,
+        struct ggml_tensor  * state,
+        struct ggml_tensor  * pend_k,
+        struct ggml_tensor  * pend_v,
+        struct ggml_tensor  * pend_gb,
+        struct ggml_tensor  * n_rep,
+        struct ggml_tensor  * pend_k_dst,
+        struct ggml_tensor  * pend_v_dst,
+        struct ggml_tensor  * pend_gb_dst,
+        struct ggml_tensor  * state_dst,
+        bool                  keep) {
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, pend_k, pend_v, pend_gb, n_rep,
+            pend_k_dst, pend_v_dst, pend_gb_dst, state_dst, 1, keep);
 }
 
 struct ggml_tensor * ggml_gated_delta_net(
@@ -6677,7 +6726,7 @@ struct ggml_tensor * ggml_gated_delta_net(
         struct ggml_tensor  * beta,
         struct ggml_tensor  * state,
         int64_t               K) {
-    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, K, false);
+    return ggml_gated_delta_net_impl(ctx, q, k, v, g, beta, state, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, K, false);
 }
 
 // ggml_lightning_indexer

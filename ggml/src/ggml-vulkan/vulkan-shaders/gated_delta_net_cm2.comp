@@ -232,8 +232,8 @@ void main() {
     const uint head_id = gl_WorkGroupID.z;
     const uint seq_id = gl_WorkGroupID.y;
     const uint v0 = gl_WorkGroupID.x * V;
-    const uint iq1 = head_id % p.neq1;
-    const uint iq3 = seq_id / p.rq3;
+    const uint iq1 = head_id % gdn_neq1();
+    const uint iq3 = seq_id / gdn_rq3();
     const uint q_base = iq3 * p.sq3 + iq1 * p.sq1;
     const uint k_base = iq3 * p.sk3 + iq1 * p.sk1;
     const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0;
@@ -355,6 +355,6 @@ void main() {
     }
 
     [[unroll]] for (uint t = 0; t < D / KT; ++t) {
-        coopMatStore(state[t], data_dst, p.s_off + state_base + t * KT, D, ROW);
+        coopMatStore(state[t], data_dst, gdn_s_off() + state_base + t * KT, D, ROW);
     }
 }

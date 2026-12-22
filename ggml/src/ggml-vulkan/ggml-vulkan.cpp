@@ -5098,7 +5098,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 for (uint32_t rep = 0; rep < 2; rep++) {
                     const std::string name = std::string(gdn_names[si][kda]) + (rep ? "_rep" : "");
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][rep],
-                        name.c_str(), gdn_len, gdn_data, "main", 11, sizeof(vk_op_gated_delta_net_push_constants),
+                        name.c_str(), gdn_len, gdn_data, "main", 12, sizeof(vk_op_gated_delta_net_push_constants),
                         wg_denoms, {S_V, kda, gdn_subgroup_size, lanes_per_column, uint32_t(gdn_packed_rows), rep}, 1, true, use_subgroup_ops, gdn_subgroup_size);
                 }
             }
@@ -14904,7 +14904,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
 
-    const uint32_t s_off = S_v * H * n_tokens * n_seqs;
+    const uint32_t n_pend = dst->src[6] ? (uint32_t) ggml_get_op_params_i32(dst, 1) : 0u;
 
     const ggml_tensor * src_g = dst->src[3];
     const bool replay = dst->src[6] != nullptr;
@@ -14991,18 +14991,49 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t neq1 = (uint32_t)src_q->ne[1];
     const uint32_t rq3  = (uint32_t)(src_v->ne[3] / src_q->ne[3]);
 
+    const bool store_pending = dst->src[10] != nullptr;
+    const bool direct_state  = dst->src[13] != nullptr;
+    GGML_ASSERT(!direct_state || store_pending);
+    const uint32_t n_store = store_pending ? std::min(n_tokens, n_pend) : 0u;
     const float scale = 1.0f / sqrtf((float)S_v);
+
+    vk_subbuffer out_buf = dst_buf;
+    uint32_t dst_off[4] = { 0, 0, 0, 0 };
+    if (store_pending) {
+        vk_subbuffer sb[4] = {
+            ggml_vk_tensor_subbuffer(ctx, dst->src[10], false),
+            ggml_vk_tensor_subbuffer(ctx, dst->src[11], false),
+            ggml_vk_tensor_subbuffer(ctx, dst->src[12], false),
+            direct_state ? ggml_vk_tensor_subbuffer(ctx, dst->src[13], false) : vk_subbuffer{},
+        };
+        GGML_ASSERT(sb[0].buffer == sb[1].buffer && sb[0].buffer == sb[2].buffer);
+        GGML_ASSERT(!direct_state || sb[0].buffer == sb[3].buffer);
+        size_t base = std::min(sb[0].offset, std::min(sb[1].offset, sb[2].offset));
+        size_t end  = std::max(sb[0].offset + sb[0].size, std::max(sb[1].offset + sb[1].size, sb[2].offset + sb[2].size));
+        if (direct_state) {
+            base = std::min(base, sb[3].offset);
+            end  = std::max(end, sb[3].offset + sb[3].size);
+        }
+        for (int i = 0; i < 4; ++i) {
+            GGML_ASSERT(! (i < 3 || direct_state) || ((sb[i].offset - base) % sizeof(float)) == 0);
+        }
+        GGML_ASSERT(end - base <= (size_t)UINT32_MAX * sizeof(float));
+        out_buf = vk_subbuffer{ sb[0].buffer, base, end - base };
+        for (int i = 0; i < 4; ++i) {
+            dst_off[i] = (i < 3 || direct_state) ? (uint32_t)((sb[i].offset - base) / sizeof(float)) : 0u;
+        }
+    }
+
     const vk_op_gated_delta_net_push_constants pc = {
-        H, n_tokens, n_seqs, s_off,
+        H, n_tokens, n_seqs,
         sq1, sq2, sq3,
         sk1, sk2, sk3,
         sv1, sv2, sv3,
         sb1, sb2, sb3,
-        neq1, rq3,
+        neq1 | (rq3 << 16),
         scale,
         K,
-        src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 1) : 0u,
-        src_pk  ? (uint32_t)ggml_get_op_params_i32(dst, 2) : 0u,
+        src_pk  ? (((uint32_t)ggml_get_op_params_i32(dst, 2) & 1u) | (direct_state ? 2u : 0u) | (n_store << 8) | (n_pend << 16)) : 0u,
         src_pk  ? (uint32_t)(src_pk->nb[1]  / sizeof(float)) : 0u,
         src_pk  ? (uint32_t)(src_pk->nb[2]  / sizeof(float)) : 0u,
         src_pk  ? (uint32_t)(src_pk->nb[3]  / sizeof(float)) : 0u,
@@ -15012,6 +15043,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_pgb ? (uint32_t)(src_pgb->nb[1] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[2] / sizeof(float)) : 0u,
         src_pgb ? (uint32_t)(src_pgb->nb[3] / sizeof(float)) : 0u,
+        dst_off[0], dst_off[1], dst_off[2], dst_off[3],
     };
 
     const std::array<uint32_t, 3> groups = use_cm ?
@@ -15032,7 +15064,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     } else {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
             {src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], dst_buf,
-             src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
+             src_buf[6], src_buf[7], src_buf[8], src_buf[9], out_buf},
             pc, groups);
     }
     if (use_v128) {

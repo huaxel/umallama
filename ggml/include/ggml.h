@@ -48,7 +48,7 @@
 
 #define GGML_MAX_DIMS           4
 #define GGML_MAX_PARAMS         2048
-#define GGML_MAX_SRC            10
+#define GGML_MAX_SRC            14
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
@@ -2516,6 +2516,27 @@ extern "C" {
             struct ggml_tensor  * pend_v,
             struct ggml_tensor  * pend_gb,
             struct ggml_tensor  * n_rep,
+            bool                  keep);
+
+    // optional backend-specific optimization: write the new pending inputs (the first min(n_tokens, n_pend)
+    // tokens) directly into pend_*_dst and skip the four CPY nodes in the graph. Backends that do not
+    // implement the stores must not be given non-NULL destinations.
+    GGML_API struct ggml_tensor * ggml_gated_delta_net_ext_store(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * q,
+            struct ggml_tensor  * k,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * beta,
+            struct ggml_tensor  * state,
+            struct ggml_tensor  * pend_k,
+            struct ggml_tensor  * pend_v,
+            struct ggml_tensor  * pend_gb,
+            struct ggml_tensor  * n_rep,
+            struct ggml_tensor  * pend_k_dst,
+            struct ggml_tensor  * pend_v_dst,
+            struct ggml_tensor  * pend_gb_dst,
+            struct ggml_tensor  * state_dst,
             bool                  keep);
 
     // the output packs the attention scores followed by K state snapshots, most-recent first (slot 0 = final state,

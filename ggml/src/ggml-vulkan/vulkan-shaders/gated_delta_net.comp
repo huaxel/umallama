@@ -35,18 +35,18 @@ layout(push_constant) uniform Parameters {
     uint H;
     uint n_tokens;
     uint n_seqs;
-    uint s_off;
     uint sq1, sq2, sq3;
     uint sk1, sk2, sk3;
     uint sv1, sv2, sv3;
     uint sb1, sb2, sb3;
-    uint neq1, rq3;
+    uint neq1_rq3; // neq1 | (rq3 << 16)
     float scale;
     uint K;
-    uint n_pend, keep;
+    uint keep; // bit0 keep, bit1 direct_state, bits 8..15 n_store, bits 16..31 n_pend
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    uint spk_dst_off, spv_dst_off, spgb_dst_off, state_dst_off;
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -62,6 +62,9 @@ layout(binding = 7)  readonly buffer PKBuf    { FLOAT_TYPE data_pk[];    };
 layout(binding = 8)  readonly buffer PVBuf    { FLOAT_TYPE data_pv[];    };
 layout(binding = 9)  readonly buffer PGBBuf   { FLOAT_TYPE data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf  { int        data_n_rep[]; };
+
+// fused pending stores for the next replay (keep path only), one shared cache buffer + element offsets
+layout(binding = 11) writeonly buffer PendOutBuf { FLOAT_TYPE data_pend_out[]; };
 
 #if !USE_SUBGROUP_ADD && !USE_SUBGROUP_CLUSTERED
 shared FLOAT_TYPE temp[SUBGROUP_SIZE];
@@ -119,8 +122,16 @@ void main() {
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col = gl_WorkGroupID.z * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
+    const uint neq1 = neq1_rq3 & 0xffffu;
+    const uint rq3  = neq1_rq3 >> 16;
     const uint iq1 = head_id % neq1;
     const uint iq3 = seq_id / rq3;
+
+    const uint keep_flag = keep & 1u;
+    const bool direct_state = (keep & 2u) != 0u;
+    const uint n_store   = (keep >> 8) & 0xffu;
+    const uint n_pend_s  = keep >> 16;
+    const uint s_off     = S_V * H * n_tokens * n_seqs;
 
     const uint state_size = S_V * S_V;
     // input state holds s0 only [S_v, S_v, H, n_seqs]: per-seq stride is H*D.
@@ -135,13 +146,13 @@ void main() {
     }
 
     if (REPLAY != 0) {
-        const uint n_r = uint(clamp(data_n_rep[seq_id], 0, int(n_pend)));
+        const uint n_r = uint(clamp(data_n_rep[seq_id], 0, int(n_pend_s)));
 
         for (uint t = 0; t < n_r; t++) {
             const uint k_off = seq_id * spk3 + t * spk2 + iq1 * spk1;
             const uint v_off = seq_id * spv3 + t * spv2 + head_id * spv1;
             const uint g_off = seq_id * spg3 + t * spg2 + head_id * spg1;
-            const FLOAT_TYPE beta_val = FLOAT_TYPE(data_pgb[g_off + n_pend * spg2]);
+            const FLOAT_TYPE beta_val = FLOAT_TYPE(data_pgb[g_off + n_pend_s * spg2]);
 
             FLOAT_TYPE k_reg[ROWS_PER_LANE];
             [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
@@ -176,9 +187,15 @@ void main() {
             }
         }
 
-        if (keep != 0) {
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+        if (keep_flag != 0) {
+            if (direct_state) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_pend_out[state_dst_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
             }
         }
     }
@@ -238,6 +255,23 @@ void main() {
             data_dst[attn_off + col] = attn_col * scale;
         }
 
+        if (n_store != 0u && t < n_store) {
+            const uint k_out_off = seq_id*spk3 + t*spk2 + iq1*spk1;
+            if (gl_WorkGroupID.z == 0u && col == 0u && head_id == iq1) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_pend_out[spk_dst_off + k_out_off + row_index(r, lane)] = k_reg[r];
+                }
+            }
+            if (lane == 0u) {
+                data_pend_out[spv_dst_off + seq_id*spv3 + t*spv2 + head_id*spv1 + col] = v_val;
+            }
+            if (gl_WorkGroupID.z == 0u && col == 0u && lane == 0u) {
+                const uint gb_out_off = seq_id*spg3 + t*spg2 + head_id*spg1;
+                data_pend_out[spgb_dst_off + gb_out_off] = FLOAT_TYPE(data_g[gb_off]);
+                data_pend_out[spgb_dst_off + seq_id*spg3 + (n_pend_s + t)*spg2 + head_id*spg1] = FLOAT_TYPE(data_beta[gb_off]);
+            }
+        }
+
         attn_off += S_V * H;
 
         if (K > 1u) {
@@ -252,7 +286,7 @@ void main() {
     }
 
     // replay with keep: the state output is the state after the replay
-    if (K == 1u && !(REPLAY != 0 && keep != 0)) {
+    if (K == 1u && !(REPLAY != 0 && keep_flag != 0)) {
         [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
             data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
         }

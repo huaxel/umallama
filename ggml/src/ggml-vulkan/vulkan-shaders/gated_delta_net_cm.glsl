@@ -2,21 +2,26 @@ layout(push_constant) uniform Parameters {
     uint H;
     uint n_tokens;
     uint n_seqs;
-    uint s_off;
     uint sq1, sq2, sq3;
     uint sk1, sk2, sk3;
     uint sv1, sv2, sv3;
     uint sb1, sb2, sb3;
-    uint neq1, rq3;
+    uint neq1_rq3; // neq1 | (rq3 << 16)
     float scale;
     uint K;
-#ifdef GDN_REPLAY
-    uint n_pend, keep;
+    uint keep; // bit0 keep, bits 8..15 n_store, bits 16..31 n_pend
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
-#endif
+    uint spk_dst_off, spv_dst_off, spgb_dst_off, state_dst_off;
 } p;
+
+uint gdn_neq1() { return p.neq1_rq3 & 0xffffu; }
+uint gdn_rq3()  { return p.neq1_rq3 >> 16; }
+
+uint gdn_s_off() {
+    return D * p.H * p.n_tokens * p.n_seqs;
+}
 
 layout(binding = 0) readonly  buffer QBuf     { float data_q[];     };
 layout(binding = 1) readonly  buffer KBuf     { float data_k[];     };
@@ -33,7 +38,7 @@ layout(binding = 9)  readonly buffer PGBBuf  { float data_pgb[];   };
 layout(binding = 10) readonly buffer NRepBuf { int   data_n_rep[]; };
 
 uint replay_count(uint seq_id) {
-    return uint(clamp(data_n_rep[seq_id], 0, int(p.n_pend)));
+    return uint(clamp(data_n_rep[seq_id], 0, int(p.keep >> 16)));
 }
 
 void replay_inputs(uint seq_id, uint head_id, uint iq1, uint t,
@@ -42,7 +47,7 @@ void replay_inputs(uint seq_id, uint head_id, uint iq1, uint t,
     v_off = seq_id * p.spv3 + t * p.spv2 + head_id * p.spv1;
     const uint g_off = seq_id * p.spg3 + t * p.spg2 + head_id * p.spg1;
     decay = exp(data_pgb[g_off]);
-    beta = data_pgb[g_off + p.n_pend * p.spg2];
+    beta = data_pgb[g_off + (p.keep >> 16) * p.spg2];
 }
 
 float replay_sum(const in float a, const in float b) {

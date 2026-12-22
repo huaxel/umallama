@@ -936,19 +936,21 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;
     uint32_t n_seqs;
-    uint32_t s_off;
     uint32_t sq1, sq2, sq3;
     uint32_t sk1, sk2, sk3;
     uint32_t sv1, sv2, sv3;
     uint32_t sb1, sb2, sb3;
-    uint32_t neq1, rq3;
+    uint32_t neq1_rq3;         // neq1 | (rq3 << 16)
     float scale;
     uint32_t K;
-    uint32_t n_pend, keep;     // replay: pending tokens per seq, write the state after the replay
+    uint32_t keep;             // bit0 keep, bit1 direct_state, bits 8..15 n_store, bits 16..31 n_pend
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    uint32_t spk_dst_off, spv_dst_off, spgb_dst_off, state_dst_off; // cache offsets in floats
 };
+
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) == 32 * sizeof(uint32_t));
 
 // mul_mat_vec_moe.comp. Offsets and strides are in elements (blocks for the weights).
 struct vk_op_moe_vec_push_constants {

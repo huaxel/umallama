@@ -254,6 +254,34 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     const bool keep = rs_replay_keep(cparams, n_seq_tokens);
 
+    // Vulkan can write the new pending inputs from the gated delta net shader itself. Only the scalar replay
+    // path (keep=true) has this variant; chunked prefill and other backends keep the CPY nodes.
+    const bool gdn_store_ok = [&] {
+        const char * e = getenv("LLAMA_GDN_STORE_FUSED");
+        if (e != nullptr && atoi(e) == 0) {
+            return false;
+        }
+        if (!keep || il < 0 || g->ne[0] != 1 || k->ne[0] != v->ne[0] || q->ne[1] != k->ne[1]) {
+            return false;
+        }
+        if (k->ne[1] > v->ne[1] || v->ne[1] % k->ne[1] != 0 || n_tokens > n_pend) {
+            return false;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
+        return rname != nullptr && std::strcmp(rname, "Vulkan") == 0;
+    }();
+
+    ggml_tensor * pend_k_dst  = nullptr;
+    ggml_tensor * pend_v_dst  = nullptr;
+    ggml_tensor * pend_gb_dst = nullptr;
+    if (gdn_store_ok) {
+        pend_k_dst  = ggml_view_4d(ctx0, ck,  S_k, H_k, n_pend, n_seqs, ck->nb[1],  ck->nb[2],  ck->nb[3],  kv_head*ck->nb[3]);
+        pend_v_dst  = ggml_view_4d(ctx0, cv,  S_v, H_v, n_pend, n_seqs, cv->nb[1],  cv->nb[2],  cv->nb[3],  kv_head*cv->nb[3]);
+        pend_gb_dst = ggml_view_4d(ctx0, cgb, g0,  H_v, 2*n_pend, n_seqs, cgb->nb[1], cgb->nb[2], cgb->nb[3], kv_head*cgb->nb[3]);
+    }
+
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
     // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
@@ -274,7 +302,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     };
 
     // the gdn op replays the kept pending tokens, then runs the new tokens
-    ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
+    ggml_tensor * result = gdn_store_ok
+        ? ggml_gated_delta_net_ext_store(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n,
+                                         pend_k_dst, pend_v_dst, pend_gb_dst, state_dst, keep)
+        : ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, pk, pv, pgb, inp->rep_n, keep);
 
     ggml_tensor * output = ggml_view_4d(ctx0, result, S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),
@@ -286,9 +317,10 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
             ggml_row_size(result->type, hparams.n_embd_s()),
             ggml_row_size(result->type, S_v*H_v*n_tokens*n_seqs));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
-
-    store_inputs();
+    if (!gdn_store_ok) {
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+        store_inputs();
+    }
 
     return output;
 }

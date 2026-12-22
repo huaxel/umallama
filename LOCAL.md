@@ -3752,3 +3752,12 @@ Verified on ROCm0:
 ## 2026-12-22 — synced to upstream llama.cpp 06a0bf671
 
 Merged the remaining 7 upstream commits after 7ccfbb8c0 (OpenCL pointer/view fixes, Metal build cleanup, upstream CUDA conv-state tiling, Intel Xe FA prefill, docs). Conflict in `ggml/src/ggml-cuda/fusion.cu` / `ssm-conv.cu`: upstream's token-tiled conv-state fusion is the same idea as our `a46d8021f`; kept our adaptive chunk implementation and matcher (upstream comment only). Verified on Vulkan: full op suite **27,988/27,988**, qwen4exp and qwen35moe arch tests pass; ROCm rebuilt (fusion.cu/ssm-conv.cu compile) and qwen4exp `2.29e-07`. Merge commit `673101a36`.
+
+## 2026-12-22 — fused GDN pending stores + direct state write (Vulkan decode replay)
+
+The scalar replay `GATED_DELTA_NET` shader now optionally writes both the replay-state output and the new pending inputs directly into the RS cache, eliminating the graph's state_dst CPY and the remaining pending-input CPY nodes on Vulkan `rs_replay` short ubatches (`keep=true`). Enabled by default; `LLAMA_GDN_STORE_FUSED=0` restores the old CPY graph.
+
+- `ggml_gated_delta_net_ext_store` passes views of the active cells' `spk/spv/spgb` and `ssm_states` cache rows as `src[10..13]` (`GGML_MAX_SRC` 10 -> 14, still 16-byte aligned). Vulkan packs the four cache subbuffers into one descriptor using relative float offsets in push constants; all four come from the same RS backend buffer.
+- Scalar shader writes new k/v/g/b while it already has them in registers, and writes the post-replay state directly to the state cache (`direct_state`, keep-only, K=1). `keep` packs bit0 keep / bit1 direct_state / bits8..15 n_store / bits16..31 n_pend; CM GDN shaders read the same packed struct (s_off derived).
+- Verification: full Vulkan op suite **27,988/27,988**, full Vulkan arch **176/176**, full CPU arch **166/166**, ROCm build + qwen4exp arch pass. Fused path engaged (`n_store=2/3`) and matched CPU reference in qwen4exp/qwen35moe Roundtrip and Mixed/multi-seq tests.
+- In-model Qwen4 MTP verify ledger (64-token decode, 32 verify blocks): off median **21,523.7 us**, CPY 341 us / GATED_DELTA_NET 530.7 us; on median **20,475.8 / 20,649.2 us**, CPY gone, GDN ~509 us. Served wall A/B on a clean round: off 102.03 -> on 104.37 tok/s (+2.3%); another off round was contaminated by load 8.5 and excluded. Clean in-model reduction ~4-5% of the verify pass; expected end-to-end gain ~2-3%.
