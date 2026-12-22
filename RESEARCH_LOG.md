@@ -1,0 +1,48 @@
+# ROCm optimization research log
+
+## 2026-12-22 - halo-box, Crucible, Strata, and Gufo survey
+
+Question: what can be borrowed from the other Strix Halo (`gfx1151`) engines to improve ROCm in `umallama-slim`, while keeping the upstream llama.cpp base?
+
+### Landed
+
+- `74e60fc5f` (ROCm GDN prefill): changed `gdn_cols_per_warp` from 4 to 8 in `ggml/src/ggml-cuda/gated_delta_net.cu`.
+  - `test-backend-ops perf` back-to-back old/new ROCm0: 16x128x2048/v2 `6348 -> 3302 us` (1.92x); 16x128x4096/v2 `22245 -> 9536 us` (2.33x); 32x128x1024/v1 `3271 -> 1780 us` (1.84x).
+  - Model pp4096: Qwen3.6 stock `2140.8/2107.8 -> 2197.1/2192.8 t/s` (+2.6/+4.0%); Qwen4 stock average `+1.7%` (3 of 4 warm pairs ahead).
+  - Correctness: `GATED_DELTA_NET` ROCm op tests `100/100`, `test-llama-archs -b ROCm0` `175/175`.
+  - `cols_per_warp=16` compiled but was slower (3648 vs 2378 us on 2048/v2), reverted.
+- `84c0d944d` records this survey in `LOCAL.md`.
+
+### halo-box/strix-llama.cpp
+
+Upstream is a llama.cpp fork with GPU branches beyond ggml-org upstream.
+
+- `rocm/mmq-q8-j128-rdna35`: RDNA3.5 Q8_0 J128 I64 split-wave tile (`645ec0c41`), Q8_1 preparation reuse across MMQ pairs (`81728ae54`), Q8_0 KV flash-attention tile (`0501a2170`).
+  - Ported the tile change to our tree and tested it: Q8_0 `m=2048 k=4096` `15.98 -> 18.67 TFLOPS`; stock Qwen3.6 pp4096 `+5%`; stock Qwen4 pp4096 `-2.5%` (different Q8_0 trunk shapes).
+  - Production Qwen4 vC and Qwen3.6 vE have no Q8_0 dense weights. Reverted the port rather than regress stock Qwen4; a shape-gated variant would need a second J128 config.
+- `hb/gfx1151-coder-prefill-2` / `hb/gfx1151-coder-decode-2`: RDNA3.5 K-quant decode matvec with in-kernel activation quantization, one-launch decode MoE router/top-k, FFN/attention norm fused into matvec, GQA8 head-dim-128 WMMA flash attention, f16 split partials. Strongest remaining ROCm decode/prefill candidates.
+- `hb/hip-gdn-fusion-revive`: `gdn_decode_fused_cuda` decode fusion with in-place state read; not present in our tree.
+- `rocm/longctx-stability`: DeepSeek HC pre/post on GPU, QSA uint32 block ids and 1M depth bounds.
+- Other halo-main PR commits include QSA prefill/decode with Q8_0 KV, GDN decode fusion, Q/K norm+RoPE fusion, and small decode weight prefetch.
+
+### Crucible
+
+Separate C++/HIP engine using EXL3/FP8 formats. Not directly patchable into GGUF llama.cpp, but portable ideas:
+
+- prefetch next weights into the 32 MB MALL on a side stream (reported 1.15-1.21x on small chains),
+- 16K-row prompt launches,
+- strict batch-row-invariance gates.
+
+### Strata
+
+Separate `.strata`/GGUF HIP engine. Its Strix Halo notes independently validate the GDN direction:
+
+- four lanes per column, two columns per lane, conv/norms fused,
+- GDN split over four blocks per head,
+- shared expert on a second stream,
+- top-k register threshold 4096,
+- gfx1151 hipBLASLt tuning table.
+
+### Gufo context
+
+Gufo's dedicated Qwen4 ROCm kernels (`GdnPrefillKernel`, fused SSM projection + conv, one-launch HC mixer, cooperative `SmallGemm`) motivated the GDN tiling change and remain the blueprint for the next ROCm sessions.
