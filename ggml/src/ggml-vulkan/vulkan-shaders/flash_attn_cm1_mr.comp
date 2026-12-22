@@ -79,11 +79,11 @@ shared f16vec4 vstage_sh[NSG * 16 * (KT / 4)];
 
 // skip the O rescale of a row block whose rows all kept their running max (eM == 1 exactly, so the
 // skipped multiply is an identity and the result is bit-identical); at depth the max rarely moves
-const bool MR_LAZY = (Flags & 512) != 0;
+const bool MR_LAZY = (Flags & 8192) != 0;
 // drop the loop-end barrier (hazard argument at the loop end)
-const bool MR_NOEB = (Flags & 1024) != 0;
+const bool MR_NOEB = (Flags & 16384) != 0;
 // issue the tile's V^T loads right after the S store, before the softmax barrier
-const bool MR_VPOST = (Flags & 2048) != 0;
+const bool MR_VPOST = (Flags & 32768) != 0;
 
 
 // 2-bit mask_opt state of 64-key block j for this workgroup's tokens
