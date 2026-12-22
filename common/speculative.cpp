@@ -212,6 +212,10 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    // optional draft extension: a later drafter can append tokens to a proposal already produced by another impl
+    virtual bool can_extend_draft() const { return false; }
+    virtual void extend_draft(llama_seq_id /*seq_id*/, const common_speculative_draft_params & /*dp*/, llama_tokens & /*result*/, int32_t /*max_total*/) {}
+
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -2702,6 +2706,38 @@ struct common_speculative_impl_ngram_simple : public common_speculative_impl {
         }
     }
 
+    bool can_extend_draft() const override { return true; }
+
+    void extend_draft(llama_seq_id /*seq_id*/, const common_speculative_draft_params & dp, llama_tokens & result, int32_t max_total) override {
+        if (result.empty() || dp.prompt == nullptr || config.size_ngram < 8) {
+            return;
+        }
+        llama_tokens history;
+        history.reserve(dp.prompt->size() + 1 + result.size() - 1);
+        history.insert(history.end(), dp.prompt->begin(), dp.prompt->end());
+        history.push_back(dp.id_last);
+        history.insert(history.end(), result.begin(), result.end() - 1);
+
+        llama_tokens ext = common_ngram_simple_draft(config, history, result.back());
+        if (ext.empty()) {
+            return;
+        }
+        int32_t cap = max_total;
+        if (dp.n_max > 0 && (cap <= 0 || dp.n_max < cap)) {
+            cap = dp.n_max;
+        }
+        if (cap > 0) {
+            if ((int32_t) result.size() >= cap) {
+                return;
+            }
+            const size_t room = (size_t) cap - result.size();
+            if (ext.size() > room) {
+                ext.resize(room);
+            }
+        }
+        result.insert(result.end(), ext.begin(), ext.end());
+    }
+
     void accept(llama_seq_id /*seq_id*/, uint16_t /*n_accepted*/, bool /*is_other*/) override {
         // noop
     }
@@ -3848,6 +3884,38 @@ void common_speculative_draft(common_speculative * spec) {
 
         if (n_drafting == 0) {
             break;
+        }
+    }
+
+    // Greedy-only extension: let later drafters append to a proposal that already exists.
+    // Skipped when candidate distributions are requested (probabilistic rejection needs
+    // one distribution per drafted token; n-gram drafters are point-mass proposals).
+    const int32_t max_total = common_speculative_n_max(spec);
+    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) dparams.size(); ++seq_id) {
+        auto & dp = dparams[seq_id];
+        if (dp.result == nullptr || dp.result->empty() || dp.result_q != nullptr) {
+            continue;
+        }
+        for (auto & impl : spec->impls) {
+            if (!impl->can_extend_draft() || impl.get() == spec->impl_last[seq_id]) {
+                continue;
+            }
+            if (max_total > 0 && (int) dp.result->size() >= max_total) {
+                break;
+            }
+            if (dp.n_max > 0 && (int) dp.result->size() >= dp.n_max) {
+                break;
+            }
+            const size_t before = dp.result->size();
+            {
+                common_time_meas tm(impl->t_draft_us, !impl->gen_perf);
+                impl->extend_draft(seq_id, dp, *dp.result, max_total);
+                impl->n_call_draft++;
+            }
+            if (dp.result->size() > before) {
+                impl->n_gen_drafts++;
+                impl->n_gen_tokens += dp.result->size() - before;
+            }
         }
     }
 
