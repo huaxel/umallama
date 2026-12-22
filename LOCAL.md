@@ -3679,3 +3679,15 @@ Remaining upstream candidates not ported: `66ec94166` fused MoE matvec kernels (
 the decode ledger, and our custom `mul_mm_id_glu/down` covers prefill), `6e5718293` bf16 activations
 (large, not needed for current weights), `298b8ae3f` small im2col rows (our custom im2col already covers
 Qwen4 PLE), `37ef73b56` device-lost handling (robustness, not perf).
+
+## Upstream sync (2026-12-22)
+
+Merged `ggml-org/llama.cpp` master `f685afc53` (187 commits) into `slim/upstream-20261216` as
+`7e3b2fe2e`; follow-up `9471de37f` restored conflict-resolution edits lost when the scratch worktree
+was removed (BF16-destination guard in `mul_mmq_cm1.comp`, `mul_mat_vec_pipeline_cols` array sizing,
+`GGML_TYPE_F32` arg in pipeline-map calls, `add_pattern_alloc_deps` size arg, non-const
+`can_quantize_y`). Validated: Vulkan ops 27,869/27,869, arch 458/458, backend-tensor and alloc pass.
+Qwen4-MTP steady decode improved (old 94.5-97.0 -> synced 100.9-101.2 t/s); first request pays extra
+one-time shaderc compile for new epilogue variants. Installed release `9471de37fc45-slim-20261222-013727`;
+live Qwen4 shortlist and coherent response verified. Note: our custom additions to the old monolithic
+`tests/test-backend-ops.cpp` were not migrated into upstream's split test files.
