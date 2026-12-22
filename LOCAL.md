@@ -3792,3 +3792,9 @@ Merged 11 upstream commits after 06a0bf671 (OpenCL/Metal/CUDA/CPU meta-view and 
 Upstream's `eab7ba7ff` multi_add gate is neutral here: `vulkaninfo` shows `shaderRoundingModeRTEFloat16 = true` on RADV Strix Halo, so `device->multi_add` was already enabled under the previous gate. Merge commit `aac12a1cf`, strided-conv fix `81f6e4722`.
 
 Update 2026-12-22 12:50: Unsloth's MTP card (`MTP/README.md`) benchmarks the updated head with 3 draft tokens (mean accepted length 3.07, 220.8 t/s vs 192.1 previous on a B200) and says "The gain comes from draft tokens 2 and 3, so use `--spec-draft-n-max` 2 or higher"; its command example uses 2. On this box only r0 has n3 ahead (115.3 vs 112.2, +2.8%) and the r1 outlier (96.95) remains unexplained; a clean 3-round n2/n3 comparison is queued via `/home/juan/bench36/q4-mtp-depth23-wait.py` and tracked as `TODO-433084fb`.
+
+Depth verification of the adopted `n-max 3` preset (updated MTP, production model, needles at 8/50/92%):
+- 17,457 tokens: n2 73.2 t/s / n3 104.0 t/s, needles 3/3 both
+- 52,065 tokens: n2 100.3 t/s / n3 111.2 t/s, needles 3/3 both
+- 116,328 tokens: n3 1509 t/s prefill / 91.5 t/s decode, needles 3/3, zero errors
+All runs restored production Qwen4 afterward.
