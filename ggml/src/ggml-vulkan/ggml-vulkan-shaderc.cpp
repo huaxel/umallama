@@ -55,7 +55,7 @@ private:
     }
 };
 
-shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, std::string & error,
+shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, bool optimize, std::string & error,
                                       const char * epilogue, size_t epilogue_size, size_t n_slots) {
     // The generator writes a header line followed by one NAME=VALUE macro per line.
     std::istringstream recipe(std::string(data, size));
@@ -83,7 +83,7 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
     options.SetTargetEnvironment(shaderc_target_env_vulkan, spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
     options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
     // spirv-opt workarounds for CM1 (#10734), BF16 (#15344), RoPE (#16860), and SPV_VALVE_mixed_float_dot_product.
-    if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
+    if (optimize && name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
         name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos &&
         name.find("mul_mm_id_glu") == std::string::npos && name.find("mul_mm_id_down") == std::string::npos &&
         name.find("coopmat_layout_check") == std::string::npos) {
@@ -133,7 +133,7 @@ shaderc::SpvCompilationResult compile_variant(size_t size, const char * data, st
     return result;
 }
 
-static uint64_t cache_hash(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots) {
+static uint64_t cache_hash(size_t size, const char * data, bool optimize, const char * epilogue, size_t epilogue_size, size_t n_slots) {
     uint64_t h = 1469598103934665603ULL;
     const auto mix = [&](const void * p, size_t n) {
         const auto * b = static_cast<const unsigned char *>(p);
@@ -146,6 +146,8 @@ static uint64_t cache_hash(size_t size, const char * data, const char * epilogue
     const uint32_t magic = 0x56504b31u; // "1KPV" cache format version
     mix(&magic, sizeof(magic));
     mix(&sources_hash, sizeof(sources_hash));
+    const unsigned char opt = optimize ? 1 : 0;
+    mix(&opt, sizeof(opt));
     mix(&n_slots, sizeof(n_slots));
     mix(data, size);
     mix(epilogue, epilogue_size);
@@ -225,9 +227,9 @@ static void cache_write(uint64_t key, const std::vector<uint32_t> & words) {
 
 } // namespace
 
-void ggml_vk_compile_shader_variant(size_t size, const char * data, const char * epilogue, size_t epilogue_size, size_t n_slots,
+void ggml_vk_compile_shader_variant(size_t size, const char * data, bool optimize, const char * epilogue, size_t epilogue_size, size_t n_slots,
                                     void (*receive)(void *, const uint32_t *, size_t, const char *), void * user) {
-    const uint64_t key = cache_hash(size, data, epilogue, epilogue_size, n_slots);
+    const uint64_t key = cache_hash(size, data, optimize, epilogue, epilogue_size, n_slots);
     std::vector<uint32_t> cached;
     if (cache_read(key, cached)) {
         receive(user, cached.data(), cached.size(), nullptr);
@@ -235,7 +237,7 @@ void ggml_vk_compile_shader_variant(size_t size, const char * data, const char *
     }
 
     std::string error;
-    auto result = compile_variant(size, data, error, epilogue, epilogue_size, n_slots);
+    auto result = compile_variant(size, data, optimize, error, epilogue, epilogue_size, n_slots);
     if (error.empty()) {
         std::vector<uint32_t> words(result.cbegin(), result.cend());
         cache_write(key, words);
