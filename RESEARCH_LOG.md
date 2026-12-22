@@ -47,3 +47,10 @@ Separate `.strata`/GGUF HIP engine. Its Strix Halo notes independently validate 
 ### Gufo context
 
 Gufo's dedicated Qwen4 ROCm kernels (`GdnPrefillKernel`, fused SSM projection + conv, one-launch HC mixer, cooperative `SmallGemm`) motivated the GDN tiling change and remain the blueprint for the next ROCm sessions.
+
+## Upstream CUDA/HIP MMVQ grouping (`e251ff1fd`, merged as `0e1076663`) on ROCm decode (2026-12-22)
+
+Same build, only `libggml-hip` swapped (pre-merge vs merged), `llama-bench -p 0 -n 128 -r 3 -fa 1`, arms
+interleaved nogroup/group/nogroup/group on an idle box. Qwen4 vC-mtp: 47.94/49.75 -> 50.59/50.25 t/s (~+3%,
+group arms also tighter, sd 0.6 vs 2-4.6). Qwen3.6-vE: 61.85/63.84 -> 63.10/63.10 t/s (neutral). Kept.
+Merge fix: the new grouping check now passes the weight shape to our 5-argument `ggml_cuda_should_use_mmvq`.
