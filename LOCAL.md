@@ -3892,3 +3892,13 @@ Ported halo-box `a10121f5f`: `flops_per_submit` now uses the current graph's flo
 
 - Model-level Qwen4 `llama-bench -p 62 -n 0 -b 62 -ub 62 -fa 1 -r 4` old vs new lib (host load ~7, ABAB):
   old `741.76 ± 28.42` / `742.88 ± 35.17` t/s vs new `640.25 ± 27.11` / `644.67 ± 22.59` t/s -> **1.16x** prefill throughput on 62-token prompt.
+
+## Reused-graph input race (halo `32ff5e5fa`): not reproduced, not ported (2026-12-22)
+
+halo adds a `ggml_backend_sched_synchronize` before writing inputs of a reused graph (iGPU reads host input
+buffers in place). Tested on Vulkan with Qwen3.5-2B: `llama-perplexity -c 2048 -ub 256` 6 chunks and
+`llama-server` 12,772-token prompts at `-ub 256` (45 reused graphs per request, 3 requests x 2 rounds):
+PPL and greedy output hashes bit-identical with `LLAMA_GRAPH_REUSE_DISABLE=1` and without. Vulkan
+`buffer_set_tensor` goes through `ggml_vk_buffer_write`, so no in-place race shows here. Revisit only if a
+backend with zero-copy host inputs is used. Trap: `build-vulkan/bin/llama-perplexity` was stale (12-21)
+against rebuilt libs and segfaulted even on `--version`; rebuild the specific tool target before use.
