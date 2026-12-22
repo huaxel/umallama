@@ -169,3 +169,18 @@ Tested changing the RDNA3.5 Q6_K threshold to use MMQ for all prefill batch size
 Qwen4 1456 -> 1474 t/s (+1.2%) but Qwen3.6-vE 2060 -> 2030 t/s (-1.5%). Not a clear win; reverted and
 kept the upstream threshold. Next prefill lead is the Q6_K dense path (rocBLAS vs MMQ tile tuning) rather
 than simply flipping the threshold.
+
+## ROCm prefill: `ROCBLAS_USE_HIPBLASLT=1` on gfx1151 (2026-12-22)
+
+The Q6_K dense prefill path goes through `ggml_cuda_mul_mat_cublas` (dequant Q6_K -> f16 + f16 GEMM), resolved
+by rocBLAS. Setting `ROCBLAS_USE_HIPBLASLT=1` dispatches those GEMMs to hipBLASLt. `llama-bench -p 4096
+-b 4096 -ub 2048 -fa 1 -r 2`, arms interleaved off/on/on/off:
+
+- Qwen4 hybrid-vC-mtp: off 1460.2 / 1465.8 -> on **1488.1 / 1492.8 t/s** (+2.0-2.2%, tight sd)
+- Qwen3.6-vE: off 2024.4 / 2079.1 -> on 2039.6 / 2044.6 t/s (neutral/mixed; within spread)
+- Quality check (Qwen4, 1 chunk 2048): PPL off 1.6557 +/- 0.08298, on 1.6547 +/- 0.08297 (inside spread).
+- Kernel trace confirms hipBLASLt kernels (`Cijk_Alik_Bljk_HHS_BH_...UserArgs...`) replace rocBLAS HB GEMMs.
+
+Not made a default in code; it is an environment switch (`ROCBLAS_USE_HIPBLASLT=1`) with a small Qwen3.6
+tradeoff on this ROCm 7.2.4 / hipBLASLt 1.2.2 stack. Strata ships gfx1151 tuning tables only for hipBLASLt
+1.4.0/1.4.1/1.5.0 (100400/100401/100500), not this 1.2.2 (100202), so no tuning table was applied.
