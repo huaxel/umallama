@@ -65,3 +65,9 @@ one-token decode except on near-ties inside that noise; this explains the late g
 toggling speculation. Making them bit-identical means running verify rows through the n=1 kernels
 (`NUM_COLS=1` matvec, no q6_K MMVQ), which is what makes batched verify cheap; not adopted. The test fails only
 on an argmax flip or NMSE > 1e-4, so it guards against a real verify-path bug, not this noise.
+
+## Larger prompt launches (Crucible's 16K-row launches): already refuted for Qwen4 on Vulkan
+
+Existing measurements, not re-run: `~/bench36/ub-sweep.log` (2026-12-21, Qwen4 vC, pp4096) b2048/ub2048
+2004.4, b4096/ub2048 1991.8, b4096/ub4096 1896.1 (-5%); `~/bench36/ubdepth.raw` (2026-12-20, two rotated
+rounds) ub 2048/3072/4096 level within +-1% at pp16384 and ub4096 1-4% slower at pp32768. ub 2048 stays.
