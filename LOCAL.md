@@ -3691,3 +3691,8 @@ Qwen4-MTP steady decode improved (old 94.5-97.0 -> synced 100.9-101.2 t/s); firs
 one-time shaderc compile for new epilogue variants. Installed release `9471de37fc45-slim-20261222-013727`;
 live Qwen4 shortlist and coherent response verified. Note: our custom additions to the old monolithic
 `tests/test-backend-ops.cpp` were not migrated into upstream's split test files.
+
+## ROCm build fixed (2026-12-22)
+
+The post-sync ROCm build failed in clang's `__clang_cuda_complex_builtins.h` (`use of undeclared identifier 'max'`) because CMake invoked hipClang directly without the wrapper `hipcc` force-includes. The working ROCm build uses:
+`CMAKE_HIP_FLAGS="--rocm-path=/tmp/rocmroot -include __clang_hip_runtime_wrapper.h"` in `nix develop .#rocm` (plus the existing `build-rocm` cache flags: `GGML_HIP=ON`, `AMDGPU_TARGETS=gfx1151`, `GGML_HIP_NO_VMM=ON`, `GGML_HIP_NO_VOPD=ON`, `GGML_HIP_MMQ_MFMA=ON`). With that, `build-rocm` compiles cleanly after the upstream sync. Verified: full ROCm arch suite **175/175**, `MUL_MAT_ID` **1761/1761**, qwen4exp/qwen35moe pass. (The earlier arch `attention.causal` error was just a stale old `test-llama-archs` binary; rebuilding it fixed it.)
