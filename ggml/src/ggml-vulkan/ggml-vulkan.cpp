@@ -20276,9 +20276,38 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             flops_cap = 2'000'000'000ULL * ctx->device->shader_core_count;
         }
     }
+    // Scale the threshold by this graph's own flops, not the previous graph's: a prompt ubatch that follows a
+    // 1-token decode otherwise gets decode_flops/40 and submits before almost every heavy node (~800 submits
+    // instead of ~25), which also slows the decode that follows. Graphs repeat (decode, MTP draft, prefill
+    // ubatches), so the flops are cached per graph shape (node count + token count of the first matmul) from
+    // the previous run of that shape; only a new shape is counted up front.
+    int64_t shape_tokens = -1;
+    for (int i = 0; i < cgraph->n_nodes && i < 64; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[1]) {
+            shape_tokens = node->src[1]->ne[1] * node->src[1]->ne[2];
+            break;
+        }
+    }
+    uint64_t graph_flops = 0;
+    bool shape_known = false;
+    if (shape_tokens >= 0) {
+        for (const auto & e : ctx->submit_shape_flops) {
+            if (e.n_nodes == cgraph->n_nodes && e.tokens == shape_tokens) {
+                graph_flops = e.flops;
+                shape_known = true;
+                break;
+            }
+        }
+    }
+    if (!shape_known) {
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            graph_flops += ggml_vk_get_node_flops(cgraph->nodes[i]);
+        }
+    }
     // small graphs gain nothing from splitting, each submit costs CPU time
-    uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
-        std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
+    uint64_t flops_per_submit = graph_flops < 1'000'000'000ULL ? 0 :
+        std::clamp(graph_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
     auto const submit_after = [&](int start, int end) {
         if (ctx->device->serialize_submissions && !ctx->device->device_lost) {
@@ -20770,6 +20799,21 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_flops = total_flops;
+    if (shape_tokens >= 0) {
+        vk_submit_shape * slot = nullptr;
+        for (auto & e : ctx->submit_shape_flops) {
+            if (e.n_nodes == cgraph->n_nodes && e.tokens == shape_tokens) {
+                slot = &e;
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            slot = &ctx->submit_shape_flops[ctx->submit_shape_next++ % 8];
+            slot->n_nodes = cgraph->n_nodes;
+            slot->tokens  = shape_tokens;
+        }
+        slot->flops = total_flops;
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait

@@ -3856,3 +3856,8 @@ Ported halo-box `6d5d75b3b`: when every node assigned to `backend_cpu` is only `
 
 Interleaved A/B on Qwen4-MTP (`hybrid-vC-mtp.gguf`, `-p 4096 -n 128 -b/-ub 2048 -fa 1 -ctk/-ctv q8_0 -r 2`, CPU load 8-11, same binary):
 old (`LLAMA_CPU_LIGHT=0`) prefill 1955.0 / 1935.7 t/s, decode 64.4 / 66.2 t/s; new 1993.7 / 2005.1 t/s (+2.2-3.6%), decode 66.8 / 67.4 t/s (+1-4%). Full Vulkan arch suite passed; CPU arch suite passed.
+
+
+## 2026-12-22 — Vulkan submit threshold from current graph shape (halo a10121f5f)
+
+Ported halo-box `a10121f5f`: `flops_per_submit` now uses the current graph's flops (cached per shape: node count + first-matmul token count) instead of `ctx->last_total_flops` from the previous graph. On Qwen4-MTP production model, a 1500-token prompt following decode previously used the decode graph's flops/40 and issued **725 submits**; the new threshold issues **24**. Same binary A/B showed the prefill wall time within noise under CPU load 5-8, but the submit count reduction is deterministic; observed decode/prefill outputs unchanged. Verified: Vulkan `qwen4exp` and `qwen35moe` arch passed, full Vulkan op suite passed.
