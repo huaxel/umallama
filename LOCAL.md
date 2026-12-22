@@ -3902,3 +3902,13 @@ PPL and greedy output hashes bit-identical with `LLAMA_GRAPH_REUSE_DISABLE=1` an
 `buffer_set_tensor` goes through `ggml_vk_buffer_write`, so no in-place race shows here. Revisit only if a
 backend with zero-copy host inputs is used. Trap: `build-vulkan/bin/llama-perplexity` was stale (12-21)
 against rebuilt libs and segfaulted even on `--version`; rebuild the specific tool target before use.
+
+## MTP draft-head cost on short prompts: negligible, no change (2026-12-22)
+
+Qwen4 production model (vC + q5_K head + updated MTP), `--spec-type draft-mtp` vs none, otherwise identical
+served flags; 3 prompts of 21-23 tokens, `n_predict=1`, `cache_prompt=false`, arms none/spec/spec/none on a
+quiet box (GPU 0%, load 2.3). Steady-state prompt time (2nd/3rd request per server): none 103.3-106.6 ms,
+spec 113.8-117.7 ms, i.e. ~+10.5 ms per request for the draft context's catch-up pass. That is about one
+decoded token at ~100 t/s, against +45% decode from MTP, so the draft head stays on. The first request per
+server process is slower with spec (414-636 ms vs 177-182 ms) because the draft graphs are built then; this is
+paid once per load. Harness: `~/bench36/mtp_prompt_cost.py`, waiter `~/bench36/mtp-prompt-wait.sh`.
