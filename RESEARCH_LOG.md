@@ -727,3 +727,26 @@ selected-key attention port (1.8x slower with half the work).
 Rule for the rest of the campaign: **use the per-op decomposition to find where time is spent, never to
 size a prize.** Size a prize with a wall-clock A/B of the candidate change, and treat any claimed gain
 below ~5% of the total as unproven until such an A/B exists.
+
+### 2026-12-23: the engine gap grows with depth (provisional)
+
+Wall-clock only, per the sizing rule: Qwen4 hybrid-vC-mtp, `llama-bench -p 2048 -d N -b/-ub 2048 -fa 1
+-ctk/-ctv q8_0 -r 2`, interleaved um/hb/hb/um per depth (`/tmp/gap-depth.sh`, one complete round):
+
+| depth | ours | halo-box | halo ahead |
+|---:|---|---|---:|
+| 4K | 2013, 1790 | 2159, 2004 | ~9% |
+| 32K | 1787, 1802 | 2039, 1993 | ~12% |
+| 64K | 1594, 1669 | 1854, 1849 | ~13.5% |
+
+A second run (`/tmp/gap2.sh`) agreed at 64K on its one clean pair (1528 vs 1699, +11%); its other halo arms
+had +-330 and +-1093 spread from a host-load spike to 25 and are discarded. Both runs had load 9-25.
+
+Reading: a gap that widens with context is the signature of attention, so the interleaved family split
+(attention +45 ms at 4K) points the same way. The 4K figure is larger than the 2-5% from `pp4096` runs;
+treat the absolute numbers as provisional until a lower-load repeat, but the *direction* - growing with
+depth - is consistent across both rounds and every clean pair.
+
+Consequence: the remaining gap is not a fixed per-pass overhead, and nothing on the roadmap other than the
+deep-context attention path scales with depth. The selected-key port remains refuted on its own measured
+evidence (docs/QSA_SEL_ATTENTION.md); what halo does differently at depth still needs to be identified.
