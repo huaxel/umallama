@@ -237,6 +237,13 @@ struct test_gated_delta_net : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        // Vulkan RDNA3 chunked prefill (gdn_chunk_prep/scan.comp, S_v 128, >= 64 tokens): f16 WMMA operands with f32
+        // accumulation, ~1.6-1.9e-7 NMSE flat from 64 to 4097 tokens instead of the exact f32 recurrence (halo-box's bound)
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0 &&
+            head_size == 128 && n_seq_tokens >= 64 && !kda) {
+            // correlated q/k stress the f16 (I + A)^-1 of each chunk: 2.4e-6 measured
+            return std::max(test_case::max_nmse_err(backend), correlated ? 5e-6 : 5e-7);
+        }
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
         }

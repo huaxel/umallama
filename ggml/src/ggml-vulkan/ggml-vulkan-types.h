@@ -1092,6 +1092,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_mul_small_f32;  // RMS_NORM + MUL + MUL (gated norm)
     vk_pipeline pipeline_rms_norm_scale_small_f32;    // RMS_NORM + SCALE (GDN q/k l2 norm)
     vk_pipeline pipeline_rms_norm_mul_sigmul_small_f32_f16; // RMS_NORM + MUL + SIGMOID + MUL + CPY(f16)
+    vk_pipeline pipeline_gdn_chunk_prep, pipeline_gdn_chunk_scan;   // chunked GDN prefill (RDNA3 RADV wave32)
+    uint32_t gdn_chunk_scan_nsplit = 1;
     vk_pipeline pipeline_rms_norm_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;

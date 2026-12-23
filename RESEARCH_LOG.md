@@ -314,3 +314,16 @@ Qwen4 hybrid-vC-mtp pp4096 (interleaved): 2056/2051 -> 2122/2122 t/s (+3.3%); ho
 Per pass: norm + sigmoid-mul + ssm_out 95.3 ms -> 65.1 ms. Decode unchanged (16.30 ms/token). Qwen3.6-vE neutral (2683 vs 2686).
 PPL c512x2: Qwen4 11.609 -> 11.571, Qwen3.6 19.659 -> 19.725 (both inside +/-1.4 / +/-2.7).
 Checks: full Vulkan op suite 28083/28083, qwen4exp/qwen35moe/qwen35 arch OK.
+
+## 2026-12-23 halo chunked GDN prefill (stage 1: non-replay path)
+
+Ported halo's gdn_chunk_prep/scan.comp (RDNA3 RADV wave32 hand-built WMMA fragments, CL=32). Our RDNA3 GDN at a 2048
+ubatch was the sequential scan (cm_min_tokens 4096 keeps the upstream chunked cm kernel off). Taken for GDN ops without
+replay sources, S_v 128, scalar gate, K == 1, >= 64 tokens. GGML_VK_DISABLE_GDN_CHUNK2=1 keeps the scan.
+- GDN per 2K chunk on Qwen4: 50.0 -> 35.1 ms (halo's bare kernel 39.6 ms on its tree).
+- pp4096 (interleaved): Qwen4 2128/2117 -> 2160/2235 t/s, Qwen3.6-vE 2747 -> 2879 (+4.8%).
+- Accuracy: f16 WMMA operands, NMSE 1.6-1.9e-7 flat 64..4097 tokens (2.4e-6 on correlated q/k); test bound 5e-7
+  (5e-6 correlated) on Vulkan for these shapes, as halo. Qwen4 PPL c2048x4 6.631 -> 6.641 (+/-0.26).
+- NOT active in production: served MTP builds the replay/pending-store GDN variant for every ubatch (rs_replay), which
+  this kernel does not handle. Halo avoids it by building a plain K=1 GDN for wide ubatches. Stage 2 = replay support.
+- Folds still to port: q/k l2 norm (RMS_NORM_SCALE, ~10 ms) and conv + SiLU (~21 ms) into the chunk loads.
