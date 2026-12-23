@@ -256,3 +256,26 @@ The main umallama charges:
 Closing the gap is not a flag change; highest-value next step is the QSA selected-key kernel port
 (or the dense prefetch stack if prioritizing Qwen3.6/Qwen4 GEMMs). Profile logs in /tmp only; no
 production or source change this pass.
+
+## 2026-12-23 halo-box dense prefetch GEMM port: tried, not shipped
+
+Ported halo `ac0e4bef1` (register-prefetch f16-B KHR coopmat tile, `mul_mm_pf_funcs.glsl`) plus the `c9c5d812a` wave32
+retile for dense q4_K/q5_K/q6_K/iq4_xs GEMMs (k >= 1024, n >= 32), routed off int8 MMQ. Correctness: 413/413 MUL_MAT
+k-quant cases plus new routed-shape cases, qwen4exp/qwen35moe/qwen35 arch OK. WIP saved as
+`~/bench36/vk-dense-prefetch-port-WIP.patch`; tree reverted.
+
+Op level (n=2048, quiet box, 3 rounds): q5_K 12288x2048 0.90x, q5_K 8192x2048 0.91x, q4_K/q6_K m=512 0.89-0.93x of int8
+time, but q6_K m=2048 k=4096 1.26x, q6_K m=256 k=8192 1.13x (q6_K then gated to m<=1024, k<=2048). Halo's own build matches
+these numbers (q5_K 12288: halo 3.87 ms vs ours-pf 4.05 vs int8 4.43), so the halo dense GEMM lead is this tile.
+
+Model level is placement-sensitive and NOT a safe default:
+- Qwen4 pp4096 +0.8..2.5%, Qwen3.6-vE +1.4..1.6%.
+- Qwen3.8-27B (q5_K/iq4_xs dense): pp2048 +6.5%, pp4096 with q4_0 KV +5.8%, but pp4096 with q8_0 or f16 KV **-21%**
+  (441 -> 350 t/s, 3 rounds either order). Same pipelines, same scratch sizes, no clock/thermal change (2.87-2.90 GHz).
+- `GGML_VK_PREFER_HOST_MEMORY=1` makes the pf arm slow in every configuration (345-354 t/s) while int8 stays at 445;
+  op level q5_K 17408x5120 goes 14.5 ms -> 20.8 ms with host memory. So the pf tile is fast only when its buffers land
+  in the 512 MiB VRAM carveout and ~35% slower from GTT (4K-page / TLB sensitive access pattern; int8 MMQ is not).
+  Carveout residency is allocation-order luck near its cap, so the win is not reproducible across KV/ctx settings.
+
+Shipping it requires fixing the GTT sensitivity (e.g. halo's XL 256x256 tier which halves staged elements, or a
+B-tile access order that is TLB-friendly), then re-measuring with PREFER_HOST_MEMORY as the worst case.
