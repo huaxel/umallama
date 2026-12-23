@@ -2420,6 +2420,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         // a fully offloaded model leaves the CPU backend only the token embedding lookup: more threads gain nothing
         // there, and their polling after every graph takes power from an integrated GPU
         cpu_light = false;
+        // LLAMA_CPU_LIGHT: =0: keep all CPU threads even when the CPU backend only does lookups for a fully offloaded model
         const char * cpu_light_env = getenv("LLAMA_CPU_LIGHT");
         const bool cpu_light_enabled = cpu_light_env == nullptr || atoi(cpu_light_env) != 0;
         if (cpu_light_enabled && backend_cpu != nullptr) {
@@ -3578,6 +3579,7 @@ llm_graph_result * llama_context::get_gf_res_prev() {
 
 bool llama_context::graph_alt_want(const llama_ubatch & ubatch) {
     if (galt.mode < 0) {
+        // LLAMA_MTP_GRAPH_SLOT: =0: run the MTP catch-up graph on the main scheduler instead of its own graph slot
         const char * e = getenv("LLAMA_MTP_GRAPH_SLOT");
         galt.mode = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && !(e && atoi(e) == 0) ? 1 : 0;
         if (galt.mode == 1) {

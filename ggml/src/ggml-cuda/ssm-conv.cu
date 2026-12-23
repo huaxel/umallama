@@ -238,6 +238,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
     }
     // the fused path has no upper bound on n_t, so the token offset and the strides must fit the launch
     GGML_ASSERT(silu_dst->nb[2] <= INT32_MAX && conv_w->nb[1] <= INT32_MAX);
+    // GGML_CUDA_SSM_CONV_CHUNK: =<n>: tokens per chunk of the fused conv-state kernel, clamped to [4, 4096] (tuning)
     if (const char * env = getenv("GGML_CUDA_SSM_CONV_CHUNK")) {
         // strtol saturates instead of overflowing, and the clamp keeps chunk >= d_conv - 1
         chunk = (int) std::min<long>(std::max<long>(strtol(env, nullptr, 10), 4), 4096);

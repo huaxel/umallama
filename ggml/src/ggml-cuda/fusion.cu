@@ -288,6 +288,7 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+    // GGML_CUDA_DISABLE_MMQ_FUSION: set: never fuse the gate/up MMQ pair with its GLU (A/B escape hatch)
     if (getenv("GGML_CUDA_DISABLE_MMQ_FUSION")) {
         return false;
     }

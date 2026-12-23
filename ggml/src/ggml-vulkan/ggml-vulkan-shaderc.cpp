@@ -155,10 +155,12 @@ static uint64_t cache_hash(size_t size, const char * data, bool optimize, const 
 }
 
 static std::string cache_dir() {
+    // LLAMA_VULKAN_SHADER_CACHE: =0: disable the on-disk SPIR-V cache for runtime-compiled shaders
     const char * disable = getenv("LLAMA_VULKAN_SHADER_CACHE");
     if (disable && strcmp(disable, "0") == 0) {
         return {};
     }
+    // LLAMA_VULKAN_SHADER_CACHE_DIR: =<dir>: location of the SPIR-V cache, default $XDG_CACHE_HOME (or ~/.cache)/llama.cpp/vulkan-shaders
     const char * dir = getenv("LLAMA_VULKAN_SHADER_CACHE_DIR");
     if (dir && *dir) {
         return dir;

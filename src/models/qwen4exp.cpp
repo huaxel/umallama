@@ -440,6 +440,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     }();
     const bool hc_norm_f16 = hc_norm_f16_env < 0 ? hc_f16_device_ok : hc_norm_f16_env != 0;
     static const int64_t hc_xn_pad = [] {
+        // LLAMA_HC_XN_PAD: =<n>: f16 elements of row padding for the HC norm output, rounded down to 8, default 128 (tuning)
         const char * e = getenv("LLAMA_HC_XN_PAD");
         return e ? (int64_t) (std::clamp(atoi(e), 0, 4096) & ~7) : (int64_t) 128;
     }();

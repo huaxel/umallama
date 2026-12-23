@@ -4295,10 +4295,12 @@ std::vector<llama_token> llama_vocab::impl::tokenize(
                 }
 
                 static const bool check_cache = [] {
+                    // LLAMA_TOK_CACHE_CHECK: =1: re-tokenize every tokenizer-cache hit and compare (verification)
                     const char * p = getenv("LLAMA_TOK_CACHE_CHECK");
                     return p && strcmp(p, "1") == 0;
                 }();
                 static const bool trace_cache = [] {
+                    // LLAMA_TOK_CACHE_TRACE: set and not 0: log tokenizer-cache hits and misses (diagnostics)
                     const char * p = getenv("LLAMA_TOK_CACHE_TRACE");
                     return p && strcmp(p, "0") != 0;
                 }();

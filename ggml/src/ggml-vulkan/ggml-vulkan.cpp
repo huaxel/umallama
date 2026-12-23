@@ -4597,6 +4597,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f32, "rms_norm_set_rows_f32_f32", RMS_SHADER(rms_norm_set_rows_f32_f32), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_set_rows_f32_f16, "rms_norm_set_rows_f32_f16", RMS_SHADER(rms_norm_set_rows_f32_f16), "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, rms_set_rows_block_size, rms_unroll}, 1, true, rms_subgroups);
     if (device->subgroup_arithmetic && device->subgroup_size >= 32 && 256 % device->subgroup_size == 0 &&
+        // GGML_VK_DISABLE_RMS_NORM_SMALL: set: do not build the one-subgroup-per-row short RMS norm pipelines (n <= 256) or their fusions
         getenv("GGML_VK_DISABLE_RMS_NORM_SMALL") == nullptr) {
         // rms_norm_small.comp: one subgroup per row; pin the subgroup size the host counts rows with
         const uint32_t sg = device->subgroup_size_control ? device->subgroup_size : 0;
@@ -5689,6 +5690,7 @@ static bool ggml_vk_check_coopmat_rdna3_layout(vk_device & device) {
     if (!device->pipeline_coopmat_layout_check[0] || !device->pipeline_coopmat_layout_check[1]) {
         return false;
     }
+    // GGML_VK_FORCE_NO_MANUAL_FRAG: set: treat the RDNA3 coopmat fragment-layout check as failed, disabling the manual-fragment shaders
     if (getenv("GGML_VK_FORCE_NO_MANUAL_FRAG")) {
         GGML_LOG_WARN("ggml_vulkan: %s: GGML_VK_FORCE_NO_MANUAL_FRAG set, treating the cooperative-matrix layout check as failed\n",
                       device->name.c_str());
@@ -12459,6 +12461,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         return e ? atoi(e) : -1;
     }();
     static const int fa_mr_h_env = [] {
+        // GGML_VK_FA_MR_H: =<n>: heads per workgroup of the multi-row FA kernel; unset or 0 = 2 for an even GQA ratio, else 1
         const char * e = getenv("GGML_VK_FA_MR_H");
         return e ? atoi(e) : 0;
     }();
@@ -12540,6 +12543,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                    (fa_mr_noeb  ? FA_FLAG_MR_NOEB  : 0) |
                                    (fa_mr_vpost ? FA_FLAG_MR_VPOST : 0);
         static const bool fa_mr_log = [] {
+            // GGML_VK_FA_MR_LOG: =1: log the shape of each multi-row FA dispatch (diagnostics)
             const char * e = getenv("GGML_VK_FA_MR_LOG");
             return e != nullptr && atoi(e) != 0;
         }();
@@ -16769,6 +16773,7 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
     const bool k_is_wide = k * 8 >= ncols || k >= 128;
     static const int force_radix = [] {
+        // GGML_VK_TOPK_RADIX: =1: always use radix-select top-k, =0: only when no other top-k pipeline fits; unset picks by k and row width
         const char * e = getenv("GGML_VK_TOPK_RADIX");
         return e != nullptr ? atoi(e) : -1;
     }();
@@ -19204,6 +19209,7 @@ static bool ggml_vk_match_fa_out_gate(const ggml_cgraph * graph, const std::arra
 }
 
 static bool ggml_vk_can_fuse_fa_out_gate(const ggml_cgraph * graph, int i) {
+    // GGML_VK_DISABLE_FA_OUT_GATE: set: keep the attention output gate (sigmoid * FA output) as separate nodes
     static const bool disabled = getenv("GGML_VK_DISABLE_FA_OUT_GATE") != nullptr;
     return !disabled && i + 5 < graph->n_nodes && ggml_vk_match_fa_out_gate(graph, { i, i+1, i+2, i+3, i+4, i+5 });
 }
@@ -19242,6 +19248,7 @@ bool ggml_vk_can_fuse_hc_post_sigmoid_gate(const struct ggml_cgraph * cgraph, in
 
 static bool ggml_vk_can_fuse_hc_post_sigmoid_gate_norm(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool with_cpy) {
     static const bool enabled = [] {
+        // GGML_VK_HC_POST_NORM: =0: do not fuse the HC post sigmoid gate with the following RMS norm
         const char * e = getenv("GGML_VK_HC_POST_NORM");
         return e == nullptr || atoi(e) != 0;
     }();
@@ -19343,6 +19350,7 @@ static bool ggml_vk_gdn_norm_f16_wiring(const ggml_cgraph * g, int i) {
 }
 
 static bool ggml_vk_gdn_norm_f16_reject(const char * why) {
+    // GGML_VK_FUSION_DEBUG: set: log once why each candidate fusion was rejected (diagnostics)
     static const bool dbg = getenv("GGML_VK_FUSION_DEBUG") != nullptr;
     static std::set<std::string> seen;
     if (dbg && seen.insert(why).second) {
@@ -19646,6 +19654,7 @@ static constexpr int64_t ssm_conv_direct_min_tokens = 8;
 
 static bool ggml_vk_ssm_conv_direct_enabled() {
     static const bool on = [] {
+        // GGML_VK_SSM_CONV_DIRECT: =0: disable the direct conv that reads the concat in place (CONCAT_SSM_CONV_SILU / CONCAT_TAIL)
         const char * e = getenv("GGML_VK_SSM_CONV_DIRECT");
         return e == nullptr || atoi(e) != 0;
     }();
@@ -19891,6 +19900,7 @@ static void ggml_vk_gdn_qk_norm_prepass(ggml_backend_vk_context * ctx, const ggm
     ctx->gdn_qk.clear();
     ctx->gdn_qk_skip.clear();
     if (ctx->device->disable_fusion || ctx->device->pipeline_gdn_chunk_prep == nullptr ||
+        // GGML_VK_GDN_QK_NORM: =0: keep the GDN q/k l2 norms as their own nodes instead of folding them into the chunked GDN prep
         (getenv("GGML_VK_GDN_QK_NORM") != nullptr && atoi(getenv("GGML_VK_GDN_QK_NORM")) == 0)) {
         return;
     }
@@ -20017,6 +20027,7 @@ static int ggml_vk_gdn_conv_fold_structural(const ggml_backend_vk_context * ctx,
 
 static void ggml_vk_gdn_conv_fold_prepass(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
     ctx->gdn_cf.clear();
+    // GGML_VK_GDN_CONV_FOLD: =0: keep the GDN conv + SiLU as their own nodes instead of folding them into the chunked GDN prep
     if (ctx->gdn_qk.empty() || (getenv("GGML_VK_GDN_CONV_FOLD") != nullptr && atoi(getenv("GGML_VK_GDN_CONV_FOLD")) == 0)) {
         return;
     }
@@ -21334,6 +21345,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_hc_up_mix_skip = cgraph->nodes[i + hc_skip];
                 ctx->fused_hc_up_mix_gemm = cgraph->nodes[i];
                 fusion_string = "HC_UP_MIX";
+                // GGML_VK_HC_UP_MIX_LOG: set: log the first two HC_UP_MIX fusions taken (diagnostics)
                 if (getenv("GGML_VK_HC_UP_MIX_LOG") != nullptr) {
                     static int n_hc = 0;
                     if (n_hc++ < 2) {
