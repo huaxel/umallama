@@ -65,6 +65,15 @@ A llama.cpp fork, so items here are patches, not ports.
    and about 42 ms behind halo-box. Cost: high, and three earlier attempts
    failed on the graph plumbing rather than the kernel. Do not start it before
    1 and 2, and before the long-context question below is answered.
+   Long-context answer (2026-12-23, RESEARCH_LOG): the call grows 12.9 -> 27.1 ->
+   29.4 ms at 4K / 32K / 64K with its row count fixed, because every 2-token
+   group re-reads its cells from DRAM once the K/V working set passes the 32 MB
+   MALL (~165-180 GB/s effective at 32K+). The lists are already in cell order and
+   wider union groups already lost 2x, so a mask-free kernel alone does not
+   address the deep-context cost. Cheaper first step, already in the tree as an
+   opt-in: `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` stops doubling the re-read bytes
+   with a whole-cache f16 copy past the MALL. Measure it at 4K/32K/64K, then
+   decide whether a kernel that cuts bytes per re-read is still worth porting.
 
 ## Gufo
 
