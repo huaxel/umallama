@@ -76,9 +76,12 @@ A llama.cpp fork, so items here are patches, not ports.
    `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` leaves 4K unchanged (16-19 ms), makes the
    32K call 1.38x faster (32-35 -> 22-25 ms) and the 64K call 1.6x faster
    (34-44 -> 24-30 ms), every arm ordered. That is ~160 ms of a 64K pass (~10%),
-   so the staging copy, not the gather, is what depth costs. Remaining: the
-   model-level arm queued in `q4-ab2-wait.sh`; then this is the first lever to
-   land here, ahead of any selected-key kernel.
+   so the staging copy, not the gather, is what depth costs. **Model level: null.**
+   Six interleaved arms at `pp2048 @ d32768` give 1742.26 vs 1746.57 t/s (+0.25%).
+   The op case is query-starved (16 queries per list), so there the copy is the
+   whole call; a 2048-token prefill amortises it to under 1% of the pass. Not a
+   deep-context lever - keep it off, and treat op-level FA shares as valid only at
+   the model's query count. Narrow prompts at depth remain unmeasured.
 
 ## Gufo
 
