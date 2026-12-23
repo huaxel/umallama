@@ -694,3 +694,36 @@ Checked the live `/etc/halo-box/models.ini` against the recorded optima and agai
 No drift found. Worth repeating after any release install, because all three failure modes are silent:
 a missing shortlist refuses the row list with one warning among hundreds of lines, a missing model falls
 back to the next catalog entry, and an empty cache just makes the first request slow.
+
+### 2026-12-23: the interleaved profiles confirm the gaps - and show why the attribution cannot be trusted
+
+Ran the four-arm interleaved comparison (`~/bench36/q4-profile-ab.sh`: um, halo, halo, um, same session,
+`pp4096 ub2048`, load 9-13, card otherwise free). The decomposition is stable to ~1 ms across pairs:
+
+| family | pair 1 (ours/halo) | pair 2 | gap |
+|---|---|---:|---:|
+| attention | 112.8 / 67.3 | 113.2 / 67.6 | **+45.5 / +45.6** |
+| MoE gate/up pair | 133.9 / 77.6 | 132.8 / 77.1 | **+56.3 / +55.7** |
+| GDN/conv/norm | 81.6 / 70.5 | 81.2 / 70.5 | +11.1 / +10.7 |
+| HC chain | 125.2 / 143.6 | 125.6 / 143.1 | -18.4 / -17.5 |
+| MoE down | 94.8 / 103.8 | 94.5 / 103.9 | -9.0 / -9.4 |
+| dense GEMM | 356.8 / 378.3 | 362.3 / 378.3 | -21.5 / -16.0 |
+| TOTAL | 1001.5 / 951.7 | 1007.3 / 950.7 | +49.8 / +56.6 |
+
+So the gaps are reproducible, and the +50 ms total matches the llama-bench A/B (2-5%). What is *not*
+reproducible is what any single op costs:
+
+- In one in-model pass the **same label** `PAIR_SWIGLU_F32 iq4_xs m=512 n=8 k=2048 batch=2048` appears at
+  **7,937 us and 3,943 us** - a factor of two - while the q4_K label sits at 3,397 us.
+- The same q4_K call runs **2,267 us** in `test-backend-ops` at the model's exact shape (30.3 TFLOPS).
+- The dense GEMM, by contrast, agrees between the two instruments: 3,686 us in-model vs 3,450 op-level.
+
+So the instrument behaves for long, bandwidth-bound nodes and misattributes for the short, dispatch-heavy
+ones - which is precisely the set (MoE pair, attention, elementwise) that four successive targets were
+chosen from. Each of those looked like a 1.5-3% prize in the decomposition and measured null when
+implemented: the conv fold (-0.8%), the dequant cap (+0.25%), the f16 MoE chain (a wash), and the
+selected-key attention port (1.8x slower with half the work).
+
+Rule for the rest of the campaign: **use the per-op decomposition to find where time is spent, never to
+size a prize.** Size a prize with a wall-clock A/B of the candidate change, and treat any claimed gain
+below ~5% of the total as unproven until such an A/B exists.
