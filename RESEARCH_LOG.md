@@ -574,3 +574,35 @@ Consequence: keep it (correct - PPL identical, op and arch tests green, and the 
 exposed is fixed), but stop crediting a gain, and do not look for the remaining prefill gap in conv.
 Rule for the rest of the campaign: before porting a fusion, divide its profiled share by the pass it
 was measured in and compare that with the box's noise floor.
+
+### 2026-12-23: the remaining pp4096 gap is MoE gate/up and attention, not the HC chain
+
+Decomposed the two stored same-state profiles (`/tmp/s1-{um,halo}-full.txt`, one session, Qwen4,
+`pp4096 ub2048 q8_0`) by op family. Totals 1054.6 vs 1006.2 ms:
+
+| family | ours | halo | gap |
+|---|---:|---:|---:|
+| attention | 117.8 | 69.4 | **+48.4** |
+| MoE gate/up pair | 137.2 | 86.5 | **+50.7** |
+| GDN / conv / norm | 88.8 | 74.5 | +14.3 |
+| HC chain | 132.7 | 151.9 | -19.2 |
+| MoE down / reduce | 96.4 | 106.0 | -9.6 |
+| dense GEMM | 371.0 | 393.6 | -22.6 |
+| add / cpy / rows | 47.9 | 51.6 | -3.7 |
+
+This retires roadmap item 1 (HC + MoE epilogue, "~15% of a pass, largest single target"): the HC chain
+is 12.6% of our pass but **19.2 ms faster than halo's**, so it is not a gap at all. The gap is attention
+(48.4) plus the MoE gate/up pair (50.7), offset by our GEMM and HC wins.
+
+The pair difference is a kernel difference, not a shape difference - identical `MUL_MAT_ID q4_K m=512 n=8
+k=2048 n_expert=256 batch=2048` on 24 calls:
+
+| op | us/call | TFLOPS |
+|---|---:|---:|
+| ours `MUL_MAT_ID_PAIR_SWIGLU_F32` | 3170.9 | 10.83 |
+| halo `MUL_MAT_ID_PAIR_SWIGLU` | 2486.6 | 13.81 |
+
+27% at the same shape (q5_K: 4468.9 vs 3831.2, 17%). Our down projection is faster than theirs
+(2395.6 vs 2682.6), so this is specific to the gate/up + SwiGLU step, and it is the largest closeable
+item left: ~27 ms on q4_K alone, against a dense-kernel ceiling of ~8.6 TF at this shape, i.e. the op
+is already above dense and halo shows 13.8 is reachable.
