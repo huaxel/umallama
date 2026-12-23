@@ -630,3 +630,29 @@ Next step, scoped: make the Qwen4 MoE path emit the f16 projections so the 5-nod
 measure the pair op at `q4_K m=512 n=8 k=2048 batch=2048` (`10.83 -> 13.81 TF` is the ceiling halo
 demonstrates) and the model at `pp4096`. Expected ceiling ~27 ms/pass on q4_K plus 4-5 on q5_K, i.e.
 ~3% of a pass - above this box's noise floor, unlike the two items closed above.
+
+#### The f16-chain hypothesis is refuted, and the +50.7 ms pair gap is suspect
+
+Added the model's exact MoE gate/up shape to the perf set (`q4_K`/`q5_K`, `n_embd=2048`, `n_ff=512`,
+`n_expert=256`, `n_used=8`, `n_tokens=2048`, both `chain32` variants) and ran it:
+
+| weights | chain | us/run | TFLOPS |
+|---|---|---:|---:|
+| q4_K | f32 (ours in-model) | 2267.8 | 30.30 |
+| q4_K | f16 projection chain (halo's) | 2159.0 | 31.83 |
+| q5_K | f32 | 2711.6 | 25.34 |
+| q5_K | f16 | 2810.1 | 24.45 |
+
+So the f16 chain is +5% on q4_K and -3.5% on q5_K: a wash, not the 27% halo shows. **Do not port the
+f16 MoE chain** - the planned graph change would have bought nothing.
+
+Worse for the previous entry: this op runs at **30.3 TF** in isolation where the in-model ledger reported
+**10.83 TF** for the same nominal shape, and halo's in-model number (13.81) is likewise far below any op
+rate. Either the in-model call differs in a way the label hides, or the in-model figure is inflated by
+the cold-process/warm-up effect already recorded for GDN (3,570 vs 2,160 us for the same op in one
+process). Per-op times from two separate engine processes are exactly the comparison this campaign
+established as unreliable, so the +50.7 ms pair gap (and the +48.4 ms attention gap that shares its
+provenance) must be re-taken *interleaved* - um, halo, halo, um - before any port is justified.
+
+What still stands: the same-state totals (1054.6 vs 1006.2 ms) and the per-family shares, which are
+within-process; and the corrected ceilings (conv 2.1%, cap null, HC a win not a gap).
