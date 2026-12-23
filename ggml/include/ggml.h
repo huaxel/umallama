@@ -2310,6 +2310,7 @@ extern "C" {
     // mask:    [n_kv,     n_batch, ne32,      ne3]
     // kv_rows: [n_kv,     ne3] I32, mask column i of slice i3 uses row kv_rows[i, i3] of k and v
     // negative rows are padding, their mask entries must be -inf
+    // mask may be NULL: every query of slice i3 then attends to all rows kv_rows[i, i3] >= 0, each listed once
     GGML_API struct ggml_tensor * ggml_flash_attn_ext_rows(
             struct ggml_context * ctx,
             struct ggml_tensor  * q,

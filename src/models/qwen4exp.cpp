@@ -966,6 +966,7 @@ public:
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch, prompt_group);
+        res &= maskless          == sel_maskless(params.cparams, params.ubatch);
 
         return res;
     }
@@ -975,6 +976,16 @@ public:
     // size, so the prompt-size reserve graph covers them all
     static uint32_t n_sel_rows(uint32_t n_sel, uint32_t n_group) {
         return n_group*GGML_PAD(n_sel, 256);
+    }
+
+    static bool few_tokens(const llama_ubatch & ubatch) {
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64;
+    }
+
+    // a prompt with one list per token and no mask: the list holds exactly the token's live cells, so the attention
+    // scans half the keys of a two-token union and the mask is neither built nor read
+    static bool sel_maskless(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+        return cparams.flash_attn && cparams.fused_top_k_mask && cparams.fused_kv_rows_maskless && !few_tokens(ubatch);
     }
 
     // tokens per cell list, 0 for the n_kv-wide mask: flash attention reads only the listed rows, so the other
@@ -988,8 +999,11 @@ public:
             return 0;
         }
         // decode and drafts: one list per token, one query per list
-        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+        if (few_tokens(ubatch)) {
             return cparams.fused_kv_rows ? 1 : 0;
+        }
+        if (sel_maskless(cparams, ubatch)) {
+            return 1;
         }
         // a prompt shares one list per prompt_group tokens; a group of one is one query per list, which the
         // single-query kernel already handles
@@ -1034,6 +1048,7 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    bool maskless = false; // see sel_maskless
     uint32_t prompt_group = 8; // see prompt_group_for
 };
 
@@ -1068,6 +1083,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->prompt_group = llm_graph_input_kpool::prompt_group_for(hparams);
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->prompt_group);
+    inp->maskless = llm_graph_input_kpool::sel_maskless(cparams, ubatch);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -1152,7 +1168,8 @@ static ggml_tensor * qsa_top_k_rows(
 // QSA attends to the top blocks of compress_ratio cells plus the incomplete tail, like the glm5-next k-pool indexer
 // a block is scored by one pooled key: the mean of its raw indexer keys, normed and rotated to its first member
 // returns the selection mask over the n_kv cells, or with row lists (inp_kpool->n_group > 0) the mask of each row
-// over its group's list, and sets *sel_rows to the lists
+// over its group's list, and sets *sel_rows to the lists. with inp_kpool->maskless the lists alone are the selection and
+// the mask is null; null without lists means that every cell is selected
 ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
@@ -1323,6 +1340,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         *sel_rows = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, GGML_TYPE_I32); // [n_res, n_groups]
         cb(*sel_rows, "indexer_sel_rows", il);
+        if (inp_kpool->maskless) {
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, *sel_rows, il});
+            return nullptr;
+        }
 
         ggml_tensor * sel = qsa_top_k_rows(ctx0, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs,
                 inp_kpool->n_kv, n_res, n_group, type_mask); // [n_res, n_groups*n_group]
@@ -1431,7 +1452,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     // finish the selection on the device before cpy_k/cpy_v so store + host gather stay in one CPU split
     if (sel_rows) {
         ggml_build_forward_expand(gf, sel_rows);
-        ggml_build_forward_expand(gf, sel);
+        if (sel) {
+            ggml_build_forward_expand(gf, sel);
+        }
     }
 
     const auto * mctx_cur = inp->mctx;
@@ -1452,11 +1475,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_tensor * cur = nullptr;
     if (sel_rows) {
         // one slice per group of tokens over the group's list of cells, K/V are shared by the slices
-        const int64_t n_group  = sel->ne[1]/sel_rows->ne[1];
+        const int64_t n_group  = sel ? sel->ne[1]/sel_rows->ne[1] : 1;
         const int64_t n_tokens = q->ne[2];
-        GGML_ASSERT(k->ne[3] == 1 && sel->ne[1] == n_group*sel_rows->ne[1]);
-        sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
-        cb(sel, "kq_mask_qsa", il);
+        GGML_ASSERT(k->ne[3] == 1);
+        if (sel) {
+            GGML_ASSERT(sel->ne[1] == n_group*sel_rows->ne[1]);
+            sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], n_group, 1, sel_rows->ne[1]);
+            cb(sel, "kq_mask_qsa", il);
+        }
 
         // pad the queries to whole groups, the padding rows see no cells and are dropped
         // decode pads by 0 rows: every graph then has the nodes of the reserved prompt graph and reuses its allocation,
@@ -1552,7 +1578,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         Kcur = ggml_pad(ctx0, Kcur, 0, 0, n_kv_pad, 0);
         Vcur = ggml_pad(ctx0, Vcur, 0, 0, n_kv_pad, 0);
         cur = build_attn_mha(Qcur, Kcur, Vcur, sel, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
-    } else if (sel) {
+    } else if (sel || sel_rows) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
     } else {
         cur = build_attn(inp,

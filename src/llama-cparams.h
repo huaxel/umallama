@@ -55,6 +55,8 @@ struct llama_cparams {
     bool auto_fkvr;
     bool fused_kv_rows_multi; // the same with several queries per list (prompt): needs a multi-query rows kernel
     bool auto_fkvrm;
+    bool fused_kv_rows_maskless; // one list per prompt query and no mask: needs a kernel for ggml_flash_attn_ext_rows without a mask
+    bool auto_fkvrs;
     bool no_perf;
     bool op_offload;
     bool kv_unified;

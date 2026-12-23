@@ -705,6 +705,73 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     }
 };
 
+// flash attention over row lists without a mask: one query per list, every listed row >= 0 is live.
+// The lists look like a QSA selection: blocks of 4 cells in cell order scattered over the cache, dead blocks (-1) in
+// between, and a partial tail. Slice 0 sees nothing, slice 1 a single cell. Attention is peaked by q_scale so that a
+// wrong running maximum or a neighbour's list cannot hide in a flat softmax.
+struct test_flash_attn_ext_rows_maskless : public test_case {
+    const int64_t nh, gqa, n_cells, kv, n_slices;
+    const ggml_type type_KV;
+    const float q_scale;
+    const bool masked; // the same attention with the redundant mask, through the masked kernels
+
+    std::string op_desc(ggml_tensor *) override { return "FLASH_ATTN_ROWS_MASKLESS"; }
+    std::string vars() override { return VARS_TO_STR8(nh, gqa, n_cells, kv, n_slices, type_KV, q_scale, masked); }
+    // the CPU reference quantizes Q to q8_0 for a q8_0 K: 9e-5 at q_scale 16, the same against the masked kernel
+    double max_nmse_err() override { return type_KV == GGML_TYPE_Q8_0 ? 2e-4 : 5e-5; }
+
+    test_flash_attn_ext_rows_maskless(int64_t nh, int64_t gqa, int64_t n_cells, int64_t kv, int64_t n_slices, ggml_type type_KV, float q_scale = 1.0f, bool masked = false)
+        : nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), n_slices(n_slices), type_KV(type_KV), q_scale(q_scale), masked(masked) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // the layouts of build_attn_mha: q [hs, heads, 1, slices] and the cache [hs, nh, cells], permuted
+        ggml_tensor * q = ggml_permute(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 256, nh*gqa, 1, n_slices), 0, 2, 1, 3);
+        ggml_tensor * k = ggml_permute(ctx, ggml_new_tensor_3d(ctx, type_KV, 256, nh, n_cells), 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, ggml_new_tensor_3d(ctx, type_KV, 256, nh, n_cells), 0, 2, 1, 3);
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
+        ggml_set_name(r, "r");
+        ggml_tensor * m = masked ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 1, 1, n_slices) : nullptr;
+        if (m) {
+            ggml_set_name(m, "m");
+        }
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, q_scale/16.0f, 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5E1);
+        const int64_t n_blk = n_cells/4;
+        std::vector<int32_t> rows(kv*n_slices, -1), order(n_blk - 1);
+        for (int64_t s = 1; s < n_slices; ++s) {
+            if (s == 1) {
+                rows[s*kv + kv/2] = n_cells - 1;
+                continue;
+            }
+            for (int64_t i = 0; i < n_blk - 1; ++i) { order[i] = i; }
+            std::shuffle(order.begin(), order.end(), gen);
+            const int64_t n_pick = std::min<int64_t>((kv - 3)/4, n_blk - 1);
+            std::sort(order.begin(), order.begin() + n_pick);
+            for (int64_t b = 0; b < n_pick; ++b) {
+                for (int64_t c = 0; c < 4 && (b + s) % 13 != 0; ++c) { rows[s*kv + 4*b + c] = 4*order[b] + c; }
+            }
+            for (int64_t c = 0; c < s % 4; ++c) { rows[s*kv + 4*n_pick + c] = 4*(n_blk - 1) + c; }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> mask(rows.size());
+                for (size_t i = 0; i < rows.size(); ++i) { mask[i] = ggml_fp32_to_fp16(rows[i] < 0 ? -INFINITY : 0.0f); }
+                ggml_backend_tensor_set(t, mask.data(), 0, mask.size()*sizeof(ggml_fp16_t));
+            } else if (t->op == GGML_OP_NONE && !t->view_src) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += bias[bias_idxs[key, query], head, query]
 struct test_flash_attn_ext_bias_indexed : public test_case {
     const int64_t hs;
@@ -1762,6 +1829,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     }
     // 8-row lists shorter than the cache but long enough for the mask opt
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 8192, 4608, 8, 4));
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (float q_scale : {1.0f, 16.0f}) {
+            test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, 4096, 2304, 130, type_KV, q_scale)); // Qwen4
+            test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, 4096, 2304, 130, type_KV, q_scale, true));
+            test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, 34816, 2304, 64, type_KV, q_scale));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, 4096, 17, 5, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 4, 2048, 257, 70, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(1, 12, 2048, 257, 70, type_KV));
+        test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, 8192, 4096, 9, type_KV));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 1, 8192, 4608, 8, 4, GGML_TYPE_Q8_0));
     // later queries need K/V blocks that the first ones mask out
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(40, 2, 2, 8192, 4608, 8, 4, GGML_TYPE_F16, false, false, true));
@@ -2253,6 +2331,10 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // slower and a compute-bound one must match. Perf only - the shorter q8_0 rows cases above already
     // carry the CPU-reference check for this kernel.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_Q8_0));
+    // Qwen4 prefill, one list per query without a mask, against the two-query lists above
+    for (int64_t n_cells : {4352, 34816, 65536}) {
+        test_cases.emplace_back(new test_flash_attn_ext_rows_maskless(2, 8, n_cells, 2304, 2048, GGML_TYPE_Q8_0));
+    }
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_F16));
     // the same call at the other measured depths: fixed 4352-row lists, only the cache grows (4K / 64K)
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4352, 4352, 2, 1024, GGML_TYPE_Q8_0));

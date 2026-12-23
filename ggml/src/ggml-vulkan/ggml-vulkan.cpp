@@ -5254,6 +5254,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 "main", 6, sizeof(vk_op_gdn_chunk_push_constants), {1, 1, 1}, {32}, 1, true, true, 32);
         }
 
+        // maskless FA over row lists (flash_attn_sel_cm.comp, from halo-box): hand-built wave64 WMMA fragments, so RDNA3 + RADV only.
+        // GGML_VK_DISABLE_FA_SEL=1 keeps the masked row-list path.
+        if (device->vendor_id == VK_VENDOR_ID_AMD && device->architecture == AMD_RDNA3 &&
+            device->driver_id == vk::DriverId::eMesaRadv && device->coopmat_support && device->coopmat_support_16x16x16_f32acc &&
+            device->subgroup_ballot && device->subgroup_shuffle && device->fp16 && device->subgroup_size_control &&
+            device->subgroup_min_size <= 64 && 64 <= device->subgroup_max_size && getenv("GGML_VK_DISABLE_FA_SEL") == nullptr) {
+            ggml_vk_create_pipeline(device, device->pipeline_flash_attn_sel_prep, "flash_attn_sel_prep", flash_attn_sel_prep_len, flash_attn_sel_prep_data,
+                "main", 2, sizeof(vk_op_flash_attn_sel_push_constants), {1, 1, 1}, {}, 1, true);
+            static const char * sel_names[3] = { "flash_attn_sel_cm_f16_gqa4", "flash_attn_sel_cm_f16_gqa8", "flash_attn_sel_cm_f16_gqa12" };
+            for (uint32_t i = 0; i < 3; ++i) {
+                ggml_vk_create_pipeline(device, device->pipeline_flash_attn_sel_cm_f16[i], sel_names[i], flash_attn_sel_cm_f16_len, flash_attn_sel_cm_f16_data,
+                    "main", 5, sizeof(vk_op_flash_attn_sel_push_constants), {1, 1, 1}, {4 * (i + 1)}, 1, true, true, 64);
+            }
+        }
+
         // Chunked GDN prefill uses workgroup matrices on CM2 and subgroup matrices on CM1.
         const bool gdn_chunked = getenv("GGML_VK_DISABLE_GDN_CHUNKED") == nullptr;
         const uint32_t gdn_shmem = device->properties.limits.maxComputeSharedMemorySize;
@@ -12081,10 +12096,131 @@ static bool ggml_vk_flash_attn_cm2_bias_stage_shmem_support(const vk_device& dev
     return uint64_t(bias_sh) + iq_shmem + device->coopmat2_reserved_shmem <= device->properties.limits.maxComputeSharedMemorySize;
 }
 
+// the pipeline for flash attention over row lists without a mask (one query per list), or nullptr
+static vk_pipeline ggml_vk_flash_attn_sel_pipeline(const vk_device & device, const ggml_tensor * op) {
+    const ggml_tensor * q    = op->src[0];
+    const ggml_tensor * k    = op->src[1];
+    const ggml_tensor * v    = op->src[2];
+    const ggml_tensor * rows = op->src[5];
+    if (!rows || op->src[3] || op->src[4] || op->src[6] ||
+        ggml_get_op_params_f32(op, 1) != 0.0f || ggml_get_op_params_f32(op, 2) != 0.0f ||
+        q->ne[0] != 256 || k->ne[0] != 256 || v->ne[0] != 256 || q->ne[1] != 1 ||
+        k->ne[1] != v->ne[1] || k->ne[2] != v->ne[2] || k->ne[3] != 1 || v->ne[3] != 1 ||
+        q->ne[2] % k->ne[2] != 0 || rows->ne[0] > 4096 || !ggml_is_contiguous(op)) {
+        return nullptr;
+    }
+    const uint64_t max_range = device->properties.limits.maxStorageBufferRange;
+    for (const ggml_tensor * t : { k, v }) {
+        // whole f16 rows of 16-byte pieces, directly or after a dequant of the whole view
+        const size_t ts = ggml_type_size(t->type), bs = ggml_blck_size(t->type);
+        const uint64_t nel = ggml_nbytes(t) / ts * bs;
+        if ((t->type != GGML_TYPE_F16 && !(ggml_is_quantized(t->type) && device->pipeline_dequant[t->type])) ||
+            t->nb[0] != ts || t->nb[1] % ts || t->nb[2] % ts || (t->nb[1] / ts * bs) % 8 || (t->nb[2] / ts * bs) % 8 ||
+            nel * sizeof(ggml_fp16_t) > max_range || nel > UINT32_MAX) {
+            return nullptr;
+        }
+        if (t->type != GGML_TYPE_F16 &&
+            CEIL_DIV(nel, device->pipeline_dequant[t->type]->wg_denoms[0]) > device->properties.limits.maxComputeWorkGroupCount[0]) {
+            return nullptr;
+        }
+    }
+    if ((uint64_t) q->ne[3] * k->ne[2] > device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return nullptr;
+    }
+    switch (q->ne[2] / k->ne[2]) {
+        case 4:  return device->pipeline_flash_attn_sel_cm_f16[0];
+        case 8:  return device->pipeline_flash_attn_sel_cm_f16[1];
+        case 12: return device->pipeline_flash_attn_sel_cm_f16[2];
+        default: return nullptr;
+    }
+}
+
+static void ggml_vk_flash_attn_sel(ggml_backend_vk_context * ctx, vk_context & subctx, const ggml_tensor * dst) {
+    const ggml_tensor * q    = dst->src[0];
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * v    = dst->src[2];
+    const ggml_tensor * rows = dst->src[5];
+
+    vk_pipeline pipeline = ggml_vk_flash_attn_sel_pipeline(ctx->device, dst);
+    vk_pipeline prep     = ctx->device->pipeline_flash_attn_sel_prep;
+    GGML_ASSERT(pipeline && prep);
+
+    // the slices are the queries of the shaders
+    const uint32_t N           = (uint32_t) q->ne[3];
+    const uint32_t n_sel       = (uint32_t) rows->ne[0];
+    const uint32_t list_stride = ROUNDUP_POW2(n_sel, 64u);
+    // the cleaned rows, then one count per row
+    const size_t   list_size   = ((size_t) N * list_stride + N) * sizeof(uint32_t);
+
+    auto f16_nel = [](const ggml_tensor * t) { return (uint32_t) (ggml_nbytes(t) / ggml_type_size(t->type) * ggml_blck_size(t->type)); };
+    auto f16_str = [](const ggml_tensor * t, int i) { return (uint32_t) (t->nb[i] / ggml_type_size(t->type) * ggml_blck_size(t->type)); };
+    const size_t k_sz  = k->type == GGML_TYPE_F16 ? 0 : (size_t) f16_nel(k) * sizeof(ggml_fp16_t);
+    const size_t v_sz  = v->type == GGML_TYPE_F16 ? 0 : (size_t) f16_nel(v) * sizeof(ggml_fp16_t);
+    const size_t v_off = ROUNDUP_POW2(k_sz, std::max<size_t>(256, ctx->device->properties.limits.minStorageBufferOffsetAlignment));
+    const bool dequant = k_sz || v_sz;
+
+    if (ctx->prealloc_size_split_k < list_size || (dequant && ctx->prealloc_size_x < v_off + v_sz)) {
+        ctx->prealloc_size_split_k = std::max(ctx->prealloc_size_split_k, list_size);
+        if (dequant) {
+            ctx->prealloc_size_x = std::max(ctx->prealloc_size_x, v_off + v_sz);
+        }
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
+    ggml_pipeline_request_descriptor_sets(ctx, prep, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    for (const ggml_tensor * t : { k, v }) {
+        if (t->type != GGML_TYPE_F16) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_dequant[t->type], 1);
+        }
+    }
+    if (ctx->prealloc_split_k_need_sync || (dequant && ctx->prealloc_x_need_sync)) {
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
+
+    const vk_op_flash_attn_sel_push_constants pc = {
+        (uint32_t) k->ne[1], n_sel, list_stride,
+        (uint32_t) (q->nb[3] / sizeof(float)), (uint32_t) (q->nb[2] / sizeof(float)), 0,
+        f16_str(k, 1), f16_str(k, 2), 0,
+        f16_str(v, 1), f16_str(v, 2), 0,
+        (uint32_t) (rows->nb[1] / sizeof(int32_t)), 0,
+        (uint32_t) (dst->nb[1] / sizeof(float)), (uint32_t) (dst->nb[3] / sizeof(float)), 0,
+        ggml_get_op_params_f32(dst, 0), 1, list_stride, (uint32_t) q->ne[2], N, 1,
+    };
+
+    auto to_f16 = [&](const ggml_tensor * t, size_t sz, size_t off) -> vk_subbuffer {
+        vk_subbuffer src = ggml_vk_tensor_subbuffer(ctx, t);
+        if (!sz) {
+            return src;
+        }
+        const vk_subbuffer out = { ctx->prealloc_x, off, sz };
+        const uint32_t nel = f16_nel(t);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_dequant[t->type], { src, out },
+            std::vector<uint32_t>{ 0, 0, 0, 0, nel }, { nel, 1, 1 });
+        return out;
+    };
+    // independent of each other: the f16 copies of K and V, and the list cleaning
+    const vk_subbuffer k_buf    = to_f16(k, k_sz, 0);
+    const vk_subbuffer v_buf    = to_f16(v, v_sz, v_off);
+    const vk_subbuffer list_buf = { ctx->prealloc_split_k, 0, list_size };
+    ggml_vk_dispatch_pipeline(ctx, subctx, prep, { ggml_vk_tensor_subbuffer(ctx, rows), list_buf }, pc, { N, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, q), k_buf, v_buf, list_buf, ggml_vk_tensor_subbuffer(ctx, dst) }, pc, { N * (uint32_t) k->ne[2], 1, 1 });
+    ctx->prealloc_split_k_need_sync = true;
+    if (dequant) {
+        ctx->prealloc_x_need_sync = true;
+    }
+}
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst,
                         const ggml_tensor * out_gate, ggml_tensor * out_gate_dst, bool * out_gate_done) {
     if (out_gate_done) {
         *out_gate_done = false;
+    }
+    if (dst->src[5] && !mask) {
+        // supports_op takes maskless row lists only when this kernel does
+        ggml_vk_flash_attn_sel(ctx, subctx, dst);
+        return;
     }
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -22805,7 +22941,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     const ggml_tensor * mask = op->src[3];
                     if (kv_rows->type != GGML_TYPE_I32 || !ggml_is_contiguous(kv_rows) ||
                         kv_rows->ne[1] != op->src[0]->ne[3] || kv_rows->ne[2] != 1 || kv_rows->ne[3] != 1 ||
-                        !mask || !ggml_is_contiguous(mask) || mask->ne[0] != kv_rows->ne[0] ||
+                        (mask && (!ggml_is_contiguous(mask) || mask->ne[0] != kv_rows->ne[0])) ||
+                        (!mask && ggml_vk_flash_attn_sel_pipeline(device, op) == nullptr) ||
                         op->src[1]->ne[3] != 1 || op->src[2]->ne[3] != 1) {
                         return false;
                     }

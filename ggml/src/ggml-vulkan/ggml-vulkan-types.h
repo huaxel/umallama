@@ -1172,6 +1172,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_top_k_mask_f16;
     vk_pipeline pipeline_top_k_mask_f32;
     vk_pipeline pipeline_top_k_rows[3]; // I32 list, F16 mask, F32 mask
+    vk_pipeline pipeline_flash_attn_sel_prep;      // cleans the row lists of a maskless FA
+    vk_pipeline pipeline_flash_attn_sel_cm_f16[3]; // maskless FA over row lists, GQA 4, 8, 12 (RDNA3 + RADV fragment layout)
     std::map<vk_solve_tri_pipeline_state, vk_pipeline> pipeline_solve_tri_f32;
     vk_pipeline pipeline_im2col_f32, pipeline_im2col_f32_f16;
     vk_pipeline pipeline_im2col_f32_owm;

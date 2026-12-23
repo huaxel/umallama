@@ -9690,7 +9690,9 @@ static void ggml_compute_forward_flash_attn_ext_f16(
                                (q->type == GGML_TYPE_F32 &&
                                 k_can_to_float &&
                                 v_can_to_float &&
-                                neq1 >= Q_TILE_SZ);
+                                neq1 >= Q_TILE_SZ &&
+                                // the tiled path drops the padding rows of a list by their mask
+                                (!kv_rows || dst->src[3]));
 #if defined(GGML_SIMD) && !defined(__x86_64__) && !defined(_M_X64)
 #if defined(__ARM_FEATURE_SVE)
         const int64_t f32_epr = svcntw();

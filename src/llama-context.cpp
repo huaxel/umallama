@@ -190,6 +190,12 @@ static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_multi_probe = {
     /*.n_tokens_per_seq =*/ 64,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_kv_rows_maskless_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN_KV_ROWS,
+    /*.name             =*/ "Flash Attention over K/V rows, maskless prompt lists",
+    /*.n_tokens_per_seq =*/ 64,
+};
+
 static const llm_fused_op_probe llm_fused_op_dsv4_hc_pre_probe = {
     /*.op               =*/ LLM_FUSED_OP_DSV4_HC_PRE,
     /*.name             =*/ "fused DeepSeek V4 HC pre",
@@ -484,6 +490,7 @@ llama_context::llama_context(
     {
         cparams.fused_kv_rows = false;
         cparams.fused_kv_rows_multi = false;
+        cparams.fused_kv_rows_maskless = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
@@ -494,10 +501,14 @@ llama_context::llama_context(
             cparams.auto_fkvr  = (cparams.kv_unified && model.arch != LLM_ARCH_NEMOCHONK) ||
                                  (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1);
             cparams.auto_fkvrm = cparams.auto_fkvr;
+            // LLAMA_QSA_MASKLESS=0 keeps the masked lists shared by a group of prompt tokens
+            const char * LLAMA_QSA_MASKLESS = getenv("LLAMA_QSA_MASKLESS");
+            cparams.auto_fkvrs = cparams.auto_fkvr && cparams.kv_offload_dir.empty() && (!LLAMA_QSA_MASKLESS || atoi(LLAMA_QSA_MASKLESS) != 0);
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr  = false;
             cparams.auto_fkvrm = false;
+            cparams.auto_fkvrs = false;
         }
     }
 
@@ -900,6 +911,15 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
             resolve(llm_fused_op_flash_attn_kv_rows_multi_probe, cparams.fused_kv_rows_multi);
         }
         cparams.auto_fkvrm = false;
+    }
+
+    // only the QSA graph builds maskless lists, the probe passes trivially elsewhere
+    if (cparams.auto_fkvrs) {
+        cparams.fused_kv_rows_maskless = cparams.fused_kv_rows;
+        if (cparams.fused_kv_rows_maskless) {
+            resolve(llm_fused_op_flash_attn_kv_rows_maskless_probe, cparams.fused_kv_rows_maskless);
+        }
+        cparams.auto_fkvrs = false;
     }
 
     if (cparams.auto_fhc) {

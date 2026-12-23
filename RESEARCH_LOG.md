@@ -750,3 +750,11 @@ depth - is consistent across both rounds and every clean pair.
 Consequence: the remaining gap is not a fixed per-pass overhead, and nothing on the roadmap other than the
 deep-context attention path scales with depth. The selected-key port remains refuted on its own measured
 evidence (docs/QSA_SEL_ATTENTION.md); what halo does differently at depth still needs to be identified.
+
+### 2026-12-24: selected-key attention ported, the depth gap to halo-box closes
+
+Maskless per-token cell lists plus halo-box's WMMA kernel for Qwen4 prompt ubatches. Against halo-box the lead goes from
+5% to 3% at pp4096, from 18% to 8% at 32K and to level at 64K (1867 vs 1855 t/s). Numbers, contract and the
+corrected account of the 2026-12-19 attempt: docs/QSA_SEL_ATTENTION.md. Harness: `~/bench36/qsa-sel-ab.sh` (32K sel and
+old arms drifted 7% and 4% between their two runs), `~/bench36/qsa-sel-serve.py`.
+Checks: Vulkan ops 28115/28115, arch 458/458. The one-line CUDA/HIP decline in fattn.cu is not compiled yet.

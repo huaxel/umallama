@@ -1152,6 +1152,19 @@ struct vk_quantize_q8_1_push_constants {
     uint32_t num_blocks;
 };
 
+// shared by flash_attn_sel_prep.comp and flash_attn_sel_cm.comp, strides in elements (f16 for K/V)
+struct vk_op_flash_attn_sel_push_constants {
+    uint32_t n_kv, n_sel, list_stride;
+    uint32_t nbq1, nbq2, nbq3;
+    uint32_t nbk1, nbk2, nbk3;
+    uint32_t nbv1, nbv2, nbv3;
+    uint32_t nbi1, nbi3;
+    uint32_t nb1, nb2, nb3;
+    float scale;
+    uint32_t n_split, chunk, n_head, n_tok, n_stream;
+};
+static_assert(sizeof(vk_op_flash_attn_sel_push_constants) <= 128);
+
 struct vk_op_flash_attn_split_k_reduce_push_constants {
     uint32_t D;
     uint32_t ne1;
