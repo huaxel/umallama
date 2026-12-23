@@ -390,3 +390,7 @@ host wiring was missing.
   value heads), `test-llama-archs -a qwen4exp` stays at NMSE 1.11e-07 (same as unfolded; before the concat-head fix the
   same test read 1.2e-5). The real Qwen4 file reports `qwen4exp.ssm.time_step_rank = 32`, so the production gate (32)
   admits it; gate restored and all targets rebuilt.
+- Qwen4 production model verified (production stopped, caches dropped, then restored): `llama-perplexity` on
+  Qwen4-35B-A3B-hybrid-vC-mtp, `/tmp/ppltext.txt`, c/b/ub 512, 2 chunks, gives **1.8239** with the fold on and
+  **1.8239** with `GGML_VK_GDN_CONV_FOLD=0`; with the fold on the perf log shows CONCAT_TAIL + GATED_DELTA_NET only
+  (no `CONCAT_SSM_CONV_SILU`), confirming the fold engages on Qwen4 as well.
