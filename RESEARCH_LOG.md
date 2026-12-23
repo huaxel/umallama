@@ -422,3 +422,9 @@ last-ubatch pass **1539.7 ms**, `FLASH_ATTN_EXT` **294.4 ms (19.1%, 29.44 ms/cal
 maskless compact rows is therefore worth roughly half of that bucket (~150 ms, ~10% of a 64K pass), larger at 131K.
 This confirms roadmap step 2's gate in favour of eventually doing halo 3 (QSA selected-key kernel); a 131K point and
 clean-box timing remain for the quiet window.
+
+## 2026-12-23 13:53 — release db289b267e76-slim-20261223-135128 installed
+
+GDN q/k-norm + conv-fold prepasses (with concat-head state read) shipped to production after Qwen4 PPL parity (1.8239
+fold on/off) and 2B sandbox smoke; live Qwen3.6 request fingerprint b13898-db289b267, shortlist engaged, zero errors.
+The clean fold-on/off speed A/B remains queued in `~/bench36/q4-fold-ab-wait.sh` for a quiet box; rollback 90a79dbe2.
