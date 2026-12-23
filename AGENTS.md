@@ -269,3 +269,7 @@ Testing:
 at runtime so validate them offline, backend-agnostic graph changes need a
 `GGML_VULKAN=OFF` run, and the measurement and GPU-recovery rules that go with
 Strix Halo / gfx1151. Read it before benchmarking or touching a backend gate.
+
+[ROADMAP.md](ROADMAP.md) is the dated plan for what is left to take from
+halo-box, Gufo, Strata and Crucible, with per-item evidence grades and kill
+criteria. Read it before starting a new kernel port.

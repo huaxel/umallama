@@ -1,0 +1,142 @@
+# Port roadmap: what is left to take from the other Strix Halo engines
+
+Dated 2026-12-23, against `main` = `0408379bc` and production release
+`90a79dbe2723-slim-20261223-105711`. Experiment history lives in
+[RESEARCH_LOG.md](RESEARCH_LOG.md); this file is the plan, not the record.
+
+## How to read this
+
+Every item carries an evidence grade, because the engines publish numbers that
+are not measured the way ours are:
+
+- **[landed]** already in this tree, with our own measurement.
+- **[measured here]** our own number for the ceiling or the gap. Trustworthy on
+  this box, but re-measure if the surrounding code changed.
+- **[their claim]** the other engine's number, not reproduced here. Treat as a
+  lead, never as headroom.
+- **[closed]** tried here and rejected, with the reason. Listed so it is not
+  retried.
+
+The rule for admitting an item: it needs our own measurement showing headroom
+above this box's noise (about 1% on `llama-bench`, about 3% on served traffic),
+or it needs to unblock a measured gap. An item enters the roadmap only with a
+kill criterion.
+
+## Where the cost actually is today
+
+Vulkan is what serves; ROCm is the fallback at about 0.71x.
+
+The last full per-pass profile of Qwen4 prefill (a 2048-token ubatch) predates
+three landings and is now stale: dense prefetch GEMMs (`bf2aded29`), the fused
+f16 GDN output norm (`6276ba82e`) and the chunked GDN (`158d7fa38`,
+`90a79dbe2`). What that profile said, and what it says after the landings:
+
+| item | before | now |
+|---|---:|---:|
+| dense k-quant GEMMs | 30-40 ms behind halo-box | ahead (q5_K m=12288 130 -> 104 ms, 29.8 TF) |
+| GDN recurrence | 50.0 ms | 35.1 ms (replay op 3655 -> 1281 us) |
+| GDN output norm | 9.5 ms | merged into the norm+copy fusion (13.2 ms incl. copy) |
+| conv + SiLU | ~21 ms | unchanged, second pass |
+| q/k l2 norm | ~10 ms | unchanged, separate |
+| QSA selection attention | 113.1 ms vs halo 60.6 + 5.0 | unchanged |
+| HC + MoE epilogue | ~102 ms vs halo ~88 | unchanged |
+
+So the first action for any engine's roadmap is the same: **re-profile Qwen4
+pp4096 with `GGML_VK_PERF_LOGGER=1` before picking the next kernel.** The
+ordering below rests on the four items that today's profile could not have
+changed, but their sizes may have shifted.
+
+## halo-box / strix-llama.cpp
+
+A llama.cpp fork, so items here are patches, not ports.
+
+1. **Fold conv + SiLU and the q/k l2 norm into the chunked GDN prep.** Its
+   `gdn_chunk_prep.comp` loads through the conv taps and normalises inside the
+   kernel. Ours runs `ssm_conv_state` (~21 ms) and `RMS_NORM+MUL` (~10 ms) as
+   separate passes. [measured here] Expected ~31 ms per pass, 3% of prefill.
+   Cost: extend the prep kernel's bindings and dispatch; the GDN op tests
+   already cover the shapes. Kill if the measured pass time drops under 1%.
+2. **HC + MoE epilogue fusions** (`HC_MOE_EPI_SE`, `HC_POST_GATE_NORM_CPY`,
+   defer). [measured here] ~14 ms per pass between our 102 ms and halo's 88 ms.
+   Cost: medium, three fusions with their own matchers. Kill if the epilogue
+   share does not fall by a third.
+3. **QSA selected-key attention** (`flash_attn_sel_cm`, head-in-columns, plus a
+   maskless QSA graph). [measured here] ~42 ms per pass, the largest single
+   item. Cost: high, and three earlier attempts failed on the graph plumbing
+   rather than the kernel. Do not start it before 1 and 2, and before the
+   long-context question below is answered.
+
+## Gufo
+
+A separate Rust + HIP engine with its own Qwen4 kernel set
+(`src/families/qwen/qwen4exp_engine/rocm/`, about 13k lines across nine kernel
+files). Only kernel ideas transfer; its weight format (C12, a 12.25-bit repack
+of bf16 pairs) does not.
+
+Already taken: the GDN prefill direction (fewer CTAs sharing q/k, more state
+rows per lane), which landed as `gdn_cols_per_warp` 4 -> 8 on ROCm
+(1.8-2.3x per op, +2.6-4.0% Qwen3.6 ROCm prefill). DFlash2 drafting was
+measured here and did not win.
+
+| # | item | what it is | our ceiling | cost | next action |
+|---|---|---|---:|---|---|
+| G1 | Small-GEMM for unquantised projections (`SmallGemm`, `SmallGemmGroups`, `SmallGemmWholeRows`) | one kernel family for router, GDN alpha/beta, PLE, indexer q/k, shared-expert down, instead of one launch per small matmul | **[measured here] 6% of ROCm decode**, from the decode trace where those projections are 6% and MMVQ 76% | medium | sweep our Vulkan and ROCm small-matmul shapes at op level first; if the total is under 2% of a pass, kill |
+| G2 | `GdnPrepKernel` (conv output + q/k L2 norm in one launch, GDN reads `conv_out`) | same target as halo item 1, one kernel earlier in the chain | [measured here] ~31 ms per Vulkan pass; ROCm GDN prefill is 1.8-2.3x behind Vulkan | medium | share the work with halo item 1; take whichever design measures better at op level |
+| G3 | Batched-decode series (WMMA head, their +7.6% / +7.8% / +10.4% at 1 / 4 / 8 users) | their own decode kernels under concurrency | **[their claim]**, and our server already does continuous batching | low | measure our served decode at 1, 4 and 8 concurrent sessions first; if we show no concurrency gap, kill |
+| G4 | Expert streaming (`fix(expert-stream): rescan an exhausted victim list`) | keeps experts on the CPU side and streams them when the model does not fit | none: our served models (24-35B, 128 GiB box) fit | high | do not start. Revisit only if a model above ~64 GiB is to be served |
+| G5 | C12 weight encoding, re-encode at upload | 12.25-bit repack of bf16 pairs, halves the MTP/HC-style small matrices | our HC tensors are already Q6_K (6.56 bpw) | high | do not start: it needs a loader and breaks the "GGUF that stock llama.cpp can open" property |
+| G6 | Prefill headline (pp 3,402 tok/s at 4,096 depth) | — | **[their claim]**, measured as pp2048 on a cached prefix, not a cold pp4096 | — | measure like-for-like before treating as headroom; our cold pp4096 is 2,160 t/s |
+
+## Strata
+
+A GGUF/HIP engine with an unusually explicit switch list. Its docs give both
+the switch and the measurement, which makes triage cheap. Tables in
+`docs/STRIX_HALO.md` sections 4-6 and `docs/AMD_HIP.md`.
+
+Already taken or validated: four lanes per column with two columns per lane and
+conv/norms fused (now superseded by halo's chunked prep, which we measured at
+1.4x), GDN split over four blocks per head (matches our ROCm split), the
+existence of a gfx1151 tuning table.
+
+| # | item | what it is | our ceiling | cost | next action |
+|---|---|---|---:|---|---|
+| S1 | Shared expert on a second stream (`STRATA_SH_STREAM`) | routed and shared experts overlap on two queues; +1.8% IQ4_XS, +6.7% Q4_K_XL at 8K on Linux gfx1151, negative on Windows | **[their claim] on HIP**; our earlier estimate capped all small-dispatch savings near 6% | medium | our ROCm already has `GGML_CUDA_GRAPH_OPT=1` concurrent-stream interleave; extend it to the shared expert and A/B. Kill under +2% |
+| S2 | hipBLASLt tuning override for production prefill shapes | a per-shape solution table replaces the library's heuristic; 3.1-14.1x per GEMM (median 6.2x) on their shapes | **[their claim]** per GEMM; our whole-model `ROCBLAS_USE_HIPBLASLT=1` gave only +2.0-2.2% Qwen4 prefill | medium | their tables are for hipBLASLt 1.4/1.5 (100400/100401/100500) and ours is 1.2.2 (100202), so generate our own: our library exports `HIPBLASLT_TUNING_OVERRIDE_FILE`, `HIPBLASLT_LOG_LEVEL` and `HIPBLASLT_BENCH_PERF_ALL`, which is enough to enumerate and time every candidate solution for the 12-20 shapes that matter. Kill at +3% whole-model |
+| S3 | Decode layouts: packed Q8_0 and Q6_K weights, 4-row BF16 GEMV, one-cell-per-thread attention scores (`STRATA_Q8_PACKED`, `STRATA_Q6_PACKED`, `STRATA_MMVF_ROWS`, `STRATA_ATTN_LANECELL`) | decode kernels that read packed weights without a per-launch unpack | [measured here] our ROCm decode already took the K-quant path (`kq_wide`, 1511 dispatches/token, +4.6%); the Q6_K LM head is the remaining big read | medium | profile the ROCm decode head and KV append again; port only the shape that shows above 2% |
+| S4 | Long-prompt QSA machinery: wide top-k above ~90k cells, exact thread scorer (+8.7% at 131k, +16.4% at 230k on their cards) | block selection and exact scoring for sparse attention | **[their claim]**; our preset serves 131k context, so production prompts can reach it | low-medium | measure our own Qwen4 prefill at 16k / 32k / 64k / 131k with the perf logger. This decides both S4 and halo item 3: if top-k and scoring are small at 32k, the QSA kernel buys less than the 42 ms measured at 4k |
+| S5 | Chunked GDN with the output norm fused inside (16-token chunks, FP16 WMMA) | same family as halo's, smaller chunk | [measured here] halo's CL=32 chunk took GDN 50.0 -> 35.1 ms; strata report only 1.5-2% over their own default | low | op-level A/B of CL=16 vs CL=32 before porting anything |
+| S6 | 8-bit hyper-connection weights (`STRATA_HC_Q8`, +8.4-9% decode) | read HC weights as Q8_0 instead of bf16, halving 13.3 MB per read | **not applicable**: our Qwen4 HC tensors are already Q6_K, 6.56 bpw, below their Q8_0 8.5 bpw | — | [closed] |
+| S7 | Exact HC WMMA parity (`STRATA_HCD_EXACT`, reproduces hipBLASLt solution 1176/1177 order) | bit-exact replacement for a blas GEMM | [measured here] our ROCm HC path is already f16 with an f32 gate | low | only if we replace that GEMM; keep as a note, not a task |
+
+Their published session comparison (Strata HIP against stock llama.cpp Vulkan,
++23-36% on Flash-Next Q2_0) attributes a large part of the lead to draft
+acceptance, 67.7% against 49.7%. Our served acceptance is 90-100%, so that
+comparison is not headroom for us; it is a reminder that both engines' headline
+numbers come partly from decoding configuration, not kernels.
+
+## Crucible
+
+The kernel-portable ideas are all closed here:
+
+- EXL3 / low-bit formats: rejected on quality. At matched fidelity (its 5.05
+  pack, KL 0.0431) its speed matches plain GGUF; the fast pack that beats it is
+  the lossier one (KL 0.0707).
+- Prefetch into the 32 MiB cache on a side stream: ported, measured, lost
+  outside the VRAM carveout (Qwen3.8 441 -> 350 t/s). [closed]
+- 16k-row prompt launches: measured on Dec 20-21; ub 2048 stays. [closed]
+- Batch-row invariance gate: landed as `test-llama-archs --verify-invariance`.
+- Prefill/decode disaggregation and the paged-KV lookup cache: server-level
+  features for multi-machine serving; not applicable to one box.
+
+## Order of work
+
+1. Re-profile Qwen4 pp4096 with the current build. Everything below is ordered
+   on the stale profile.
+2. halo 1 (conv + norm fold, ~31 ms) and G2 share one kernel change.
+3. halo 2 (HC + MoE epilogue, ~14 ms).
+4. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
+5. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). These are
+   the only two ROCm items with a plausible wide effect; S3 is shape-hunting
+   afterwards.
+6. halo 3 (QSA selected-key kernel) last: largest single item, highest risk,
+   and its value depends on step 4.
