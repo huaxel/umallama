@@ -394,3 +394,23 @@ host wiring was missing.
   Qwen4-35B-A3B-hybrid-vC-mtp, `/tmp/ppltext.txt`, c/b/ub 512, 2 chunks, gives **1.8239** with the fold on and
   **1.8239** with `GGML_VK_GDN_CONV_FOLD=0`; with the fold on the perf log shows CONCAT_TAIL + GATED_DELTA_NET only
   (no `CONCAT_SSM_CONV_SILU`), confirming the fold engages on Qwen4 as well.
+
+## 2026-12-23 — Qwen4 deep-context composition (roadmap step 2, 32K data point)
+
+With conv fold on (`b8b9fed11` code, binaries at `042a6cea7`/`468f24641`), perf logger on the last 2048-token ubatch of a
+32768-token prompt (`llama-bench -p 32768 -n 0 -b 2048 -ub 2048 -fa 1 -ctk/-ctv q8_0`; host load ~54 from other sessions,
+so treat absolute values as inflated and shares within a pass as meaningful):
+
+| bucket | pp4096 last ubatch (1159.4 ms) | pp32768 last ubatch (1500.9 ms) |
+|---|---:|---:|
+| `FLASH_ATTN_EXT` (QSA selection attention) | 128.6 ms (11.1%) | **271.0 ms (18.1%)** |
+| dense k-quant GEMMs (q5_K/q6_K) | ~370 ms (32%) | ~420 ms (28%) |
+| MoE pair/down + router | ~270 ms (23%) | ~290 ms (19%) |
+| HC chain (`HC_POST...`, `DSV4_HC_PRE`, 8-way ADD) | 173.9 ms (15.0%) | 179.3 ms (11.9%) |
+| GDN core + conv fold (`GATED_DELTA_NET`) | 58.8 ms (5.1%) | 65.0 ms (4.3%) |
+| `LIGHTNING_INDEXER` | — | 44.4 ms (3.0%) |
+
+Attention share rises 11.1% -> 18.1% with depth and the call grows 12.86 -> 27.10 ms while the selected row count stays
+fixed (m 4352): halo's selected-key kernel is maskless and stayed ~14 ms/call at 4K in the earlier comparison. That makes
+the QSA selected-key kernel the largest single long-context lever; a 131K point is still to be measured once the box is
+quiet.
