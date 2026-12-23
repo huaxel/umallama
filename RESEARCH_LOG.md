@@ -508,3 +508,20 @@ gather is not bandwidth-bound, and it still is not - what costs is the *staging 
 write plus one dense read per call), which the cap removes entirely. Default stays uncapped in the
 tree until the model-level arm in `q4-ab2-wait.sh` reads; the op tests pass with the cap on
 (FLASH_ATTN_EXT 6,361/6,361). Qwen3.6 is unaffected: the cap only applies to the rows path.
+
+### 2026-12-23: the model-level cap arm is blocked, and by what
+
+Two attempts to confirm the dequant cap at model level (Qwen4, `pp2048 @ d32768`, interleaved arms)
+never reached an arm. Both were stopped by their own memory guard rather than by a bad measurement:
+
+- unloading Qwen3.6 freed only 5 GB of *available* memory (27 -> 32 GB) because the model's pages stay
+  in page cache; `drop_caches` after the unload took it to 41 GB, still short of the ~39 GB a 34.5 GB
+  model plus 32K KV needs with headroom.
+- `mem_info_gtt_used` showed 35 GB held by another session's `blood-host decode-gen` on the Gufo Qwen4
+  weights. That is the real occupant, and the campaign rule is not to interrupt work we did not start.
+  My own restore put Qwen3.6 back on top of it (45.7 GB of a 44 GiB TTM cap, 6 GB RAM free), which is
+  the documented lockup path; I unloaded it again and the card returned to 23.8 GB with that job intact.
+
+The queued waiter was disarmed (SIGKILL, so its restart trap could not fire) because its quiet-window
+test would have stopped `halo-box` in the middle of that job's run. Op-level evidence for the cap stands
+(1.38x at 32K, 1.6x at 64K); what is missing is the whole-model number and the Qwen4 4K control.
