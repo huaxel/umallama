@@ -339,3 +339,6 @@ state input. No extra buffer or copy; the prep does not read the state so it sti
 - Correctness: 98/98 GDN ops (incl. every replay/pending case) vs CPU; qwen4exp/qwen35moe/qwen35/qwen3next 3/3 each;
   Qwen3.6 PPL 10.2575 -> 10.2547; 3-turn served MTP chat on both arms answered the needle questions identically (873).
   GDN_PROLOGUE 65-token case moves to the chunked path: bound raised to 5e-7 on Vulkan for these shapes only.
+- Installed 90a79dbe2723-slim-20261223-105711 (op suite 28083/28083 green; live 11,335-token prompt at ~1402 t/s, correct
+  needle, draft acceptance 1.00, zero journal errors). Banner still prints 158d7fa38: cmake caches the commit at configure
+  time and build-vulkan was configured after the stage-1 commit; release name and source.tar.gz carry 90a79dbe2.
