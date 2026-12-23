@@ -466,3 +466,22 @@ At 4K both copies live in the 32 MB MALL; past it the gather re-reads from DRAM 
 So the lever is bytes per re-read: past the MALL, the default whole-cache f16 dequant doubles them.
 Added opt-in `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=<MB>` (UMA only; 32 = MALL): skips the f16 copy when it exceeds the cap.
 Default unchanged until a clean model-level A/B at 4K/32K/64K plus `FLASH_ATTN_EXT` correctness on Vulkan.
+
+### 2026-12-23: `GGML_VK_FA_DEQUANT_CACHE_MAX_MB` — the branch engages where intended (verified)
+
+Entry for the QSA decision, read from the cap's own predicate (temporary `GGML_VK_CAP_DEBUG` log, reverted).
+The f16 copy the default makes before a gathered-row attention call, in the model's call shape
+(`hsk=hsv=256`, 2 K/V heads, q8_0 cache, 4352-cell lists):
+
+| cache cells (= context) | f16 copy | cap 32 MB → copy made? |
+|---:|---:|---|
+| 4,352 (4K) | 8 MB | **yes** (unchanged path) |
+| 34,816 (32K) | 68 MB | no |
+| 65,536 (64K) | 128 MB | no |
+
+So `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` changes nothing at short context and removes a 68 MB write plus a
+68 MB read at 32K, and 128 MB of each at 64K, from every one of the 10 attention calls in a Qwen4 pass
+(~1 GB of traffic per 32K pass). Correctness with the cap forced on (`=1`, so every non-trivial case skips
+the copy): FLASH_ATTN_EXT 6,361/6,361, two backends. Default stays uncapped until the queued depth A/B
+reads at 4K/32K/64K; the earlier "6,361 passed" claim on its own did not prove the branch ran, which is
+what this entry adds.
