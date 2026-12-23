@@ -150,7 +150,10 @@ The kernel-portable ideas are all closed here:
 1. halo 1 (HC + MoE epilogue, ~15% of a pass). Largest single target
    and a fusion rather than a new algorithm.
 2. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
-3. halo 2 (conv + norm fold, ~5%) and G2 share one kernel change.
+3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
+   and now measured at model level (-0.8%, `pp4096`); conv is only 2.1% of a
+   pass, so 2.1% was the ceiling all along. G2 is the same kernel work; do not
+   expect more from it.
 4. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). The only
    two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
 5. halo 3 (QSA selected-key kernel) last: largest attention item, highest risk,
