@@ -656,3 +656,23 @@ provenance) must be re-taken *interleaved* - um, halo, halo, um - before any por
 
 What still stands: the same-state totals (1054.6 vs 1006.2 ms) and the per-family shares, which are
 within-process; and the corrected ceilings (conv 2.1%, cap null, HC a win not a gap).
+
+### 2026-12-23: the two-engine gap needs interleaved profiles; harness armed
+
+The +48.4 ms attention and +50.7 ms pair gaps came from profiling each engine in a *separate process*,
+which this log already records as unreliable (same GDN op: 3,570 us cold vs 2,160 us warm in one
+process). Until they are re-taken interleaved they are unconfirmed, and the f16-chain port they
+motivated is refuted at op level (30.30 vs 31.83 TFLOPS on q4_K, 25.34 vs 24.45 on q5_K).
+
+Harness for the re-take, ready to run unattended:
+- `~/bench36/profile-families.py UM.log HALO.log` - buckets a perf-logger dump into the eight families
+  and prints the gaps. Reproduces the recorded 1054.6 vs 1006.2 decomposition exactly.
+- `~/bench36/q4-profile-ab.sh` - waits for the card alone (GPU < 20%, load < 4, no router POSTs in
+  10 min, no `blood-host`), stops `halo-box`, drops caches, profiles um, halo, halo, um at
+  `pp4096 ub2048`, prints both pair comparisons, and restarts the router on any exit.
+
+Side find: `halo-box/build-vulkan/bin/llama-bench` no longer starts - `libssl.so.3` and
+`libcrypto.so.3` are missing from its runtime search path because its closure entry was collected,
+while openssl 3.5.9 is still in the store. The waiter prepends that lib dir, which is enough (build
+13755 runs again). Same class of breakage as the ROCm runtime earlier: check `ldd` before blaming a
+binary.
