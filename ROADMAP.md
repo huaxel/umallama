@@ -162,5 +162,8 @@ The kernel-portable ideas are all closed here:
    expect more from it.
 4. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). The only
    two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
-5. halo 3 (QSA selected-key kernel) last: largest attention item, highest risk,
-   and its value depends on step 2.
+5. halo 3 (QSA selected-key kernel) last, and **only on new evidence**: a working
+   port was built and measured on 2026-12-19 and did half the work at 1.8x the cost
+   (10.5 -> 18.9 ms at 2049 live keys, PPL 1.72 -> 7.62). See
+   [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md) for the numbers, the four
+   traps it cost and what would reopen it.
