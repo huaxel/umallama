@@ -676,3 +676,21 @@ Side find: `halo-box/build-vulkan/bin/llama-bench` no longer starts - `libssl.so
 while openssl 3.5.9 is still in the store. The waiter prepends that lib dir, which is enough (build
 13755 runs again). Same class of breakage as the ROCm runtime earlier: check `ldd` before blaming a
 binary.
+
+### 2026-12-23: production preset audit after a day of installs and deletions
+
+Checked the live `/etc/halo-box/models.ini` against the recorded optima and against the filesystem, since
+371 GB of experiment weights were deleted today and the router was restarted several times:
+
+- Knobs match the measured bests: Qwen4 `ubatch 2048`, `c 131072`, `spec-draft-n-max 3`, `p-min 0.15`,
+  32,768-row shortlist, q8_0 draft K/V; Qwen3.6 the same minus the shortlist width (`b 2048`).
+- Every `model` and `spec-draft-shortlist` path resolves and has the expected size (Qwen4 33 GB, Qwen3.6
+  21 GB, shortlists 76 KB / 120 KB).
+- The three `/cache-*` misses are sandbox paths, not host ones: `bwrap` binds them to
+  `/mnt/ai_models/cachy-kv-cache/halo-box-*-cdisk`, all present (disk caches 32 GB + 17 GB).
+- Persistent shader cache: 2,150 files, 62 MB, 932 written in the last day - the f16 GDN norm, chunked
+  GDN and prefetch-GEMM variants are all cached, so a restart no longer pays shaderc.
+
+No drift found. Worth repeating after any release install, because all three failure modes are silent:
+a missing shortlist refuses the row list with one warning among hundreds of lines, a missing model falls
+back to the next catalog entry, and an empty cache just makes the first request slow.
