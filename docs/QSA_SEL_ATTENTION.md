@@ -1,10 +1,29 @@
 # QSA selected-key attention: what a port has to beat, and what already failed
 
-Status: **do not port without new evidence.** A working attempt was built and measured on 2026-12-19; it
-did less work than the path it replaced and was still ~1.8x slower, with broken numerics. This page exists
-so nobody spends a second session rediscovering that.
+Status: **the kernel is the real remaining prefill lever; the 2026-12-19 port was a faulty port, not a
+refutation.** Corrected later on 2026-12-23 - see "Correction" below. The port did less work than the path
+it replaced and was still ~1.8x slower, with broken numerics; a retry must start from its four traps and
+from a correctness oracle, not from its code.
 
-## The premise that does not hold
+## Correction (2026-12-23, late)
+
+The section "The premise that does not hold" argued that halo's gain needs deep pruning that Qwen4's call
+does not have. halo-box's own engine contradicts that on the **same model file and depth**:
+
+- interleaved profiles at `pp4096`: attention 112.8 / 113.2 ms ours vs 67.3 / 67.6 ms halo (10 calls), i.e.
+  ~11.3 vs ~6.7 ms per call - and attention calls are long, bandwidth-shaped nodes where the profiler
+  agrees with op-level timing;
+- wall clock: halo's lead grows with context (~9% at 4K, ~12% at 32K, ~13.5% at 64K, provisional), which is
+  what an attention-side difference does and nothing else on the roadmap does;
+- not a staging difference: halo also dequantizes the whole quantized cache once per prefill call
+  (`dequant && !gather`, gather only when the compact rows are fewer than the cells), as we do.
+
+So halo's maskless per-query kernel *is* faster on Qwen4's call. The port lost because it was wrong - its
+output magnitudes were 2-3.5x off - and a kernel that computes the wrong thing has no meaningful speed.
+What would reopen it is now simply a retry that passes a CPU-reference op test at the model's exact shape
+before any timing, built against the traps below.
+
+## The premise argued at the time (refuted above)
 
 halo-box's `flash_attn_sel_cm.comp` (maskless selected-key attention, RDNA3 cooperative-matrix) posts its
 gain **against the scalar sparse path at 32K context**, where selection prunes deeply - a handful of keys

@@ -174,8 +174,9 @@ ms interleaved; llama-bench agrees) - the family split inside it is not resolved
    expect more from it.
 4. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). The only
    two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
-5. halo 3 (QSA selected-key kernel) last, and **only on new evidence**: a working
-   port was built and measured on 2026-12-19 and did half the work at 1.8x the cost
-   (10.5 -> 18.9 ms at 2049 live keys, PPL 1.72 -> 7.62). See
-   [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md) for the numbers, the four
-   traps it cost and what would reopen it.
+5. halo 3 (QSA selected-key kernel): **the one remaining lever that scales with depth**.
+   halo's own engine runs Qwen4's attention at ~6.7 vs our ~11.3 ms/call and its lead grows
+   with context, so the 2026-12-19 port (half the work at 1.8x the cost, PPL 1.72 -> 7.62)
+   was a faulty port, not a refutation. A retry starts with a CPU-reference op test at the
+   model's exact shape, before any timing. See
+   [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md) for the traps.
