@@ -277,4 +277,7 @@ criteria. Read it before starting a new kernel port.
 [docs/FORK_ENV.md](docs/FORK_ENV.md) lists every environment switch this fork
 adds, generated from the source. After adding or removing a `getenv` switch run
 `python3 scripts/fork-env-inventory.py`; `--check` fails when the file is stale.
-Put a comment next to the read: it becomes the switch's description.
+Put a comment next to the read: it becomes the switch's description. The
+`.pre-commit-config.yaml` entry for it is inert today: the upstream flake8 hook
+pins `flake8-no-print`, which conflicts with `flake8 7.0.0`, so the suite cannot
+build its environments and no hook is installed. Run the script by hand.
