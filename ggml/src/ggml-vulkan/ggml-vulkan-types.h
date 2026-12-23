@@ -791,6 +791,9 @@ enum topk_moe_mode {
 
 enum rms_norm_mode {
     RMS_NORM_MUL,
+    RMS_NORM_MUL_MUL,
+    RMS_NORM_SCALE,
+    RMS_NORM_MUL_SIGMUL_CPY, // short rows only: f16(normalised * gamma * sigmoid(z)), the qwen4exp GDN output norm
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
     RMS_NORM_MUL_ROPE,
@@ -1084,6 +1087,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_mul_add_mul_partials_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f32;
     vk_pipeline pipeline_rms_norm_set_rows_f32_f16;
+    vk_pipeline pipeline_rms_norm_small_f32;          // one subgroup per row, ne00 <= 256
+    vk_pipeline pipeline_rms_norm_mul_small_f32;
+    vk_pipeline pipeline_rms_norm_mul_mul_small_f32;  // RMS_NORM + MUL + MUL (gated norm)
+    vk_pipeline pipeline_rms_norm_scale_small_f32;    // RMS_NORM + SCALE (GDN q/k l2 norm)
+    vk_pipeline pipeline_rms_norm_mul_sigmul_small_f32_f16; // RMS_NORM + MUL + SIGMOID + MUL + CPY(f16)
     vk_pipeline pipeline_rms_norm_partials_f32;
     vk_pipeline pipeline_rms_norm_mul_partials_f32;
     std::array<vk_pipeline, 3> pipeline_rms_norm_mul_rope_f32_f32;

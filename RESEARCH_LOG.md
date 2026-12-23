@@ -300,3 +300,17 @@ Results (quiet box, interleaved, llama-bench pp4096 ub2048 fa1 q8_0 KV, -r 2):
 - Worst-case placement (GGML_VK_PREFER_HOST_MEMORY=1): Qwen4 1958 -> 2031, Qwen3.8 442 -> 527 t/s (no regression).
 - Decode tg128 unchanged within noise (pf needs n >= 32).
 Correctness: MUL_MAT all types Vulkan 2/2 backends passed, qwen4exp/qwen35moe/qwen35 arch OK.
+
+## 2026-12-23 short-row subgroup RMS norm + fused f16 GDN output norm (halo-box port)
+
+Ported halo's `rms_norm_small.comp` (one subgroup per row, ne00 <= 256) with RMS_NORM(+MUL), RMS_NORM_SCALE (GDN q/k l2),
+RMS_NORM_MUL_MUL and RMS_NORM_MUL_SIGMUL_CPY: the Qwen4 GDN output norm writes ssm_out's f16 B directly, rows padded by
+LLAMA_GDN_NORM_PAD (default 128 f16). Adapted for our fused wqkv_z: z is a strided view, read in place (token stride via
+pc.ne). The small kernel never replaces a codegen epilogue dispatch (that hijack broke qwen4exp arch NMSE 3e2 until guarded),
+and SCALE / MUL_MUL only take it at >= 256 rows (decode n=1: epilogue 1.51 us vs small 1.90 us).
+Switches: LLAMA_GDN_NORM_F16 (auto on Vulkan), GGML_VK_DISABLE_RMS_NORM_SMALL.
+
+Qwen4 hybrid-vC-mtp pp4096 (interleaved): 2056/2051 -> 2122/2122 t/s (+3.3%); host-memory placement 2039 -> 2145 (+5.2%).
+Per pass: norm + sigmoid-mul + ssm_out 95.3 ms -> 65.1 ms. Decode unchanged (16.30 ms/token). Qwen3.6-vE neutral (2683 vs 2686).
+PPL c512x2: Qwen4 11.609 -> 11.571, Qwen3.6 19.659 -> 19.725 (both inside +/-1.4 / +/-2.7).
+Checks: full Vulkan op suite 28083/28083, qwen4exp/qwen35moe/qwen35 arch OK.

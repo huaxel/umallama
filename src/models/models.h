@@ -3355,6 +3355,9 @@ struct llama_model_qwen4exp : public llama_model_base {
         // one row-padded f16 xn destination per graph (see build_hc_mix)
         ggml_tensor * hc_xn_pad_buf = nullptr;
 
+        // one row-padded f16 GDN norm destination per graph (see build_norm_gated)
+        ggml_tensor * gdn_norm_pad_buf = nullptr;
+
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(
              llm_graph_input_rs * inp,
