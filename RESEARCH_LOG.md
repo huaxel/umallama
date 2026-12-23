@@ -386,3 +386,7 @@ host wiring was missing.
   458/458; GDN op tests OK; 12/12 `GDN_CONV_PREFILL` synthetic whole-graph cases; Qwen3.6-vE FOLDTRY reaches all layers.
 - Timing note: a single 9B pp512 pass read 1495 vs 1328 t/s (+12.5%) with fold on, but the box was at load ~32 from
   another session and an interleaved A/B could not settle it; a clean A/B is still to be measured.
+- qwen4exp graph path verified directly: with the fold head gate temporarily lowered to 1 (the arch fixture has 2
+  value heads), `test-llama-archs -a qwen4exp` stays at NMSE 1.11e-07 (same as unfolded; before the concat-head fix the
+  same test read 1.2e-5). The real Qwen4 file reports `qwen4exp.ssm.time_step_rank = 32`, so the production gate (32)
+  admits it; gate restored and all targets rebuilt.
