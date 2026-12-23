@@ -15219,7 +15219,9 @@ static constexpr int64_t ggml_vk_gdn_chunk_min = 64;
 // q/k/v rows with unit element stride, q and k with the same strides, >= 64 tokens.
 static bool ggml_vk_gdn_chunk_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * dst, const ggml_tensor * q, const ggml_tensor * k) {
     const ggml_tensor * v = dst->src[2];
-    return ctx->device->pipeline_gdn_chunk_scan && dst->src[6] == nullptr && dst->src[10] == nullptr &&
+    // replay (rs_replay prefill): only without keep and without the fused pending stores, which stay CPY nodes there
+    const bool replay_ok = dst->src[6] == nullptr || ggml_get_op_params_i32(dst, 2) == 0;
+    return ctx->device->pipeline_gdn_chunk_scan && replay_ok && dst->src[10] == nullptr &&
            v->ne[0] == 128 && q->ne[0] == 128 && dst->src[3]->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) == 1 &&
            v->ne[2] >= ggml_vk_gdn_chunk_min && q->nb[0] == sizeof(float) && k->nb[0] == sizeof(float) && v->nb[0] == sizeof(float) &&
            k->nb[1] == q->nb[1] && k->nb[2] == q->nb[2] && k->nb[3] == q->nb[3] && v->ne[1] % q->ne[1] == 0 &&
@@ -15238,8 +15240,12 @@ static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_cont
     const size_t qku = 3 * CL * 128 / 2;
     const size_t tpu = CL * CL + 2 * CL;
     const size_t scr_size = sizeof(uint32_t) * ((size_t) n_seqs * neq1 * nch * qku + (size_t) n_seqs * H * nch * tpu);
-    if (ctx->prealloc_size_split_k < scr_size) {
-        ctx->prealloc_size_split_k = scr_size;
+    // replay: the state after the kept pending tokens goes to scratch after the chunk scratch
+    const bool replay = dst->src[6] != nullptr;
+    const size_t st_off  = GGML_PAD(scr_size, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    const size_t st_size = replay ? sizeof(float) * 128 * 128 * (size_t) H * n_seqs : 0;
+    if (ctx->prealloc_size_split_k < st_off + st_size) {
+        ctx->prealloc_size_split_k = st_off + st_size;
         ggml_vk_preallocate_buffers(ctx, subctx);
     }
     if (ctx->prealloc_split_k_need_sync) {
@@ -15250,7 +15256,36 @@ static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_cont
         src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i]);
     }
     const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
-    const vk_subbuffer scr_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+    const vk_subbuffer scr_buf = { ctx->prealloc_split_k, 0, scr_size };
+    if (replay) {
+        // the scalar replay kernel with no new tokens and keep set writes exactly the post-replay state (its s_off is 0)
+        const ggml_tensor * pk = dst->src[6], * pv = dst->src[7], * pgb = dst->src[8];
+        const uint32_t n_pend = (uint32_t) ggml_get_op_params_i32(dst, 1);
+        const vk_op_gated_delta_net_push_constants rpc = {
+            H, 0u, n_seqs,
+            (uint32_t)(src_q->nb[1] / 4), (uint32_t)(src_q->nb[2] / 4), (uint32_t)(src_q->nb[3] / 4),
+            (uint32_t)(dst->src[1]->nb[1] / 4), (uint32_t)(dst->src[1]->nb[2] / 4), (uint32_t)(dst->src[1]->nb[3] / 4),
+            (uint32_t)(src_v->nb[1] / 4), (uint32_t)(src_v->nb[2] / 4), (uint32_t)(src_v->nb[3] / 4),
+            (uint32_t)(src_beta->nb[1] / 4), (uint32_t)(src_beta->nb[2] / 4), (uint32_t)(src_beta->nb[3] / 4),
+            neq1 | ((uint32_t)(src_v->ne[3] / src_q->ne[3]) << 16),
+            1.0f / sqrtf(128.0f), 1u,
+            1u | (n_pend << 16),
+            (uint32_t)(pk->nb[1] / 4),  (uint32_t)(pk->nb[2] / 4),  (uint32_t)(pk->nb[3] / 4),
+            (uint32_t)(pv->nb[1] / 4),  (uint32_t)(pv->nb[2] / 4),  (uint32_t)(pv->nb[3] / 4),
+            (uint32_t)(pgb->nb[1] / 4), (uint32_t)(pgb->nb[2] / 4), (uint32_t)(pgb->nb[3] / 4),
+            0u, 0u, 0u, 0u,
+        };
+        vk_pipeline rp = ggml_vk_op_get_pipeline(ctx, dst->src[0], dst->src[1], dst->src[2], dst, dst->op);
+        GGML_ASSERT(rp != nullptr);
+        const vk_subbuffer st_buf = { ctx->prealloc_split_k, st_off, st_size };
+        ggml_pipeline_request_descriptor_sets(ctx, rp, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, rp,
+            { src_buf[0], src_buf[1], src_buf[2], src_buf[3], src_buf[4], src_buf[5], st_buf,
+              ggml_vk_tensor_subbuffer(ctx, pk), ggml_vk_tensor_subbuffer(ctx, pv), ggml_vk_tensor_subbuffer(ctx, pgb),
+              ggml_vk_tensor_subbuffer(ctx, dst->src[9]), dst_buf },
+            rpc, { H, n_seqs, 128 });
+        src_buf[5] = st_buf;
+    }
     vk_op_gdn_chunk_push_constants pc = {
         H, n_tokens, n_seqs, 128u * H * n_tokens * n_seqs,
         (uint32_t)(src_q->nb[1] / 4), (uint32_t)(src_q->nb[2] / 4), (uint32_t)(src_q->nb[3] / 4),
@@ -15262,7 +15297,8 @@ static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_cont
     };
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_gdn_chunk_prep, 1);
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_gdn_chunk_scan, 1);
-    // the two extra bindings (conv state, taps) are unread placeholders without the conv fold
+    // the two extra bindings (conv state, taps) are unread placeholders without the conv fold; the prep does not read
+    // the state, so it runs concurrently with the replay
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_gdn_chunk_prep,
         { src_buf[0], src_buf[1], src_buf[3], src_buf[4], scr_buf, src_buf[0], src_buf[0] }, pc, { neq1, nch, n_seqs });
     ggml_vk_sync_buffers(ctx, subctx);

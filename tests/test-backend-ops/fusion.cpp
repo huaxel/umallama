@@ -2167,6 +2167,15 @@ struct test_gdn_prologue : public test_case {
         return "GDN_PROLOGUE";
     }
 
+    // the 65-token non-replay case runs the Vulkan RDNA3 chunked GDN (f16 WMMA operands, see test_gated_delta_net)
+    double max_nmse_err(ggml_backend_t backend) override {
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0 &&
+            S == 128 && n_seq_tokens >= 64 && !replay) {
+            return std::max(test_case::max_nmse_err(backend), 5e-7);
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return verify; }
 

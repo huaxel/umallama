@@ -361,6 +361,11 @@ struct test_gated_delta_net_replay : public test_case {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
+        // Vulkan RDNA3 chunked prefill also runs the non-keep replay ops (replay prologue + chunk), see test_gated_delta_net
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(backend))), "Vulkan") == 0 &&
+            head_size == 128 && n_seq_tokens >= 64 && !kda && !keep) {
+            return std::max(test_case::max_nmse_err(backend), 5e-7);
+        }
         if (is_htp_backend(backend) && !kda && (head_size == 64 || head_size == 128) && n_seq_tokens >= 8) {
             return 5e-3;
         }

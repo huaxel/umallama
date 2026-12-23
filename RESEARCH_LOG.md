@@ -327,3 +327,15 @@ replay sources, S_v 128, scalar gate, K == 1, >= 64 tokens. GGML_VK_DISABLE_GDN_
 - NOT active in production: served MTP builds the replay/pending-store GDN variant for every ubatch (rs_replay), which
   this kernel does not handle. Halo avoids it by building a plain K=1 GDN for wide ubatches. Stage 2 = replay support.
 - Folds still to port: q/k l2 norm (RMS_NORM_SCALE, ~10 ms) and conv + SiLU (~21 ms) into the chunk loads.
+
+### 2026-12-23 stage 2: replay support (served MTP prefill)
+
+Served MTP builds the replay GDN variant for every ubatch, so stage 1 never engaged in production. Chunk path now also
+takes replay ops with keep=0 and no fused pending stores: the scalar replay kernel is dispatched first with n_tokens=0
+and keep set, which writes exactly the post-replay state into split-k scratch, then the chunked op reads it instead of the
+state input. No extra buffer or copy; the prep does not read the state so it still overlaps.
+- Replay op 2048 tokens, v_repeat 3, n_pend 4: 3655 -> 1281 us (2.9x); 1673: 1485 -> 1110 us.
+- Served MTP prefill (Qwen4, 5769 prompt): GDN 55.8/54.9 -> 38.4 ms per 2K pass; pp 1472 -> 1683 t/s in the profiled pass.
+- Correctness: 98/98 GDN ops (incl. every replay/pending case) vs CPU; qwen4exp/qwen35moe/qwen35/qwen3next 3/3 each;
+  Qwen3.6 PPL 10.2575 -> 10.2547; 3-turn served MTP chat on both arms answered the needle questions identically (873).
+  GDN_PROLOGUE 65-token case moves to the chunked path: bound raised to 5e-7 on Vulkan for these shapes only.
