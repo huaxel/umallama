@@ -525,3 +525,29 @@ never reached an arm. Both were stopped by their own memory guard rather than by
 The queued waiter was disarmed (SIGKILL, so its restart trap could not fire) because its quiet-window
 test would have stopped `halo-box` in the middle of that job's run. Op-level evidence for the cap stands
 (1.38x at 32K, 1.6x at 64K); what is missing is the whole-model number and the Qwen4 4K control.
+
+### 2026-12-23: the cap's op-level win does not reach the model (null at pp2048 @ d32768)
+
+Six interleaved arms, same binary, Qwen4-hybrid-vC-mtp, `pp2048 @ d32768`, q8_0 KV, `-r 2`,
+card free of other models (52 GB available, load 10-13):
+
+| arm | t/s |
+|---|---|
+| cap unset | 1746.65 ± 3.28, 1677.80 ± 5.81, 1742.26 ± 3.34 |
+| cap 32 MB | 1732.61 ± 27.60, 1746.57 ± 25.18, 1763.90 ± 1.55 |
+
+Medians 1742.26 vs 1746.57: **+0.25%**, and the within-pair order is inconsistent (one pair
+negative). No model-level effect, against 1.38x at op level on the same shapes.
+
+**Why both numbers are right.** The op case is query-starved: 16 query rows per slice serve the whole
+4352-cell list, so the staging copy (68 MB at 32K) is a kernel of its own whose latency dominates the
+call - 32 ms of a 23 ms-uncapped call is almost all copy. A 2048-token prefill hands each list many
+query tiles instead, so the same copy is amortised: 10 calls x 68 MB write plus 68 MB read is 1.36 GB
+of a pass that moves tens of GB in ~1.17 s, i.e. under 1% - which is what was measured. This is the
+same trap as the prefetch GEMM (op win that was a placement artefact) and the f16 K/V twin: op-level
+shares here are only trustworthy when the query count matches the model's.
+
+Consequence for the roadmap: the cap is **not** the deep-context lever it was promoted to. It stays
+available and off by default; the honest open question is narrow prompts at depth (a re-read of a long
+context with few new tokens), which is unmeasured because that needs the card alone for ~10 minutes
+and another session's benchmark keeps taking it.
