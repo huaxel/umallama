@@ -606,3 +606,27 @@ k=2048 n_expert=256 batch=2048` on 24 calls:
 (2395.6 vs 2682.6), so this is specific to the gate/up + SwiGLU step, and it is the largest closeable
 item left: ~27 ms on q4_K alone, against a dense-kernel ceiling of ~8.6 TF at this shape, i.e. the op
 is already above dense and halo shows 13.8 is reachable.
+
+#### The pair gap: we run the f32 chain, halo runs the f16 one
+
+At the identical shape the difference is not the shader (`mul_mm_id_glu.comp` is the same file modulo our
+IQ4_XS support) and not the pipeline parameters (`{128,1,1}`, 32 subgroups, in both). It is which of the
+four variants each engine picks, and that is decided by the activation dtype: `B_F32=1` for the f32
+activations variant, `OUT_F32=1` for an f32 store.
+
+Our own tree carries both fusions, 40 lines apart in `ggml_vulkan.cpp`:
+
+- `MUL_MAT_ID_PAIR_SWIGLU_F32` - 3 nodes (two `MUL_MAT_ID` plus the SwiGLU on f32 projections),
+  `num_additional_fused_ops = 2`, sets `fused_mmid_pair_glu_f32`; **this is what Qwen4 takes**
+  (the profile line says `_F32`).
+- `MUL_MAT_ID_PAIR_SWIGLU` - 5 nodes, `num_additional_fused_ops = 4`, the chain with the f16
+  projection store between the two matmuls; **this is what halo takes** (their profile has no suffix).
+
+So the 27% is the f16-activation chain beating the f32 one at the same arithmetic, consistent with the
+f16-intermediates design that halo applies throughout (its `_mm_cpy16`, `HC_POST_GATE_NORM_CPY`). Our
+HC chain already moved to f16 (`hc_norm_f16`); the MoE input has not.
+
+Next step, scoped: make the Qwen4 MoE path emit the f16 projections so the 5-node fusion matches, then
+measure the pair op at `q4_K m=512 n=8 k=2048 batch=2048` (`10.83 -> 13.81 TF` is the ceiling halo
+demonstrates) and the model at `pp4096`. Expected ceiling ~27 ms/pass on q4_K plus 4-5 on q5_K, i.e.
+~3% of a pass - above this box's noise floor, unlike the two items closed above.
