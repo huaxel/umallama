@@ -229,3 +229,30 @@ same binary, `LLAMA_CUDA_WEIGHT_PREFETCH=0` off vs on, four arms each):
 - Reverted; tree restored to `e49de81ed`. Prefetch does not pay on the requantized Qwen4 (likely
   extra read traffic outweighs latency hiding in this weight mix); do not re-port without a
   per-model threshold/shape study.
+
+## 2026-12-23 current gap vs halo-box (same Qwen4 hybrid model, Vulkan)
+
+Head-to-head `llama-bench -p 4096 -n 128 -b 4096 -ub 2048 -fa 1 -ngl 99 -r 2` on the production
+`Qwen4-35B-A3B-hybrid-vC-mtp.gguf`:
+- umallama `cc020796e`: pp4096 1997 / 2040 t/s, tg128 67.65 / 65.72 t/s
+- halo-box `290950038` (Dec 17 build): pp4096 2308 / 2315 t/s, tg128 64.74 / 64.75 t/s
+
+So Qwen4 prefill still trails halo-box by ~14-15%; raw decode is ~3% faster on umallama. On Qwen3.6-vE
+the first clean pair was pp4096 2786 vs 3000 t/s (halo +7.7%) and tg128 78.8 vs 76.6 (umallama +2.8);
+round 2 was host-load noisy for both.
+
+`profile.py` per-pass profile of the same Qwen4 pp4096 run: umallama 1050.5 ms vs halo 929.9 ms.
+The main umallama charges:
+- QSA selection attention: `FLASH_ATTN_EXT ... m(4352,2,1,1024)` 10 calls / 113.1 ms vs halo's
+  `FLASH_ATTN_EXT` 9 calls / 60.6 ms + `FA_SEL_KV_DEQUANT` 5.0 ms -> ~47 ms, the largest single item.
+  Requires halo's `flash_attn_sel_cm` head-in-columns kernel + maskless QSA graph plumbing.
+- Dense quant GEMMs: our mmq path trails halo's register-prefetch/XL/wave32 dense coopmat stack
+  (e.g. `q6_K m=2048 n=2048 k=4096`: 70.5 vs 48.7 ms; `q5_K m=12288`: 129.0 vs ~111 ms). Halo's
+  dense prefetch stack (`mul_mm_pf_funcs.glsl` + XL 256x256 + wave32) is absent here.
+- MoE gate/up pair SwiGLU: our `MUL_MAT_ID_PAIR_SWIGLU_F32` q4_K 74.4 ms vs halo f16-output
+  `MUL_MAT_ID_PAIR_SWIGLU` 56.7 ms; halo's f16 MoE graph chain (`fused_moe_f16`) is not ported.
+- Smaller: HC/MoE epilogue fusions (`HC_MOE_EPI_SE`, HC defer), bf16->f16 weights, GDN conv folding.
+
+Closing the gap is not a flag change; highest-value next step is the QSA selected-key kernel port
+(or the dense prefetch stack if prioritizing Qwen3.6/Qwen4 GEMMs). Profile logs in /tmp only; no
+production or source change this pass.
