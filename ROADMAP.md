@@ -147,8 +147,14 @@ The kernel-portable ideas are all closed here:
 
 ## Order of work
 
-1. halo 1 (HC + MoE epilogue, ~15% of a pass). Largest single target
-   and a fusion rather than a new algorithm.
+1. **MoE gate/up pair: switch Qwen4 to the f16 activation chain** (+50.7 ms today).
+   Same-state profiles show the whole pp4096 gap is attention (+48.4) and this
+   pair (+50.7), against our wins on HC (-19.2), dense GEMM (-22.6) and MoE down
+   (-9.6). At the identical shape we run `MUL_MAT_ID_PAIR_SWIGLU_F32` at 10.83 TF
+   where halo runs the 5-node f16 chain at 13.81 TF; both fusions already exist in
+   our `ggml-vulkan.cpp` (40 lines apart), so this is a graph-dtype change plus a
+   measurement, not a new kernel. Ceiling ~27 ms/pass (~3%, above the noise floor).
+   Retired: the HC + MoE epilogue item - HC is 19.2 ms *faster* than halo's.
 2. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
 3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
    and now measured at model level (-0.8%, `pp4096`); conv is only 2.1% of a
