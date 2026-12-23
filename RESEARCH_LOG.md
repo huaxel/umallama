@@ -446,3 +446,23 @@ the depth slowdown survives without it (18 -> 31 ms). The growing cost is the sc
 the q8_0 K+V cache is ~71 MB (34K: ~38 MB; 4K: ~4.7 MB), past the 32 MB MALL, so selected rows stop being cache hits. A selected-key kernel only
 wins if it improves locality (pool-ordered compact reads), not just by dropping the mask. Default unchanged; the clean
 gather-vs-dequant A/B belongs in the quiet-window queue.
+
+## 2026-12-23 — QSA depth slowdown, corrected (no GPU used)
+
+Correction to the previous entry: the row lists are **already** in cell order. `top_k_rows.comp` ranks picks by pick
+index `p` (pool order, `indexer_kpool_by_order`), not by score, so "reorder the reads by pool" is not available.
+The `kv_rows` perf cases use independent shuffled lists per slice, so they are a pessimistic proxy.
+
+Per-call traffic at the served shape (1024 lists x 4352 cells x K,V):
+
+| depth | q8_0 cache | f16 scratch | time | via f16 scratch (default) | via q8_0 gather |
+|---:|---:|---:|---:|---:|---:|
+| 4K  | 4.5 MB  | 8.4 MB   | 12.9 ms | 9.1 GB -> 710 GB/s | 4.9 GB -> 377 GB/s |
+| 32K | 35.7 MB | 67.1 MB  | 27.1 ms | 337 GB/s | 179 GB/s |
+| 64K | 71.3 MB | 134.2 MB | 29.4 ms | 310 GB/s | 165 GB/s |
+
+At 4K both copies live in the 32 MB MALL; past it the gather re-reads from DRAM once per 2-token group. Wider groups
+(union lists) were already measured to lose (group 8 vs 2: 2x the FA time at 16-32K, see `prompt_group_for`).
+So the lever is bytes per re-read: past the MALL, the default whole-cache f16 dequant doubles them.
+Added opt-in `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=<MB>` (UMA only; 32 = MALL): skips the f16 copy when it exceeds the cap.
+Default unchanged until a clean model-level A/B at 4K/32K/64K plus `FLASH_ATTN_EXT` correctness on Vulkan.

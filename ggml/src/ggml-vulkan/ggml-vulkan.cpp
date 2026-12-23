@@ -12204,9 +12204,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  (k->nb[1] != (uint64_t)HSK * ggml_type_size(k->type) ||
                                   v->nb[1] != (uint64_t)HSV * ggml_type_size(v->type)) &&
                                  (HSK % 8) == 0 && (HSV % 8) == 0);
-    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead
+    // if row lists would read each quantized cache cell 4+ times on average, dequantize the whole cache instead.
+    // On UMA the f16 copy doubles the working set the row gather re-reads; once it outgrows the last-level cache
+    // the gather reads it from DRAM, where the half-size quantized cache stays resident longer (Qwen4 QSA op cases
+    // under load: dequant wins at 4K cells, loses at 34K/64K). GGML_VK_FA_DEQUANT_CACHE_MAX_MB=<MB> caps the f16
+    // copy on UMA (32 matches the MALL); unset or 0 keeps the uncapped rule until a clean model-level A/B decides.
+    static const uint64_t dequant_cache_max_bytes = [] {
+        const char * e = getenv("GGML_VK_FA_DEQUANT_CACHE_MAX_MB");
+        return (e ? (uint64_t) atoll(e) : 0ull) << 20;
+    }();
+    const uint64_t dequant_cache_bytes = (uint64_t) nek1 * nek3 * (HSK * nek2 + HSV * nev2) * sizeof(ggml_fp16_t);
     const bool dequant_cache = kv_rows && !rows_compact && k_quant && v_quant &&
-                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3;
+                               (uint64_t)neq3 * std::min<int64_t>(KV, nek1) >= 4 * (uint64_t)nek1 * nek3 &&
+                               (!ctx->device->uma || dequant_cache_max_bytes == 0 || dequant_cache_bytes <= dequant_cache_max_bytes);
     // rows per head in the f16 scratch
     const uint32_t kv_scratch_rows = dequant_cache ? (uint32_t)nek1 : KV;
     const size_t kv_scratch_ts = kv_raw_strided ? ggml_type_size(k->type) : sizeof(ggml_fp16_t);
