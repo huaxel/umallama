@@ -443,6 +443,6 @@ In-model Qwen4 pp32768 last ubatch: `dequant_cache` 20.8 / 28.7 ms per call vs g
 1474/1577 t/s) - inside this box's load noise. Conclusion: the whole-cache dequant (which `neq3*min(KV,nek1) >=
 4*nek1*nek3` selects for this call at every realistic depth, since neq1 = 2 rules out rows_compact) is not what grows;
 the depth slowdown survives without it (18 -> 31 ms). The growing cost is the scattered row gather itself: at 64K cells
-the q8_0 K+V cache is ~68 MB, past the 32 MB MALL, so selected rows stop being cache hits. A selected-key kernel only
+the q8_0 K+V cache is ~71 MB (34K: ~38 MB; 4K: ~4.7 MB), past the 32 MB MALL, so selected rows stop being cache hits. A selected-key kernel only
 wins if it improves locality (pool-ordered compact reads), not just by dropping the mask. Default unchanged; the clean
 gather-vs-dequant A/B belongs in the quiet-window queue.
