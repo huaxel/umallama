@@ -215,3 +215,17 @@ Fresh `rocprofv3` on one pp2048 Qwen4 chunk showed `mul_mat_q<Q5_K,128>` (attn_q
 112/96/80/64 vs default 128 at the exact production shape (`MUL_MAT type_a=q5_K m=12288 n=2048 k=2048`):
 J128 5049/5002 us, J96 5058/5039, J112 5262/5348, J80 5499/5462, J64 5980/5970. Default J128 stays;
 added the production-shape Q5_K case to `tests/test-backend-ops/gemm.cpp` as regression/perf cover.
+
+## ROCm Qwen4 decode small-weight prefetch experiment (2026-12-23, negative)
+
+Ported halo-box `e59e505d2` + `28caec648` (side-stream prefetch of <4 MB decode weights into L2
+between large reads, enabled for Qwen4) with our newer concurrent-stream API. Verified the kernel
+launches on `qwen4exp` (rocprofv3), correctness `qwen4exp`/`qwen35moe` arch tests passed, and
+benchmarked the production hybrid Qwen4 on ROCm0 (`llama-bench -p 0 -n 128 -r 3 -fa 1 -ngl 99`,
+same binary, `LLAMA_CUDA_WEIGHT_PREFETCH=0` off vs on, four arms each):
+
+- 4 MB threshold: off 52.91 / 50.51 t/s vs on 43.84 / 44.29 t/s — clearly slower.
+- 1 MB threshold: off 49.96 / 52.69 t/s vs on 49.56 / 49.38 t/s — neutral/slightly slower.
+- Reverted; tree restored to `e49de81ed`. Prefetch does not pay on the requantized Qwen4 (likely
+  extra read traffic outweighs latency hiding in this weight mix); do not re-port without a
+  per-model threshold/shape study.
