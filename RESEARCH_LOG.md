@@ -414,3 +414,11 @@ Attention share rises 11.1% -> 18.1% with depth and the call grows 12.86 -> 27.1
 fixed (m 4352): halo's selected-key kernel is maskless and stayed ~14 ms/call at 4K in the earlier comparison. That makes
 the QSA selected-key kernel the largest single long-context lever; a 131K point is still to be measured once the box is
 quiet.
+
+64K point on the same probe (65536 tokens, 64 ubatches; host load ~50; absolute inflation, shares meaningful):
+last-ubatch pass **1539.7 ms**, `FLASH_ATTN_EXT` **294.4 ms (19.1%, 29.44 ms/call)**, `LIGHTNING_INDEXER`
+**85.4 ms (5.5%, 8.54 ms/call)**, `GATED_DELTA_NET 66.9 ms (4.3%)`. Attention's share rises 11.1% (4K) -> 18.1%
+(32K) -> 19.1% (64K), and the fixed-row QSA call goes 12.86 -> 27.10 -> 29.44 ms: the selected-key kernel with
+maskless compact rows is therefore worth roughly half of that bucket (~150 ms, ~10% of a 64K pass), larger at 131K.
+This confirms roadmap step 2's gate in favour of eventually doing halo 3 (QSA selected-key kernel); a 131K point and
+clean-box timing remain for the quiet window.
