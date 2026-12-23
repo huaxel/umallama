@@ -342,3 +342,26 @@ state input. No extra buffer or copy; the prep does not read the state so it sti
 - Installed 90a79dbe2723-slim-20261223-105711 (op suite 28083/28083 green; live 11,335-token prompt at ~1402 t/s, correct
   needle, draft acceptance 1.00, zero journal errors). Banner still prints 158d7fa38: cmake caches the commit at configure
   time and build-vulkan was configured after the stage-1 commit; release name and source.tar.gz carry 90a79dbe2.
+
+## 2026-12-23 Qwen4 pp4096 composition with the current build (`0408379bc`)
+
+Roadmap step 1, two `GGML_VK_PERF_LOGGER` passes of `llama-bench -p 4096 -b 2048 -ub 2048 -fa 1 q8_0 KV`, idle box,
+production model unloaded. Pass totals 1767.6 ms then 1384.1 ms, so only the shares are usable.
+
+| share | item | ops |
+|---:|---|---|
+| ~25% | dense k-quant GEMMs | q5_K m=12288 21.6 TF, q6_K m=2048 k=4096 23.2 TF, q6_K m=260 k=8192 10.5 TF, q6_K m=8192 k=256 10.8 TF, q6_K m=512 11.0 TF |
+| ~24% | MoE experts | MUL_MAT_ID_DOWN_MUL q5_K 8.2%, PAIR_SWIGLU q4_K 7.6%, q5_K 3.1%, iq4_xs 3.1%, q6_K 2.4% |
+| ~15% | HC chain | HC_POST_SIGMOID_GATE_NORM_F16 6.4% (77 calls), DSV4_HC_PRE 5.3% (80), 8-way ADD 3.4% (38) |
+| **10.1%** | QSA attention | FLASH_ATTN_EXT 10 calls, 13.97 ms/call |
+| 3.0% | GDN | chunked path, 30 calls at 1.38 ms |
+| 2.1% | conv | CONCAT_SSM_CONV_SILU, 30 calls at 0.97 ms |
+| ~1% | q/k l2 norm | dropped out of the top 20 once warm |
+
+Absolute per-op times swing with process warm-up, not clock state: the 2048-token GDN shape measured 3570 us on a
+cold process, then 2160 us warm in the same process, and the profile's own GDN share moved 5.9% -> 3.0% between the
+two passes. Consequence: on this box, per-op numbers from separate processes are not comparable, and a profile's
+absolute ms are not either; use interleaved A/B or shares of one pass.
+
+The measurement changes the roadmap order: the HC chain (~15%) is the largest ported-fusion target, ahead of QSA
+attention (10.1%) and well ahead of conv + q/k norm (~5% together).

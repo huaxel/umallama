@@ -24,33 +24,33 @@ kill criterion.
 
 ## Where the cost actually is today
 
-Vulkan is what serves; ROCm is the fallback at about 0.71x.
+Vulkan is what serves; ROCm is the fallback at about 0.71x. The composition
+below comes from two `GGML_VK_PERF_LOGGER` passes of Qwen4 pp4096 on the current
+build (2026-12-23, recorded in RESEARCH_LOG.md). Pass totals moved 1768 ->
+1384 ms between the two runs, so only the shares are usable: on this box a
+per-op time from another process is not comparable, because warm-up moves it by
+up to 1.6x. Use interleaved A/B or shares of one pass.
 
-The last full per-pass profile of Qwen4 prefill (a 2048-token ubatch) predates
-three landings and is now stale: dense prefetch GEMMs (`bf2aded29`), the fused
-f16 GDN output norm (`6276ba82e`) and the chunked GDN (`158d7fa38`,
-`90a79dbe2`). What that profile said, and what it says after the landings:
-
-| item | before | now |
-|---|---:|---:|
-| dense k-quant GEMMs | 30-40 ms behind halo-box | ahead (q5_K m=12288 130 -> 104 ms, 29.8 TF) |
-| GDN recurrence | 50.0 ms | 35.1 ms (replay op 3655 -> 1281 us) |
-| GDN output norm | 9.5 ms | merged into the norm+copy fusion (13.2 ms incl. copy) |
-| conv + SiLU | ~21 ms | unchanged, second pass |
-| q/k l2 norm | ~10 ms | unchanged, separate |
-| QSA selection attention | 113.1 ms vs halo 60.6 + 5.0 | unchanged |
-| HC + MoE epilogue | ~102 ms vs halo ~88 | unchanged |
-
-So the first action for any engine's roadmap is the same: **re-profile Qwen4
-pp4096 with `GGML_VK_PERF_LOGGER=1` before picking the next kernel.** The
-ordering below rests on the four items that today's profile could not have
-changed, but their sizes may have shifted.
+| share | item | note |
+|---:|---|---|
+| ~25% | dense k-quant GEMMs | already ahead of halo-box after the prefetch tile (q5_K m=12288 at 21.6 TF) |
+| ~24% | MoE experts | DOWN_MUL q5_K 8.2%, PAIR_SWIGLU q4_K 7.6% |
+| ~15% | HC chain | HC_POST_SIGMOID_GATE_NORM_F16 6.4%, DSV4_HC_PRE 5.3%, 8-way ADD 3.4% |
+| 10.1% | QSA attention | 10 calls at 14.0 ms, still ~42 ms behind halo-box |
+| 3.0% | GDN | chunked path, 1.38 ms per 2K layer |
+| 2.1% | conv | CONCAT_SSM_CONV_SILU, 0.97 ms per layer |
+| ~1% | q/k l2 norm | separate pass |
 
 ## halo-box / strix-llama.cpp
 
 A llama.cpp fork, so items here are patches, not ports.
 
-1. **Fold conv + SiLU and the q/k l2 norm into the chunked GDN prep.** Its
+1. **HC + MoE epilogue fusions** (`HC_MOE_EPI_SE`, `HC_POST_GATE_NORM_CPY`,
+   defer). [measured here] ~15% of a pass: 6.4% HC post, 5.3% HC pre, 3.4% in
+   the 8-way MoE reduction that halo folds into its epilogue. Cost: medium,
+   three fusions with their own matchers. Kill if the chain does not fall by a
+   third.
+2. **Fold conv + SiLU and the q/k l2 norm into the chunked GDN prep.** Its
    `gdn_chunk_prep.comp` loads through the conv taps and normalises inside the
    kernel. Ours runs `ssm_conv_state` (~21 ms) and `RMS_NORM+MUL` (~10 ms) as
    separate passes. [measured here] Expected ~31 ms per pass, 3% of prefill.
@@ -61,10 +61,10 @@ A llama.cpp fork, so items here are patches, not ports.
    Cost: medium, three fusions with their own matchers. Kill if the epilogue
    share does not fall by a third.
 3. **QSA selected-key attention** (`flash_attn_sel_cm`, head-in-columns, plus a
-   maskless QSA graph). [measured here] ~42 ms per pass, the largest single
-   item. Cost: high, and three earlier attempts failed on the graph plumbing
-   rather than the kernel. Do not start it before 1 and 2, and before the
-   long-context question below is answered.
+   maskless QSA graph). [measured here] 10.1% of a pass (10 calls at 14.0 ms)
+   and about 42 ms behind halo-box. Cost: high, and three earlier attempts
+   failed on the graph plumbing rather than the kernel. Do not start it before
+   1 and 2, and before the long-context question below is answered.
 
 ## Gufo
 
@@ -130,13 +130,11 @@ The kernel-portable ideas are all closed here:
 
 ## Order of work
 
-1. Re-profile Qwen4 pp4096 with the current build. Everything below is ordered
-   on the stale profile.
-2. halo 1 (conv + norm fold, ~31 ms) and G2 share one kernel change.
-3. halo 2 (HC + MoE epilogue, ~14 ms).
-4. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
-5. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). These are
-   the only two ROCm items with a plausible wide effect; S3 is shape-hunting
-   afterwards.
-6. halo 3 (QSA selected-key kernel) last: largest single item, highest risk,
-   and its value depends on step 4.
+1. halo 1 (HC + MoE epilogue, ~15% of a pass). Largest single target
+   and a fusion rather than a new algorithm.
+2. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
+3. halo 2 (conv + norm fold, ~5%) and G2 share one kernel change.
+4. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). The only
+   two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
+5. halo 3 (QSA selected-key kernel) last: largest attention item, highest risk,
+   and its value depends on step 2.
