@@ -485,3 +485,26 @@ So `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` changes nothing at short context and rem
 the copy): FLASH_ATTN_EXT 6,361/6,361, two backends. Default stays uncapped until the queued depth A/B
 reads at 4K/32K/64K; the earlier "6,361 passed" claim on its own did not prove the branch ran, which is
 what this entry adds.
+
+### 2026-12-23: the dequant cap is worth 1.38-1.6x on the attention call at depth (op level)
+
+Same binary, arms interleaved 0/32/32/0 with `GGML_VK_FA_DEQUANT_CACHE_MAX_MB`, model call shape
+(`hsk=hsv=256`, nh=2, gqa=8, q8_0 cache, 4352-cell lists, 1024 slices), `us/run` from
+`test-backend-ops perf -o FLASH_ATTN_EXT -p n_cells=<cells>,`. Box carried 12-15 load from other
+sessions throughout, which is why the arms were interleaved and the ranges are quoted, not just medians.
+
+| cache cells (context) | copy size | cap unset | cap 32 MB | verdict |
+|---:|---:|---|---|---|
+| 4,352 (4K) | 8 MB | 16.3-18.9 ms | 16.3-17.7 ms | indistinguishable (copy fits, cap inert) |
+| 34,816 (32K) | 68 MB | 32.2-34.8 ms | 22.3-24.9 ms | **1.38x faster** |
+| 65,536 (64K) | 128 MB | 33.5-43.8 ms | 24.4-30.4 ms | **1.6x faster** |
+
+Every capped arm beat every uncapped arm at 32K and at 64K (max capped < min uncapped), so the
+direction does not rest on the medians. At 64K this is 10 calls x ~16 ms = ~160 ms per pass, against
+the recorded 294 ms of attention in a 64K pass (19%), i.e. ~10% of a deep pass.
+
+This revises the earlier inference: the f16-vs-q8_0 K/V test (1.88x bytes for 1.10x time) said the
+gather is not bandwidth-bound, and it still is not - what costs is the *staging copy* (one dense
+write plus one dense read per call), which the cap removes entirely. Default stays uncapped in the
+tree until the model-level arm in `q4-ab2-wait.sh` reads; the op tests pass with the cap on
+(FLASH_ATTN_EXT 6,361/6,361). Qwen3.6 is unaffected: the cap only applies to the rows path.
