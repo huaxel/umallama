@@ -145,6 +145,18 @@ The kernel-portable ideas are all closed here:
 - Prefill/decode disaggregation and the paged-KV lookup cache: server-level
   features for multi-machine serving; not applicable to one box.
 
+## How to size a prize (read before picking an item)
+
+The per-op decomposition is trustworthy for *where* time goes and not for *how much* is recoverable.
+Interleaved profiles (2026-12-23) show the same labelled MoE call twice in one pass at 7,937 and 3,943 us,
+and 2,267 us in isolation; the dense GEMM, by contrast, agrees across instruments (3,686 vs 3,450 us).
+Four targets picked from the decomposition all measured null when built: conv fold (-0.8%), dequant cap
+(+0.25%), f16 MoE chain (a wash), selected-key attention (1.8x slower with half the work).
+
+Size a candidate with a wall-clock A/B of the change itself, and treat any expected gain under ~5% of a
+pass as unproven until that A/B exists. Known real gap: halo-box is 2-5% faster at `pp4096` (1001.5/951.7
+ms interleaved; llama-bench agrees) - the family split inside it is not resolved.
+
 ## Order of work
 
 1. **MoE gate/up pair: switch Qwen4 to the f16 activation chain** (+50.7 ms today).
