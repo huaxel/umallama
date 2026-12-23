@@ -72,8 +72,13 @@ A llama.cpp fork, so items here are patches, not ports.
    wider union groups already lost 2x, so a mask-free kernel alone does not
    address the deep-context cost. Cheaper first step, already in the tree as an
    opt-in: `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` stops doubling the re-read bytes
-   with a whole-cache f16 copy past the MALL. Measure it at 4K/32K/64K, then
-   decide whether a kernel that cuts bytes per re-read is still worth porting.
+   with a whole-cache f16 copy past the MALL. **Measured op level (2026-12-23):**
+   `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` leaves 4K unchanged (16-19 ms), makes the
+   32K call 1.38x faster (32-35 -> 22-25 ms) and the 64K call 1.6x faster
+   (34-44 -> 24-30 ms), every arm ordered. That is ~160 ms of a 64K pass (~10%),
+   so the staging copy, not the gather, is what depth costs. Remaining: the
+   model-level arm queued in `q4-ab2-wait.sh`; then this is the first lever to
+   land here, ahead of any selected-key kernel.
 
 ## Gufo
 
