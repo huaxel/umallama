@@ -1972,6 +1972,21 @@ static constexpr uint32_t ggml_vk_ssm_scan_prefill_shmem_size() {
     return 2 * T * (2 * d_state + rows + 1) * sizeof(float);
 }
 
+// LDS row-stride padding for the KHR coopmat tiles: RADV since 25.3 wants 2 instead of the 4-element default (fewer LDS bank
+// conflicts on gfx11); Intel SLM uses no padding (halo-box).
+static uint32_t ggml_vk_coopmat_shmem_pad(const vk_device& device, uint32_t bk) {
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+        device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
+        return 0;
+    }
+    if (device->coopmat_support && bk >= 32 &&
+        device->driver_id == vk::DriverId::eMesaRadv &&
+        device->properties.driverVersion >= VK_MAKE_API_VERSION(0, 25, 3, 0)) {
+        return 2;
+    }
+    return 4;
+}
+
 static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     uint32_t lut_size = 0;
@@ -2012,9 +2027,7 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
 
     // Needs to be kept up to date on shader changes
     // Needs to stay aligned with ggml_vk_mul_mm_spec.
-    const bool intel_shmem_stride_pad_zero = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
-                                              device->driver_id == vk::DriverId::eIntelProprietaryWindows;
-    const uint32_t bank_conflict_offset = intel_shmem_stride_pad_zero ? 0 : (device->coopmat_support ? 8 : 1);
+    const uint32_t bank_conflict_offset = device->coopmat_support ? 2 * ggml_vk_coopmat_shmem_pad(device, warptile[3]) : 1;
     const uint32_t type_size = device->fp16 ? sizeof(ggml_fp16_t) : sizeof(float);
     const uint32_t warps = warptile[0] / warptile[10];
 
@@ -2232,6 +2245,8 @@ uint32_t get_subgroup_size(const std::string &pipeline_name, const vk_device_arc
     }
     return 0; // If no matching configuration is found
 }
+
+static bool ggml_vk_mm_prefetch_enabled(const vk_device & device);
 
 static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
     switch (type) {
@@ -2991,10 +3006,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     auto const &ggml_vk_mul_mm_spec = [&device](std::vector<uint32_t> spec, bool aligned) {
         spec.push_back(aligned ? 1u : 0u);  // constantID=11: ALIGNED
-        if (device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
-            device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
-            spec.push_back(0u);  // constantID=12: SHMEM_STRIDE_PAD = 0
-            spec.push_back(1u);  // constantID=13: APPLY_SLM_A_RESHAPE = true
+        const uint32_t pad = ggml_vk_coopmat_shmem_pad(device, spec[3]);  // spec[3] is the warptile BK
+        const bool intel_slm = device->vendor_id == VK_VENDOR_ID_INTEL && device->coopmat_support &&
+                               device->driver_id == vk::DriverId::eIntelProprietaryWindows;
+        if (intel_slm || pad != 4) {
+            spec.push_back(pad);                  // constantID=12: SHMEM_STRIDE_PAD
+            spec.push_back(intel_slm ? 1u : 0u);  // constantID=13: APPLY_SLM_A_RESHAPE
         }
         return spec;
     };
@@ -3537,6 +3554,76 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             FOR_EACH_LUT_FP4_TYPE(X_CM1)
         }
 #undef X_CM1
+
+        // register-prefetch dense variants (ggml_vk_dense_pf_route): the quant tiles retiled for wave32 subgroups at the same
+        // BLOCK_SIZE (WM / WN halve until the warp grid tiles BM x BN again) with the subgroup size pinned to WARP
+        if (ggml_vk_mm_prefetch_enabled(device)) {
+            std::vector<vk_tile_config> tc_pf = tc_mmq;
+            const bool pf_w32 = device->vendor_id == VK_VENDOR_ID_AMD && device->subgroup_size_control &&
+                                device->subgroup_min_size <= 32 && device->subgroup_max_size >= 32 && device->subgroup_size != 32;
+            if (pf_w32) {
+                for (auto & tc : tc_pf) {
+                    std::vector<uint32_t> t = tc.warptile;
+                    if (t.size() < 11 || tc.narrow_n_max != 0) {
+                        continue;
+                    }
+                    t[10] = 32;
+                    for (int guard = 0; guard < 4 && t[0] / t[10] != (t[1] / t[4]) * (t[2] / t[5]); ++guard) {
+                        if (t[4] >= t[5] && t[4] > t[7]) { t[4] /= 2; } else { t[5] /= 2; }
+                    }
+                    if (t[0] / t[10] == (t[1] / t[4]) * (t[2] / t[5]) && t[4] >= t[7] && t[5] >= t[8]) {
+                        tc.warptile = t;
+                    }
+                }
+            }
+            auto cm1_create_pf = [&](vk_matmul_pipeline_key key, const std::string& name, size_t len, const char * data) {
+                key.pf = true;
+                auto tc = filter_tc(tc_pf, key.type_a, false);
+                tc.erase(std::remove_if(tc.begin(), tc.end(), [](const vk_tile_config & c) { return c.narrow_n_max != 0; }), tc.end());
+                if (!tc.empty()) create_mm_pipelines(key, tc, name, vk_matmul_shaders{{len, data}, {}}, sizeof(vk_mat_mat_push_constants), 3, cm1_spec, false, true, 0, true, pf_w32 || cm1_pin);
+            };
+#define X_CM1_PF(TYPE, tstr) \
+            if (device->coopmat_acc_f16_support) { \
+                cm1_create_pf({TYPE, GGML_TYPE_F32, false, true},  "matmul_" #tstr "_f32_pf_f16acc", matmul_##tstr##_f32_pf_f16acc_cm1_len, matmul_##tstr##_f32_pf_f16acc_cm1_data); \
+                cm1_create_pf({TYPE, GGML_TYPE_F16, false, true},  "matmul_" #tstr "_f16_pf_f16acc", matmul_##tstr##_f16_pf_f16acc_cm1_len, matmul_##tstr##_f16_pf_f16acc_cm1_data); \
+            } \
+            if (device->coopmat_acc_f32_support) { \
+                cm1_create_pf({TYPE, GGML_TYPE_F32, false, false}, "matmul_" #tstr "_f32_pf",        matmul_##tstr##_f32_pf_cm1_len,        matmul_##tstr##_f32_pf_cm1_data); \
+                cm1_create_pf({TYPE, GGML_TYPE_F16, false, false}, "matmul_" #tstr "_f16_pf",        matmul_##tstr##_f16_pf_cm1_len,        matmul_##tstr##_f16_pf_cm1_data); \
+            }
+            X_CM1_PF(GGML_TYPE_Q4_K, q4_k)
+            X_CM1_PF(GGML_TYPE_Q5_K, q5_k)
+            X_CM1_PF(GGML_TYPE_Q6_K, q6_k)
+            X_CM1_PF(GGML_TYPE_IQ4_XS, iq4_xs)
+#undef X_CM1_PF
+            // XL 256x256 tier of the dense pf pipelines (halo-box): 16 wave32 subgroups of 64x64, BK 32, aligned only,
+            // picked per shape by ggml_vk_mm_xl_ok (halves the staged elements and B re-reads per WMMA)
+            if (device->coopmat_m == 16 && device->coopmat_n == 16 && device->coopmat_k == 16 && device->vendor_id == VK_VENDOR_ID_AMD) {
+                const std::vector<uint32_t> xl_warptile = { 512, 256, 256, 32, 64, 64, 2, 16, 16, 16, 32 };
+                const std::vector<vk_tile_config> tc_xl = {{ xl_warptile, { 256, 256, 1 }, l_align }};
+                auto cm1_create_xl = [&](vk_matmul_pipeline_key key, const std::string& name, size_t len, const char * data) {
+                    key.pf = true;
+                    key.xl = true;
+                    create_mm_pipelines(key, tc_xl, name, vk_matmul_shaders{{len, data}, {}}, sizeof(vk_mat_mat_push_constants), 3, cm1_spec, false, true, 0, true, true);
+                };
+#define X_CM1_PF_XL(TYPE, tstr) \
+                if (ggml_vk_matmul_shmem_support(device, xl_warptile, false, TYPE)) { \
+                    if (device->coopmat_acc_f16_support) { \
+                        cm1_create_xl({TYPE, GGML_TYPE_F32, false, true},  "matmul_" #tstr "_f32_pf_f16acc_xl", matmul_##tstr##_f32_pf_f16acc_cm1_len, matmul_##tstr##_f32_pf_f16acc_cm1_data); \
+                        cm1_create_xl({TYPE, GGML_TYPE_F16, false, true},  "matmul_" #tstr "_f16_pf_f16acc_xl", matmul_##tstr##_f16_pf_f16acc_cm1_len, matmul_##tstr##_f16_pf_f16acc_cm1_data); \
+                    } \
+                    if (device->coopmat_acc_f32_support) { \
+                        cm1_create_xl({TYPE, GGML_TYPE_F32, false, false}, "matmul_" #tstr "_f32_pf_xl",        matmul_##tstr##_f32_pf_cm1_len,        matmul_##tstr##_f32_pf_cm1_data); \
+                        cm1_create_xl({TYPE, GGML_TYPE_F16, false, false}, "matmul_" #tstr "_f16_pf_xl",        matmul_##tstr##_f16_pf_cm1_len,        matmul_##tstr##_f16_pf_cm1_data); \
+                    } \
+                }
+                X_CM1_PF_XL(GGML_TYPE_Q4_K, q4_k)
+                X_CM1_PF_XL(GGML_TYPE_Q5_K, q5_k)
+                X_CM1_PF_XL(GGML_TYPE_Q6_K, q6_k)
+                X_CM1_PF_XL(GGML_TYPE_IQ4_XS, iq4_xs)
+#undef X_CM1_PF_XL
+            }
+        }
 
         if (device->coopmat_int_support && (rdna3 || rdna4)) {
             cm1_create_mmq({GGML_TYPE_Q4_0,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_0_q8_1",   MATMUL_SHADERS(matmul_q4_0_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
@@ -8088,11 +8175,43 @@ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_t
     return ctx->device->fp16 && prec_allows_f16;
 }
 
+// Register-prefetch dense coopmat GEMM (mul_mm_pf_funcs.glsl, from halo-box ac0e4bef1 + c9c5d812a): the dense k-quant
+// GEMMs leave int8 MMQ for an f16-B KHR coopmat tile that issues the next K tile's loads before the current WMMAs and runs
+// as wave32 subgroups. RADV coopmat1 only. GGML_VK_MM_PREFETCH=0 keeps everything on int8 MMQ.
+static bool ggml_vk_mm_prefetch_enabled(const vk_device & device) {
+    static const bool env_on = [] { const char * e = getenv("GGML_VK_MM_PREFETCH"); return e == nullptr || atoi(e) != 0; }();
+    return env_on && device->coopmat_support && !device->coopmat2 && device->driver_id == vk::DriverId::eMesaRadv;
+}
+
+static bool ggml_vk_dense_pf_type(ggml_type t) {
+    return t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K || t == GGML_TYPE_IQ4_XS;
+}
+
+// K < 1024 stays on int8 (one K step cannot amortise the B conversion); N < 32 is decode / verify, which stays on mat-vec or int8;
+// M < 128 is the small ssm_beta_alpha GEMM (m=64, 64 us int8 vs 205 us pf on Qwen4).
+static bool ggml_vk_dense_pf_route(const vk_device & device, ggml_type t, int64_t m, int64_t k, int64_t n) {
+    if (!ggml_vk_mm_prefetch_enabled(device) || !ggml_vk_dense_pf_type(t) || m < 128 || k < 1024 || n < 32) {
+        return false;
+    }
+    return true;
+}
+
+// XL tier gate (halo-box): XL when its wave count is at most half of the L tile's, for the routed k-quants, k >= 1024, m >= 1024.
+static bool ggml_vk_mm_xl_ok(const ggml_backend_vk_context * ctx, ggml_type type, uint32_t m, uint32_t n, uint32_t k) {
+    if (!ggml_vk_dense_pf_type(type) || m < 1024 || k < 1024) {
+        return false;
+    }
+    const uint32_t cu = std::max(ctx->device->shader_core_count, 1u);
+    const uint32_t waves_xl = CEIL_DIV(CEIL_DIV(m, 256u) * CEIL_DIV(n, 256u), cu);
+    const uint32_t waves_l  = CEIL_DIV(CEIL_DIV(m, 128u) * CEIL_DIV(n, 128u), 2 * cu);
+    return 2 * waves_xl <= waves_l;
+}
+
 static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipeline_map(
         ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec prec,
-        bool mul_mat_id = false, bool stream_k = false, ggml_type dst_type = GGML_TYPE_F32, bool hc_epi = false, bool hc_x_f16 = false) {
+        bool mul_mat_id = false, bool stream_k = false, ggml_type dst_type = GGML_TYPE_F32, bool hc_epi = false, bool hc_x_f16 = false, bool pf = false, bool xl = false) {
     bool f16acc = ggml_vk_get_mul_mat_mat_f16acc(ctx, src0_type, src1_type, prec);
-    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, dst_type, hc_epi, hc_x_f16};
+    vk_matmul_pipeline_key key{src0_type, src1_type, mul_mat_id, f16acc, stream_k, dst_type, hc_epi, hc_x_f16, pf || xl, xl};
     auto it = ctx->device->pipeline_matmul.find(key);
     if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
         // Try without f16acc
@@ -8690,6 +8809,14 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (hc_dq8 || dq8_dense_pipe != nullptr) {
         can_quantize_y = false;
     }
+    // the dense k-quant prefill GEMMs take the register-prefetch f16-B coopmat tile instead of int8 MMQ
+    const bool pf_route = hc_mix == nullptr && !to_fp8 && !split_m && !x_non_contig && dst->type == GGML_TYPE_F32 &&
+                          weight_scale == nullptr && input_scale == nullptr &&
+                          ggml_vk_dense_pf_route(ctx->device, src0->type, ne01, ne10, ne11) &&
+                          (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
+    if (pf_route) {
+        can_quantize_y = false;
+    }
 
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
@@ -8706,8 +8833,13 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     ggml_type mmp_type_a = src0->type;
     const ggml_type mmp_type_b = y_kernel_type;
     const ggml_type mmp_type_d = dst->type;
-    const std::vector<vk_matmul_pipeline_pair> * mmp_map =
-        ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, mmp_type_d);
+    const std::vector<vk_matmul_pipeline_pair> * mmp_map = nullptr;
+    if (pf_route && !quantize_y) {
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, mmp_type_d, false, false, true);
+    }
+    if (mmp_map == nullptr) {
+        mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, mmp_type_d);
+    }
 
     const bool qx_needs_dequant = mmp_map == nullptr || (x_non_contig && !quantize_y_fp8);
     const bool qy_needs_dequant = y_needs_reformat;
@@ -8760,6 +8892,14 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         return narrow_fp8 ? map.front().aligned : ggml_vk_guess_matmul_pipeline_map(ctx, map, ne01, ne11, aligned, false, aligned_k_tail);
     };
     vk_pipeline pipeline = select_pipeline(*mmp_map);
+    if (pf_route && aligned && !qx_needs_dequant &&
+        ggml_vk_mm_xl_ok(ctx, src0->type, (uint32_t) ne01, (uint32_t) ne11, (uint32_t) ne10)) {
+        const std::vector<vk_matmul_pipeline_pair> * xl_map =
+            ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, mmp_type_d, false, false, true, true);
+        if (xl_map != nullptr && !xl_map->empty() && xl_map->front().aligned) {
+            pipeline = xl_map->front().aligned;
+        }
+    }
 
     bool use_dq8 = false;
     if (hc_mix != nullptr) {

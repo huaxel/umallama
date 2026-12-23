@@ -950,6 +950,15 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // dense k-quant GEMMs at prefill width: k >= 1024 and n >= 32 take the Vulkan register-prefetch f16-B coopmat tile
+    // (aligned and unaligned n / m, partial tiles, f16 B)
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
+        for (auto [m, n, k] : std::vector<std::array<int64_t, 3>>{{256, 64, 1024}, {260, 100, 2048}, {512, 33, 4096}, {1000, 128, 1024}, {128, 256, 8192}}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F16, 256, 96, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 256, 64, 1024, {2, 1}, {1, 1}));
+    }
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         for (int64_t k : {1, 2, 3, 5, 8}) {
@@ -2155,6 +2164,21 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     // so these four are the shapes that decide whether the fast path is taken: two take it, two do not.
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 12288, 2048, 2048, {1, 1}, {1, 1})); // gdn qkv_gate (vC)
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 17408, 2048, 5120, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 5120, 2048, 17408, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 17408, 2048, 5120, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_XS, GGML_TYPE_F32, 5120, 1024, 17408, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 6144, 1024, 5120, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 5120, 1024, 6144, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 5120, 1024, 6144, {1, 1}, {1, 1})); // qwen3.8 dense
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K, GGML_TYPE_F32, 8192, 2048, 2048, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, 2048, 4096, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 512, 2048, 2048, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, 2048, 2048, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, 2048, 256, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, 2048, 512, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 260, 2048, 8192, {1, 1}, {1, 1})); // halo cmp
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 256, 2048, 8192, {1, 1}, {1, 1})); // halo cmp
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 2048, {1, 1}, {1, 1})); // control: dq8 taken
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,  2048, 2048, 4096, {1, 1}, {1, 1})); // ssm_out / attn_output
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32,   512, 2048, 2048, {1, 1}, {1, 1})); // shared expert / attn_k,v

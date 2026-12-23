@@ -279,3 +279,24 @@ Model level is placement-sensitive and NOT a safe default:
 
 Shipping it requires fixing the GTT sensitivity (e.g. halo's XL 256x256 tier which halves staged elements, or a
 B-tile access order that is TLB-friendly), then re-measuring with PREFER_HOST_MEMORY as the worst case.
+
+## 2026-12-23 dense prefetch GEMM shipped with XL tier and RADV LDS pad
+
+The earlier pf port was reverted because its L pf tile lost 21% on Qwen3.8 pp4096 q8_0 KV. Root cause found in
+halo-box's later commits: the XL 256x256 tier (`xl_warptile {512,256,256,32,64,64,2,16,16,16,32}`, 16 wave32
+subgroups, pinned to 32) halves the B re-reads per WMMA, its prefetch loop keeps only row 0's tile addressing in
+registers (XL_IDX_BASE, all types except q4_K) and re-reads B fragments per accumulator row
+(`subgroupMemoryBarrierShared`), staying at 192 VGPRs with 0 spills. Also ported halo's RADV LDS stride pad
+(SHMEM_STRIDE_PAD 2 instead of 4 for RADV >= 25.3, bk >= 32) and its shmem-size mirror.
+
+Routing: q4_K/q5_K/q6_K/iq4_xs dense GEMMs with m >= 128, k >= 1024, n >= 32 (m=64 ssm_beta_alpha stays int8:
+64 us vs 205 us); XL when 2*waves_xl <= waves_l. `GGML_VK_MM_PREFETCH=0` keeps everything on int8.
+
+Results (quiet box, interleaved, llama-bench pp4096 ub2048 fa1 q8_0 KV, -r 2):
+- Qwen4 hybrid-vC-mtp: 1967/1975 -> 2038/2048 t/s (+3.6%); in-model pass 1042 -> 988 ms; q5_K m=12288 130 -> 104 ms
+  (29.8 TF, beats halo's split 111 ms), q6_K m=260 k=8192 62 -> 47 ms, q6_K m=2048 k=4096 71 -> 69 ms.
+- Qwen3.6-vE: 2692/2806 -> 2731/2865 t/s (+1.5-2.1%).
+- Qwen3.8-27B: 445/440 -> 509/529 t/s (+14-20%); the old -21% regression is gone.
+- Worst-case placement (GGML_VK_PREFER_HOST_MEMORY=1): Qwen4 1958 -> 2031, Qwen3.8 442 -> 527 t/s (no regression).
+- Decode tg128 unchanged within noise (pf needs n >= 32).
+Correctness: MUL_MAT all types Vulkan 2/2 backends passed, qwen4exp/qwen35moe/qwen35 arch OK.
