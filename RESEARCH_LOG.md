@@ -551,3 +551,26 @@ Consequence for the roadmap: the cap is **not** the deep-context lever it was pr
 available and off by default; the honest open question is narrow prompts at depth (a re-read of a long
 context with few new tokens), which is unmeasured because that needs the card alone for ~10 minutes
 and another session's benchmark keeps taking it.
+
+### 2026-12-23: the shipped GDN conv fold is neutral at model level (it was credited ~5%)
+
+`b8b9fed11` (conv + SiLU folded into the chunked GDN prep, with the q/k-norm fold) is **installed in
+production** `db289b267e76`, but its speed was never measured at model level. Four interleaved arms,
+same binary, `GGML_VK_GDN_CONV_FOLD` 0/1/1/0 on Qwen4, `pp4096 ub2048 q8_0 KV`:
+
+| arm | t/s |
+|---|---|
+| fold off | 2105.28 ± 10.61, 2112.30 ± 10.81 |
+| fold on | 2091.06 ± 70.74, 2093.15 ± 54.89 |
+
+Medians 2108.8 vs 2092.1: **-0.8%**, with 5-7x the variance. No benefit; if anything a small cost.
+
+The arithmetic said so in advance and should have been done before the port: the recorded pass profile
+puts conv at 2.1% of a pass (0.97 ms/layer), so a perfect fold can save at most 2.1% - and at pp4096 a
+pass is ~1.9 s, i.e. ~40 ms absolute, below this box's resolution. The "~20 ms/pass, ~5%" figure that
+justified the port conflated a 2K-token pass with a 4K one and was never re-derived.
+
+Consequence: keep it (correct - PPL identical, op and arch tests green, and the state-ordering bug it
+exposed is fixed), but stop crediting a gain, and do not look for the remaining prefill gap in conv.
+Rule for the rest of the campaign: before porting a fusion, divide its profiled share by the pass it
+was measured in and compare that with the box's noise floor.
