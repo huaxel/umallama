@@ -404,8 +404,8 @@ so treat absolute values as inflated and shares within a pass as meaningful):
 | bucket | pp4096 last ubatch (1159.4 ms) | pp32768 last ubatch (1500.9 ms) |
 |---|---:|---:|
 | `FLASH_ATTN_EXT` (QSA selection attention) | 128.6 ms (11.1%) | **271.0 ms (18.1%)** |
-| dense k-quant GEMMs (q5_K/q6_K) | ~370 ms (32%) | ~420 ms (28%) |
-| MoE pair/down + router | ~270 ms (23%) | ~290 ms (19%) |
+| dense q5_K/q6_K GEMMs | 386.9 ms (33.4%) | 437.5 ms (29.1%) |
+| MoE pair/down + router | 265.8 ms (22.9%) | 299.6 ms (20.0%) |
 | HC chain (`HC_POST...`, `DSV4_HC_PRE`, 8-way ADD) | 173.9 ms (15.0%) | 179.3 ms (11.9%) |
 | GDN core + conv fold (`GATED_DELTA_NET`) | 58.8 ms (5.1%) | 65.0 ms (4.3%) |
 | `LIGHTNING_INDEXER` | — | 44.4 ms (3.0%) |
