@@ -2254,6 +2254,9 @@ void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // carry the CPU-reference check for this kernel.
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_Q8_0));
     test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 34816, 4352, 2, 1024, GGML_TYPE_F16));
+    // the same call at the other measured depths: fixed 4352-row lists, only the cache grows (4K / 64K)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 4352, 4352, 2, 1024, GGML_TYPE_Q8_0));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 65536, 4352, 2, 1024, GGML_TYPE_Q8_0));
 
     // Dense control for the two rows cases directly above: same K/V heads, GQA, key count, query count,
     // dtype and mask, with no row list. It is the ceiling the rows path would reach if the indirection

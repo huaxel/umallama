@@ -428,3 +428,21 @@ clean-box timing remain for the quiet window.
 GDN q/k-norm + conv-fold prepasses (with concat-head state read) shipped to production after Qwen4 PPL parity (1.8239
 fold on/off) and 2B sandbox smoke; live Qwen3.6 request fingerprint b13898-db289b267, shortlist engaged, zero errors.
 The clean fold-on/off speed A/B remains queued in `~/bench36/q4-fold-ab-wait.sh` for a quiet box; rollback 90a79dbe2.
+
+## 2026-12-23 — why Qwen4's QSA call slows with depth (fixed 4352 rows)
+
+Op-level sweep at the model's exact call shape (`hs=256 nh=2 gqa=8 kv=4352 nb=2 n_slices=1024 q8_0`, new perf cases at
+`n_cells` 4352 / 34816 / 65536), two rounds, host load 30-40 from other sessions:
+
+| path | 4K cells | 34K cells | 64K cells |
+|---|---:|---:|---:|
+| `dequant_cache` (current default for this call) | 16.1 / 19.9 ms | 28.7 / 32.2 | 33.2 / 37.0 |
+| direct q8_0 row gather (probe `GGML_VK_PROBE_NO_DQC`, reverted) | 18.0 / 23.1 | 23.7 / 27.1 | 30.7 / 31.2 |
+
+In-model Qwen4 pp32768 last ubatch: `dequant_cache` 20.8 / 28.7 ms per call vs gather 20.7 / 25.2 ms (pp 1470/1325 vs
+1474/1577 t/s) - inside this box's load noise. Conclusion: the whole-cache dequant (which `neq3*min(KV,nek1) >=
+4*nek1*nek3` selects for this call at every realistic depth, since neq1 = 2 rules out rows_compact) is not what grows;
+the depth slowdown survives without it (18 -> 31 ms). The growing cost is the scattered row gather itself: at 64K cells
+the q8_0 K+V cache is ~68 MB, past the 32 MB MALL, so selected rows stop being cache hits. A selected-key kernel only
+wins if it improves locality (pool-ordered compact reads), not just by dropping the mask. Default unchanged; the clean
+gather-vs-dequant A/B belongs in the quiet-window queue.
