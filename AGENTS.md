@@ -273,3 +273,8 @@ Strix Halo / gfx1151. Read it before benchmarking or touching a backend gate.
 [ROADMAP.md](ROADMAP.md) is the dated plan for what is left to take from
 halo-box, Gufo, Strata and Crucible, with per-item evidence grades and kill
 criteria. Read it before starting a new kernel port.
+
+[docs/FORK_ENV.md](docs/FORK_ENV.md) lists every environment switch this fork
+adds, generated from the source. After adding or removing a `getenv` switch run
+`python3 scripts/fork-env-inventory.py`; `--check` fails when the file is stale.
+Put a comment next to the read: it becomes the switch's description.

@@ -14,3 +14,11 @@ repos:
   hooks:
   -   id: flake8
       additional_dependencies: [flake8-no-print]
+- repo: local
+  hooks:
+  - id: fork-env-inventory
+    name: fork env switch inventory is current (docs/FORK_ENV.md)
+    entry: python3 scripts/fork-env-inventory.py --check
+    language: system
+    pass_filenames: false
+    files: ^(ggml|src|common|tools)/.*\.(c|cpp|h|hpp|cu|cuh)$
