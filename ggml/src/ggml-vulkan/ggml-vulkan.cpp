@@ -15229,8 +15229,10 @@ static bool ggml_vk_gdn_chunk_ok(const ggml_backend_vk_context * ctx, const ggml
            dst->src[3]->nb[2] == dst->src[4]->nb[2] && dst->src[3]->nb[3] == dst->src[4]->nb[3];
 }
 
-static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
-    const ggml_tensor * src_q    = dst->src[0];
+static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst,
+                                          const ggml_backend_vk_context::gdn_qk_norm * qkn) {
+    const ggml_tensor * src_q    = qkn ? qkn->q_raw : dst->src[0];
+    const ggml_tensor * src_k    = qkn ? qkn->k_raw : dst->src[1];
     const ggml_tensor * src_v    = dst->src[2];
     const ggml_tensor * src_beta = dst->src[4];
     const uint32_t H = (uint32_t) src_v->ne[1], n_tokens = (uint32_t) src_v->ne[2], n_seqs = (uint32_t) src_v->ne[3];
@@ -15253,7 +15255,7 @@ static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_cont
     }
     vk_subbuffer src_buf[6];
     for (int i = 0; i < 6; ++i) {
-        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i]);
+        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, i == 0 ? src_q : i == 1 ? src_k : dst->src[i], qkn != nullptr && i < 2);
     }
     const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
     const vk_subbuffer scr_buf = { ctx->prealloc_split_k, 0, scr_size };
@@ -15286,34 +15288,60 @@ static void ggml_vk_gated_delta_net_chunk(ggml_backend_vk_context * ctx, vk_cont
             rpc, { H, n_seqs, 128 });
         src_buf[5] = st_buf;
     }
+    // conv + SiLU on load and the q/k l2 norms in the prep (ggml_vk_gdn_qk_norm_prepass / ggml_vk_gdn_conv_fold_prepass):
+    // with the conv fold the q/k/v bindings are the conv input x, plus the conv state and taps; otherwise the two extra
+    // bindings get a placeholder the shader does not read
+    vk_subbuffer cst_buf = src_buf[0];
+    vk_subbuffer cw_buf  = src_buf[0];
+    uint32_t conv_fold = 0u, qc0 = 0u, kc0 = 0u, vc0 = 0u, conv_C = 0u;
+    uint32_t sq1 = (uint32_t)(src_q->nb[1] / 4), sq2 = (uint32_t)(src_q->nb[2] / 4), sq3 = (uint32_t)(src_q->nb[3] / 4);
+    uint32_t sv1 = (uint32_t)(src_v->nb[1] / 4), sv2 = (uint32_t)(src_v->nb[2] / 4), sv3 = (uint32_t)(src_v->nb[3] / 4);
+    const auto cf_it = ctx->gdn_cf.find(dst);
+    if (cf_it != ctx->gdn_cf.end()) {
+        const auto & cf = cf_it->second;
+        GGML_ASSERT(qkn != nullptr);
+        src_buf[0] = src_buf[1] = src_buf[2] = ggml_vk_tensor_subbuffer(ctx, cf.x);
+        cst_buf = ggml_vk_tensor_subbuffer(ctx, cf.state);
+        cw_buf  = ggml_vk_tensor_subbuffer(ctx, cf.kern);
+        // chunks after the first skip the conv-state branch (bit-identical, the branch only made the compiler serialise
+        // the window loads); bit 2 / 3 selects the concat layout (axis 0 / axis 1) holding the saved head state [0..2]
+        conv_fold = 3u | (cf.axis == 0 ? 4u : 8u);
+        qc0 = cf.qc0; kc0 = cf.kc0; vc0 = cf.vc0; conv_C = cf.C;
+        // the q / k / v views are on the contiguous conv output; the conv input x may be a strided view (the qkv|z
+        // projection row where z sits after qkv), so its token and sequence strides apply to the conv indexing
+        sq2 = cf.x_s2; sq3 = cf.x_s3; sv2 = cf.x_s2; sv3 = cf.x_s3;
+    }
     vk_op_gdn_chunk_push_constants pc = {
         H, n_tokens, n_seqs, 128u * H * n_tokens * n_seqs,
-        (uint32_t)(src_q->nb[1] / 4), (uint32_t)(src_q->nb[2] / 4), (uint32_t)(src_q->nb[3] / 4),
-        (uint32_t)(src_v->nb[1] / 4), (uint32_t)(src_v->nb[2] / 4), (uint32_t)(src_v->nb[3] / 4),
+        sq1, sq2, sq3,
+        sv1, sv2, sv3,
         (uint32_t)(src_beta->nb[1] / 4), (uint32_t)(src_beta->nb[2] / 4), (uint32_t)(src_beta->nb[3] / 4),
         neq1, (uint32_t)(src_v->ne[3] / src_q->ne[3]),
         1.0f / sqrtf(128.0f), 1u, nch,
-        0u, 0.0f, 1.0f, 0u, 0u, 0u, 0u, 0u,
+        qkn ? 1u : 0u, qkn ? qkn->eps : 0.0f, qkn ? qkn->mul : 1.0f,
+        conv_fold, qc0, kc0, vc0, conv_C,
     };
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_gdn_chunk_prep, 1);
     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_gdn_chunk_scan, 1);
-    // the two extra bindings (conv state, taps) are unread placeholders without the conv fold; the prep does not read
-    // the state, so it runs concurrently with the replay
+    // the prep does not read the state, so it runs concurrently with the replay
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_gdn_chunk_prep,
-        { src_buf[0], src_buf[1], src_buf[3], src_buf[4], scr_buf, src_buf[0], src_buf[0] }, pc, { neq1, nch, n_seqs });
+        { src_buf[0], src_buf[1], src_buf[3], src_buf[4], scr_buf, cst_buf, cw_buf }, pc, { neq1, nch, n_seqs });
     ggml_vk_sync_buffers(ctx, subctx);
     ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_gdn_chunk_scan,
-        { src_buf[2], src_buf[5], dst_buf, scr_buf, src_buf[0], src_buf[0] }, pc, { H * ctx->device->gdn_chunk_scan_nsplit, n_seqs, 1 });
+        { src_buf[2], src_buf[5], dst_buf, scr_buf, cst_buf, cw_buf }, pc, { H * ctx->device->gdn_chunk_scan_nsplit, n_seqs, 1 });
     ctx->prealloc_split_k_need_sync = true;
 }
 
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
-    if (ggml_vk_gdn_chunk_ok(ctx, dst, dst->src[0], dst->src[1])) {
-        ggml_vk_gated_delta_net_chunk(ctx, subctx, dst);
+    // q/k l2 norms folded into the chunk prep (ggml_vk_gdn_qk_norm_prepass): read the raw views
+    const auto qk_it = ctx->gdn_qk.find(dst);
+    const ggml_backend_vk_context::gdn_qk_norm * qkn = qk_it != ctx->gdn_qk.end() ? &qk_it->second : nullptr;
+    const ggml_tensor * src_q     = qkn ? qkn->q_raw : dst->src[0];
+    const ggml_tensor * src_k     = qkn ? qkn->k_raw : dst->src[1];
+    if (ggml_vk_gdn_chunk_ok(ctx, dst, src_q, src_k)) {
+        ggml_vk_gated_delta_net_chunk(ctx, subctx, dst, qkn);
         return;
     }
-    const ggml_tensor * src_q     = dst->src[0];
-    const ggml_tensor * src_k     = dst->src[1];
     const ggml_tensor * src_v     = dst->src[2];
     const ggml_tensor * src_beta  = dst->src[4];
 
@@ -15375,7 +15403,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     vk_subbuffer src_buf[10] = {};
     for (int i = 0; i < 10; i++) {
         // the replay sources 6..9 bind q when the op has no replay
-        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q);
+        src_buf[i] = ggml_vk_tensor_subbuffer(ctx, i == 0 ? src_q : i == 1 ? src_k : (dst->src[i] ? dst->src[i] : src_q),
+                                              qkn != nullptr && i < 2);
     }
 
     vk_subbuffer mirror_buf{};
@@ -17675,6 +17704,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
     if (ggml_is_empty(node) || ggml_op_is_empty(node->op) || !node->buffer) {
         return false;
     }
+    // computed inside the chunked GDN (ggml_vk_gdn_qk_norm_prepass / ggml_vk_gdn_conv_fold_prepass)
+    if (ctx->gdn_qk_skip.count(node)) {
+        return false;
+    }
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
         return false;
     }
@@ -19840,6 +19873,197 @@ static bool ggml_vk_ssm_conv_direct_at_conv(ggml_backend_vk_context * ctx, const
     return false;
 }
 
+// Chunked GDN with the q/k l2 norms in the prep: a GATED_DELTA_NET whose q and k are each
+// SCALE(RMS_NORM(view)) with no other reader, and which takes the chunk path with the raw views, reads the views and normalises
+// them itself; its four norm nodes are skipped. The nodes are not adjacent to the GDN (the gate and beta chains sit in between),
+// so this is a per-graph table instead of a fused range. Same numbers as rms_norm.comp + scale up to the reduction order.
+static void ggml_vk_gdn_qk_norm_prepass(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    ctx->gdn_qk.clear();
+    ctx->gdn_qk_skip.clear();
+    if (ctx->device->disable_fusion || ctx->device->pipeline_gdn_chunk_prep == nullptr ||
+        (getenv("GGML_VK_GDN_QK_NORM") != nullptr && atoi(getenv("GGML_VK_GDN_QK_NORM")) == 0)) {
+        return;
+    }
+    // Only a GDN with enough tokens can take the chunk path (ggml_vk_gdn_chunk_ok). A decode graph has none, so it skips the
+    // node map below, which costs ~0.14 ms per token on a large hybrid model before the first submit.
+    bool any = false;
+    for (int i = 0; i < cgraph->n_nodes && !any; ++i) {
+        const ggml_tensor * g = cgraph->nodes[i];
+        any = g->op == GGML_OP_GATED_DELTA_NET && g->src[2]->ne[2] >= ggml_vk_gdn_chunk_min;
+    }
+    if (!any) {
+        return;
+    }
+    std::unordered_map<const ggml_tensor *, int> idx;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM || cgraph->nodes[i]->op == GGML_OP_SCALE) {
+            idx[cgraph->nodes[i]] = i;
+        }
+    }
+    // SCALE(RMS_NORM(raw)) over 128-rows, each node computed and read only by the GDN; eps and the factor out
+    auto const & l2_norm = [&](const ggml_tensor * sc, const ggml_tensor *& raw, float & eps, float & mul) -> bool {
+        if (sc->op != GGML_OP_SCALE || sc->src[0] == nullptr || sc->src[0]->op != GGML_OP_RMS_NORM || !idx.count(sc) || !idx.count(sc->src[0])) {
+            return false;
+        }
+        const ggml_tensor * rms = sc->src[0];
+        raw = rms->src[0];
+        if (rms->ne[0] != 128 || rms->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || raw->type != GGML_TYPE_F32 ||
+            ggml_get_op_params_f32(sc, 1) != 0.0f || ((rms->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            !(rms->flags & GGML_TENSOR_FLAG_COMPUTE) || !(sc->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            ggml_node_get_use_count(cgraph, idx[rms]) != 1 || ggml_node_get_use_count(cgraph, idx[sc]) != 1) {
+            return false;
+        }
+        // the prep shader has no misalignment offset for q / k
+        if (ggml_vk_tensor_subbuffer(ctx, raw, true).size != ggml_nbytes(raw)) {
+            return false;
+        }
+        memcpy(&eps, rms->op_params, sizeof(float));
+        mul = ggml_get_op_params_f32(sc, 0);
+        return true;
+    };
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * g = cgraph->nodes[i];
+        if (g->op != GGML_OP_GATED_DELTA_NET || !(g->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            continue;
+        }
+        const ggml_tensor * q_raw = nullptr;
+        const ggml_tensor * k_raw = nullptr;
+        float q_eps, q_mul, k_eps, k_mul;
+        if (!l2_norm(g->src[0], q_raw, q_eps, q_mul) || !l2_norm(g->src[1], k_raw, k_eps, k_mul) || q_eps != k_eps || q_mul != k_mul ||
+            g->src[0] == g->src[1] || !ggml_are_same_shape(q_raw, k_raw) || !ggml_vk_gdn_chunk_ok(ctx, g, q_raw, k_raw)) {
+            continue;
+        }
+        // the GDN reads q_raw / k_raw, later than the norms that are their last graph readers: nothing from the first norm through
+        // the GDN may overwrite them, and the GDN output may not alias them (graph_optimize keeps them allocated through the GDN,
+        // this is the check that it did). The norms and scales of this GDN are not computed, so they write nothing.
+        const ggml_tensor * own[4] = { g->src[0], g->src[0]->src[0], g->src[1], g->src[1]->src[0] };
+        bool ok = q_raw->buffer != nullptr && k_raw->buffer != nullptr;
+        for (int n = std::min(idx[own[1]], idx[own[3]]); n <= i && ok; ++n) {
+            const ggml_tensor * t = cgraph->nodes[n];
+            if (t->buffer == nullptr || t->op == GGML_OP_NONE || ggml_op_is_empty(t->op) || ggml_is_empty(t) ||
+                std::find(std::begin(own), std::end(own), t) != std::end(own)) {
+                continue;
+            }
+            if (ggml_vk_tensors_overlap(t, q_raw, false) || ggml_vk_tensors_overlap(t, k_raw, false)) {
+                ok = false;
+            }
+        }
+        if (!ok) {
+            continue;
+        }
+        ctx->gdn_qk[g] = { q_raw, k_raw, q_eps, q_mul };
+        ctx->gdn_qk_skip.insert({ g->src[0], g->src[0]->src[0], g->src[1], g->src[1]->src[0] });
+    }
+}
+
+// Chunked GDN with the conv + SiLU on load: a GATED_DELTA_NET that already folds its q/k
+// l2 norms (gdn_qk) and whose q, k and v are views of one SILU(SSM_CONV(concat)) that runs direct (ssm_conv_direct_check)
+// reads the conv input x instead; the SSM_CONV and the SILU are skipped, so the [C, T] SiLU output is never written. The conv
+// is computed with ssm_conv.comp MODE 1's expressions: bit-identical to the unfolded chain. graph_optimize keeps x and the conv
+// state allocated through the GDN (ggml_vk_gdn_conv_fold_structural).
+// The scan recomputes each v value from four x rows on its critical path. With few value heads (one wave per 16 state columns,
+// H x 8 waves per sequence) that latency is exposed: Qwen3.5-2B (16 value heads) ran its GDN ~0.5 ms per layer slower than the
+// conv it saved, Flash-Next (48) ~0.02 ms. Fold only from 32 value-head sequences up.
+static constexpr int64_t gdn_conv_fold_min_heads = 32;
+
+// the shape part of the match (no buffers): the GDN's q / k are SCALE(RMS_NORM(view)) and q, k, v are views of the SILU of an
+// SSM_CONV over a concat the direct conv accepts. Returns the concat's node index or -1; fills the direct match.
+static int ggml_vk_gdn_conv_fold_structural(const ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph,
+                                            const std::unordered_map<const ggml_tensor *, int> & idx, const ggml_tensor * g,
+                                            bool runtime, ggml_backend_vk_context::ssm_conv_direct_match & m) {
+    auto raw_of = [](const ggml_tensor * t) -> const ggml_tensor * {
+        return t && t->op == GGML_OP_SCALE && t->src[0] && t->src[0]->op == GGML_OP_RMS_NORM ? t->src[0]->src[0] : nullptr;
+    };
+    const ggml_tensor * q = raw_of(g->src[0]);
+    const ggml_tensor * k = raw_of(g->src[1]);
+    const ggml_tensor * v = g->src[2];
+    if (!q || !k || !v || !q->view_src || q->view_src != k->view_src || q->view_src != v->view_src) {
+        return -1;
+    }
+    if (v->ne[1] * v->ne[3] < gdn_conv_fold_min_heads) {
+        return -1;
+    }
+    const ggml_tensor * su = q->view_src;
+    if (su->op != GGML_OP_UNARY || ggml_get_unary_op(su) != GGML_UNARY_OP_SILU || !su->src[0] || su->src[0]->op != GGML_OP_SSM_CONV) {
+        return -1;
+    }
+    const ggml_tensor * cv = su->src[0];
+    const ggml_tensor * cc = cv->src[0] && cv->src[0]->op != GGML_OP_CONCAT ? cv->src[0]->view_src : cv->src[0];
+    if (!cc || cc->op != GGML_OP_CONCAT || !idx.count(cc) || !idx.count(cv) || !idx.count(g)) {
+        return -1;
+    }
+    const int ci = idx.at(cc);
+    if (!ggml_vk_ssm_conv_direct_check(ctx, cgraph, ci, m, runtime) || m.out != su || m.conv_idx != idx.at(cv) || m.conv_idx >= idx.at(g)) {
+        return -1;
+    }
+    // every view offset is a whole number of floats inside x's [C] rows
+    for (const ggml_tensor * t : { q, k, v }) {
+        if (t->view_offs % sizeof(float) != 0 || t->view_offs / sizeof(float) >= (size_t) m.x->ne[0]) {
+            return -1;
+        }
+    }
+    return ci;
+}
+
+static void ggml_vk_gdn_conv_fold_prepass(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph) {
+    ctx->gdn_cf.clear();
+    if (ctx->gdn_qk.empty() || (getenv("GGML_VK_GDN_CONV_FOLD") != nullptr && atoi(getenv("GGML_VK_GDN_CONV_FOLD")) == 0)) {
+        return;
+    }
+    std::unordered_map<const ggml_tensor *, int> idx;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        idx[cgraph->nodes[i]] = i;
+    }
+    for (const auto & it : ctx->gdn_qk) {
+        const ggml_tensor * g = it.first;
+        ggml_backend_vk_context::ssm_conv_direct_match m;
+        const int ci = ggml_vk_gdn_conv_fold_structural(ctx, cgraph, idx, g, true, m);
+        if (ci < 0) {
+            continue;
+        }
+        const int gi = idx.at(g);
+        const ggml_tensor * su = m.out;
+        const ggml_tensor * rq = g->src[0]->src[0];
+        const ggml_tensor * rk = g->src[1]->src[0];
+        // the SiLU output is never written: its only readers (through views) are the two folded norms and this GDN
+        bool ok = true;
+        for (int n = m.conv_idx + 2; n < cgraph->n_nodes && ok; ++n) {
+            const ggml_tensor * t = cgraph->nodes[n];
+            if (t == g || t == rq || t == rk || t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || ggml_op_is_empty(t->op)) {
+                continue;
+            }
+            if (ggml_vk_node_reads_root(t, su)) {
+                ok = false;
+            }
+        }
+        // x, the concat buffer (holding the saved head state [0..2] written by ggml_vk_concat_tail) and the taps are
+        // read at the GDN instead of at the conv: nothing from the concat through the GDN may overwrite them, and the
+        // GDN output may not alias them. Reading from m.concat avoids aliasing the conv-state cache row that the
+        // conv-state store CPY overwrites before the GDN.
+        for (int n = ci + 1; n <= gi && ok; ++n) {
+            const ggml_tensor * t = cgraph->nodes[n];
+            if (t->buffer == nullptr || t->op == GGML_OP_NONE || ggml_op_is_empty(t->op) || ggml_is_empty(t) ||
+                ctx->gdn_qk_skip.count(t)) {
+                continue;
+            }
+            if (ggml_vk_tensors_overlap(t, m.x, false) || ggml_vk_tensors_overlap(t, m.concat, false) ||
+                ggml_vk_tensors_overlap(t, m.kern, false)) {
+                ok = false;
+            }
+        }
+        if (!ok || get_misalign_bytes(ctx, m.x) != 0 || get_misalign_bytes(ctx, m.concat) != 0 || get_misalign_bytes(ctx, m.kern) != 0) {
+            continue;
+        }
+        const ggml_tensor * q = it.second.q_raw;
+        const ggml_tensor * k = it.second.k_raw;
+        const ggml_tensor * v = g->src[2];
+        ctx->gdn_cf[g] = { m.x, m.concat, m.kern, (uint32_t) m.kern->ne[1], (uint32_t) (q->view_offs / sizeof(float)),
+                           (uint32_t) (k->view_offs / sizeof(float)), (uint32_t) (v->view_offs / sizeof(float)),
+                           (uint32_t) (m.x_nb1 / sizeof(float)), (uint32_t) (m.x_nb2 / sizeof(float)), m.axis };
+        ctx->gdn_qk_skip.insert({ cgraph->nodes[m.conv_idx], su });
+    }
+}
+
 bool ggml_vk_can_fuse_ssm_conv(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph,
                                       int node_idx, int num_extra) {
     const ggml_tensor * conv = cgraph->nodes[node_idx];
@@ -20866,12 +21090,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->fused_hc_up_mix_gemm = nullptr;
     ctx->ssm_conv_direct_matches.clear();
 
+    ggml_vk_gdn_qk_norm_prepass(ctx, cgraph);
+    ggml_vk_gdn_conv_fold_prepass(ctx, cgraph);
+
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (ctx->fused_hc_up_mix_skip == cgraph->nodes[i]) {
             // HC_UP_MIX: the fused up GEMM already stored this node's output. Drop only this node; the
             // nodes between the GEMM and it ran in their own slots, in the order ggml-alloc assumes.
             ctx->fused_hc_up_mix_skip = nullptr;
             ctx->fused_hc_up_mix_gemm = nullptr;
+            continue;
+        }
+        if (ctx->gdn_qk_skip.count(cgraph->nodes[i])) {
+            // computed inside the chunked GDN (ggml_vk_gdn_qk_norm_prepass / ggml_vk_gdn_conv_fold_prepass):
+            // skip before fusion planning so no fusion claims these nodes
             continue;
         }
 
@@ -21220,6 +21452,26 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                     ctx->num_additional_fused_ops++;
                     op_srcs_fused_elementwise[ctx->num_additional_fused_ops] = false;
                 }
+            }
+        }
+        // a fusion may not swallow a norm the chunked GDN computes itself
+        for (int k = 1; k <= ctx->num_additional_fused_ops && !ctx->gdn_qk_skip.empty(); ++k) {
+            GGML_ASSERT(!ctx->gdn_qk_skip.count(cgraph->nodes[i + k]));
+        }
+        // the conv-folded chunked GDN reads x, the conv state and the taps, the q/k-norm-folded one the raw q / k, none of
+        // which are its srcs (barrier tracking)
+        if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET && !ctx->gdn_qk.empty()) {
+            const auto cf_it = ctx->gdn_cf.find(cgraph->nodes[i]);
+            const auto qk_it = ctx->gdn_qk.find(cgraph->nodes[i]);
+            if (cf_it != ctx->gdn_cf.end()) {
+                GGML_ASSERT(ctx->num_additional_fused_ops == 0 && ctx->fused_extra_srcs[0] == nullptr);
+                ctx->fused_extra_srcs[0] = cf_it->second.x;
+                ctx->fused_extra_srcs[1] = cf_it->second.state;
+                ctx->fused_extra_srcs[2] = cf_it->second.kern;
+            } else if (qk_it != ctx->gdn_qk.end()) {
+                GGML_ASSERT(ctx->num_additional_fused_ops == 0 && ctx->fused_extra_srcs[0] == nullptr);
+                ctx->fused_extra_srcs[0] = qk_it->second.q_raw;
+                ctx->fused_extra_srcs[1] = qk_it->second.k_raw;
             }
         }
         GGML_ASSERT(ctx->num_additional_fused_ops < (int)(sizeof(op_srcs_fused_elementwise) / sizeof(op_srcs_fused_elementwise[0])));
@@ -21998,6 +22250,47 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     GGML_ASSERT((int) new_order.size() == graph->n_nodes);
     for (int i = 0; i < graph->n_nodes; ++i) {
         graph->nodes[i] = new_order[i];
+    }
+
+    // q/k l2 norms folded into the chunked GDN (ggml_vk_gdn_qk_norm_prepass): the raw q / k are read at the GDN, after the
+    // skipped norms that are their last graph readers; keep them allocated through it (the prepass re-checks the addresses).
+    // Shape-only match: a GDN the prepass declines only holds them a little longer.
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_gdn_chunk_prep != nullptr && params && params->add_alloc_dep) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            ggml_tensor * g = graph->nodes[i];
+            if (g->op != GGML_OP_GATED_DELTA_NET) {
+                continue;
+            }
+            for (int s = 0; s < 2; ++s) {
+                const ggml_tensor * sc = g->src[s];
+                if (sc == nullptr || sc->op != GGML_OP_SCALE || sc->src[0] == nullptr || sc->src[0]->op != GGML_OP_RMS_NORM ||
+                    sc->src[0]->src[0] == nullptr) {
+                    continue;
+                }
+                const ggml_tensor * raw = sc->src[0]->src[0];
+                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(raw->view_src ? raw->view_src : raw), g);
+            }
+        }
+    }
+
+    // conv-folded chunked GDN (ggml_vk_gdn_conv_fold_prepass): x and the conv state are read at the GDN; keep them allocated
+    // through it (the runtime prepass re-checks the addresses). Shape-only match: a GDN the prepass later declines only holds
+    // x a little longer.
+    if (!ctx->device->disable_fusion && ctx->device->pipeline_gdn_chunk_prep != nullptr && params && params->add_alloc_dep) {
+        std::unordered_map<const ggml_tensor *, int> idx;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            idx[graph->nodes[i]] = i;
+        }
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            ggml_backend_vk_context::ssm_conv_direct_match m;
+            ggml_tensor * g = graph->nodes[i];
+            if (g->op == GGML_OP_GATED_DELTA_NET && ggml_vk_gdn_conv_fold_structural(ctx, graph, idx, g, false, m) >= 0) {
+                for (const ggml_tensor * input : { m.x, (const ggml_tensor *) m.concat, m.kern }) {
+                    auto * root = const_cast<ggml_tensor *>(input->view_src ? input->view_src : input);
+                    params->add_alloc_dep(params->user_data, root, g);
+                }
+            }
+        }
     }
 
     // Direct GDN conv: x is read at the conv, after the concat that names it, and while the

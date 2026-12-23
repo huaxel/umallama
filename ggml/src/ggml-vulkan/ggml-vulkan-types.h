@@ -77,6 +77,7 @@ typedef struct VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT {
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <shared_mutex>
 #include <mutex>
 #include <future>
@@ -1689,7 +1690,17 @@ struct ggml_backend_vk_context {
     std::vector<ssm_conv_direct_match> ssm_conv_direct_matches;
     int fused_concat_tail {-1};
     int fused_ssm_conv_direct {-1};
-    std::array<const ggml_tensor *, 2> fused_extra_srcs {};
+    std::array<const ggml_tensor *, 4> fused_extra_srcs {};
+    // chunked GDN with the q/k l2 norms in gdn_chunk_prep (rebuilt per graph by ggml_vk_gdn_qk_norm_prepass):
+    // the raw q/k views and norm constants per GATED_DELTA_NET node, and the RMS_NORM / SCALE nodes that then do not run
+    struct gdn_qk_norm { const ggml_tensor * q_raw; const ggml_tensor * k_raw; float eps; float mul; };
+    std::unordered_map<const ggml_tensor *, gdn_qk_norm> gdn_qk;
+    std::unordered_set<const ggml_tensor *> gdn_qk_skip;
+    // chunked GDN with the conv + SiLU in gdn_chunk_prep / gdn_chunk_scan (ggml_vk_gdn_conv_fold_prepass):
+    // the conv input x, the concat buffer (holding the saved head state [0..2]), the taps, the concat axis, and
+    // the q / k / v channel offsets per GATED_DELTA_NET node; the SSM_CONV + SILU nodes go into gdn_qk_skip
+    struct gdn_conv_fold { const ggml_tensor * x; const ggml_tensor * state; const ggml_tensor * kern; uint32_t C, qc0, kc0, vc0, x_s2, x_s3; int axis; };
+    std::unordered_map<const ggml_tensor *, gdn_conv_fold> gdn_cf;
     vk_moe_fusion fused_moe {VK_MOE_NONE};
 
     // for GGML_VK_PERF_LOGGER

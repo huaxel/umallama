@@ -365,3 +365,24 @@ absolute ms are not either; use interleaved A/B or shares of one pass.
 
 The measurement changes the roadmap order: the HC chain (~15%) is the largest ported-fusion target, ahead of QSA
 attention (10.1%) and well ahead of conv + q/k norm (~5% together).
+
+## 2026-12-23 GDN q/k-norm and conv-fold prepasses (halo-box port)
+
+Ported halo-box's `ggml_vk_gdn_qk_norm_prepass` + `ggml_vk_gdn_conv_fold_prepass` (plus the `conv_fold`/`qk_norm`
+fields of the chunked GDN dispatch, the node-loop skip, the `fused_extra_srcs` barrier tracking, the graph_optimize
+alloc deps, and the `test_gdn_conv_prefill` whole-graph cases). The prep/scan shaders already carried the fold code; the
+host wiring was missing.
+
+- The q/k l2-norm fold engages on Vulkan prefill: q and k reach the prep raw and are normalized inside it
+  (`RMS_NORM_SCALE` nodes skipped).
+- The conv + SiLU fold now also engages on real model graphs. Under graph_optimize the conv-state store CPY is scheduled
+  before the GDN (it depends only on the concat), and the conv-state tensor is a view into the recurrent cache, so a
+  fold reading `m.state` at the GDN was reading the already-updated cache row (Qwen3.5-9B c128x4 PPL 76.59 vs 23.39).
+  Fix: the shaders read the saved old conv state from the concat buffer's head columns `[0, 3)` that `concat_tail`
+  writes before the store CPY (the same place the unfolded direct conv reads it), with the concat axis passed in
+  `conv_fold` bits 2-3 (`m.concat` instead of `m.state` in the dispatch, overlap guard and alloc deps).
+- Verified: Qwen3.5-9B PPL identical with conv fold on and off (`23.3864`); SSM_CONV disappears from the perf log and
+  GATED_DELTA_NET absorbs the conv (`1250 us/call` vs `3649 us + 158 us conv` on the cold pass); `test-llama-archs`
+  458/458; GDN op tests OK; 12/12 `GDN_CONV_PREFILL` synthetic whole-graph cases; Qwen3.6-vE FOLDTRY reaches all layers.
+- Timing note: a single 9B pp512 pass read 1495 vs 1328 t/s (+12.5%) with fold on, but the box was at load ~32 from
+  another session and an interleaved A/B could not settle it; a clean A/B is still to be measured.

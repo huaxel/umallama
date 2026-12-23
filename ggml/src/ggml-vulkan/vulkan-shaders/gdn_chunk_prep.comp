@@ -85,7 +85,14 @@ float conv_silu_q(const bool is_k, const uint xo, const uint c, const uint tt, c
     [[unroll]] for (uint i = 0; i < 3; i++) {
         const int t = int(tt) + int(i) - 3;
         if (t < 0) {
-            win[i] = data_cst[s * 3 * conv_C + c * 3 + uint(t + 3)];
+            const uint k = uint(t + 3);
+            if ((conv_fold & 4u) != 0) {
+                win[i] = data_cst[(s * conv_C + c) * (n_tokens + 3) + k];
+            } else if ((conv_fold & 8u) != 0) {
+                win[i] = data_cst[(s * (n_tokens + 3) + k) * conv_C + c];
+            } else {
+                win[i] = data_cst[s * 3 * conv_C + c * 3 + k];
+            }
         } else {
             win[i] = is_k ? data_k[xo - (3 - i) * sq2] : data_q[xo - (3 - i) * sq2];
         }

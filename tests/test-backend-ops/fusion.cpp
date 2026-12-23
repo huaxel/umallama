@@ -4404,6 +4404,84 @@ struct test_moe_down_mul : public test_case {
         init_mul_mat_id_tensors(ctx, n_expert);
     }
 };
+// GDN with the conv + SiLU folded into the chunked prefill op (ggml_vk_gdn_conv_fold_prepass): q, k and v are
+// views of one SILU(SSM_CONV(concat(state, x^T))), q/k are SCALE(RMS_NORM(view)). The whole graph must equal the
+// unfused chain.
+struct test_gdn_conv_prefill : public test_case {
+    const int n_tokens;
+    const int n_k_heads;
+    const int n_v_heads;
+    const int n_seqs;
+    const bool extra_reader; // a second reader of the SiLU output: the conv must run, so the conv fold has to decline
+    test_gdn_conv_prefill(int n_tokens, int n_k_heads, int n_v_heads, int n_seqs = 1, bool extra_reader = false)
+        : n_tokens(n_tokens), n_k_heads(n_k_heads), n_v_heads(n_v_heads), n_seqs(n_seqs), extra_reader(extra_reader) {}
+    std::string op_desc(ggml_tensor *) override { return "GDN_CONV_PREFILL"; }
+    std::string vars() override {
+        if (n_seqs == 1 && !extra_reader) {
+            return VARS_TO_STR3(n_tokens, n_k_heads, n_v_heads);
+        }
+        return VARS_TO_STR5(n_tokens, n_k_heads, n_v_heads, n_seqs, extra_reader);
+    }
+    bool run_whole_graph() override { return true; }
+    double max_nmse_err() override { return 2e-5; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op != GGML_OP_NONE) continue;
+            if (strcmp(t->name, "gate") == 0)          init_tensor_uniform(t, -3.0f, -0.5f);
+            else if (strcmp(t->name, "beta") == 0)    init_tensor_uniform(t, 0.0f, 0.5f);
+            else if (strcmp(t->name, "history") == 0 || strcmp(t->name, "state") == 0)
+                init_tensor_uniform(t, -0.01f, 0.01f);
+            else                                      init_tensor_uniform(t, -0.25f, 0.25f);
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int C = 128 * (2 * n_k_heads + n_v_heads);
+        const int S = n_seqs;
+        ggml_tensor * x_src = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_tokens, S);
+        ggml_set_name(x_src, "x_src");
+        ggml_tensor * x = ggml_scale(ctx, x_src, 0.5f); // an allocatable intermediate, not a permanent input
+        ggml_tensor * history = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, C, S);
+        ggml_set_name(history, "history");
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, C);
+        ggml_set_name(w, "taps");
+        ggml_tensor * cc = ggml_concat(ctx, history, ggml_transpose(ctx, x), 0);
+        ggml_tensor * conv = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, cc, n_tokens + 3, C, S), w);
+        ggml_tensor * silu = ggml_silu(ctx, conv);
+        ggml_tensor * extra = nullptr;
+        if (extra_reader) {
+            extra = ggml_scale(ctx, silu, 2.0f);
+        }
+
+        // An independent full-size allocation between conv and GDN exercises scheduler allocation and fusion order.
+        ggml_tensor * scratch = ggml_scale(ctx, x_src, 0.25f);
+        GGML_UNUSED(scratch);
+
+        auto view = [&](int heads, int offset) {
+            return ggml_view_4d(ctx, silu, 128, heads, n_tokens, S,
+                                128 * sizeof(float), (size_t) C * sizeof(float),
+                                (size_t) C * n_tokens * sizeof(float), (size_t) offset * sizeof(float));
+        };
+        ggml_tensor * q = view(n_k_heads, 0);
+        ggml_tensor * k = view(n_k_heads, 128 * n_k_heads);
+        ggml_tensor * v = view(n_v_heads, 256 * n_k_heads);
+        const float eps = 1e-6f;
+        q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps / 128), 1.0f / sqrtf(128.0f));
+        k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / 128), 1.0f / sqrtf(128.0f));
+        ggml_tensor * g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, n_v_heads, n_tokens, S);
+        ggml_set_name(g, "gate");
+        ggml_tensor * beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, n_v_heads, n_tokens, S);
+        ggml_set_name(beta, "beta");
+        ggml_tensor * state = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, n_v_heads, S);
+        ggml_set_name(state, "state");
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        // the extra reader's result must be checked too: add it in (same shape only for this purpose: reduce to a scalar)
+        return extra ? ggml_add(ctx, out, ggml_scale(ctx, ggml_sum(ctx, extra), 0.0f)) : out;
+    }
+};
+
+
 void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
 
     // fused relu + sqr (squared ReLU)
@@ -5374,6 +5452,20 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,      2048,   512, 2048, true, 256, 8, false));
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_IQ4_XS, GGML_GLU_OP_SWIGLU,        17,   512, 512, true, 16, 4, false));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,  64, 1, false, 4));
+
+    // GDN conv + SiLU + q/k l2 norms folded into the chunked prefill op
+    test_cases.emplace_back(new test_gdn_conv_prefill(256, 2, 2));
+    test_cases.emplace_back(new test_gdn_conv_prefill(512, 2, 4));
+    test_cases.emplace_back(new test_gdn_conv_prefill(100, 2, 4));
+    test_cases.emplace_back(new test_gdn_conv_prefill(64, 4, 4));
+    test_cases.emplace_back(new test_gdn_conv_prefill(65, 2, 4));
+    test_cases.emplace_back(new test_gdn_conv_prefill(96, 2, 4, 2));
+    test_cases.emplace_back(new test_gdn_conv_prefill(65, 2, 32));
+    test_cases.emplace_back(new test_gdn_conv_prefill(128, 2, 32));
+    test_cases.emplace_back(new test_gdn_conv_prefill(256, 2, 32, 1, true));
+    test_cases.emplace_back(new test_gdn_conv_prefill(128, 4, 16, 2));
+    test_cases.emplace_back(new test_gdn_conv_prefill(256, 16, 48));
+    test_cases.emplace_back(new test_gdn_conv_prefill(128, 16, 32));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -5421,7 +5513,8 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     for (int n_tps : {1, 16, 64}) {
         test_cases.emplace_back(new test_topk_qsa(516, 33024, n_tps, 1, 2051, true));
         test_cases.emplace_back(new test_topk_qsa(2064, 132096, n_tps, 1, 2051, true));
-    } // generate
+    }
+// generate
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {515, 3328, 1, 1}, {4, 3328, 1, 1}, true));  // prefill
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4,   3328, 1, 1}, {4, 3328, 1, 1}, true));
 
