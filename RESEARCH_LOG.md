@@ -803,3 +803,9 @@ reversed in the next block), median of 4 reps per arm, router stopped for the ru
 The clean blocks scale with depth as the op result predicts, and at 64K we are ahead of halo-box. Two blocks were hit
 by CPU load 16-26 mid-block and are not used; three further blocks (32K x2, 64K x1) were still queued when the box
 filled up with other sessions' GPU work. Full op suite and arch tests on the branch: not run yet.
+
+Rep-by-rep pairing (`~/bench36/ligemm-pairs.py`) turned out to be the wrong instrument here: with `-r 1` in separate
+processes the second arm ran 3-4% slower in every pair, and with `-r 4` blocks the arms are exposed to slow drift
+instead. ABBA-averaging the pairs cancels that position bias and gives 32K new/old +2.1%, against +2.2% from the clean
+`-r 4` block - two different instruments, same answer, and it is what the 41 -> 19 ms op change predicts for a ~1000 ms
+pass. Depth scaling (0.4% at 4K, 2.2% at 32K, 3.9% at 64K) follows the op ratios.
