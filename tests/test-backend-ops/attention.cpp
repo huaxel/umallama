@@ -2240,6 +2240,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
     // prefill tiles cut in both dimensions, several streams sharing one mask
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 100, 4, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 3, 129, 17, 1, 1, GGML_TYPE_F32));
+    // the GEMM form (4 heads, 16 or more tokens): tails around every tile size, streams with shared and own masks
+    for (int kv : { 9, 63, 65, 129, 1000 }) {
+        for (int bs : { 16, 17, 31, 33, 65, 512 }) {
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 1, 1, GGML_TYPE_F32));
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 3, 1, GGML_TYPE_F32));
+            test_cases.emplace_back(new test_lightning_indexer(128, 4, kv, bs, 3, 3, GGML_TYPE_F32));
+        }
+    }
+    for (int pad : { 8, 32 }) {
+        test_cases.emplace_back(new test_lightning_indexer(128, 4, 1000, 65, 2, 2, GGML_TYPE_F32, pad));
+    }
     // the Qwen4 QSA prefill shape at 45K context: 11328 pools by 2048 tokens, four indexer heads
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 11328, 2048, 1, 1, GGML_TYPE_F32));
     // and at 127K context, the most of the advertised 131072 cap Qwen4 reaches: 32832 pools

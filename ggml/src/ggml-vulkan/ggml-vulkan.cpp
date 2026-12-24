@@ -3538,6 +3538,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const bool rdna4 = device->architecture == AMD_RDNA4;
 
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F32, false, false}, tc_mm, "matmul_f32_f32",     MATMUL_SHADERS(matmul_f32_f32_cm1),     sizeof(vk_mat_mat_push_constants), 3);
+        if (device->fp16 && device->coopmat_n % 4 == 0) {
+            vk_matmul_pipeline_key key_li{GGML_TYPE_F32, GGML_TYPE_F32, false, false};
+            key_li.li = true;
+            cm1_create(key_li, tc_mm, "lightning_indexer_gemm", MATMUL_SHADER_F32(matmul_f32_f32_li_cm1), sizeof(vk_mat_mat_push_constants), 4);
+        }
         cm1_create({GGML_TYPE_F32, GGML_TYPE_F16, false, false}, tc_mm, "matmul_f32_f16",     MATMUL_SHADERS(matmul_f32_f16_cm1),     sizeof(vk_mat_mat_push_constants), 3);
         if (device->coopmat_acc_f16_support) {
             cm1_create({GGML_TYPE_F16, GGML_TYPE_F16, false, true},  tc_mm, "matmul_f16_f16acc", MATMUL_SHADERS(matmul_f16_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
@@ -15543,7 +15548,87 @@ void ggml_vk_gated_linear_attn(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, { (uint32_t)(n_seqs * n_heads), 1, 1 });
 }
 
+// Prefill scoring with few heads as one GEMM of the keys against all (token, head) queries, see LI_EPI in mul_mm.comp.
+// Returns false when the shapes do not fit, the caller then uses the tiled kernel.
+static bool ggml_vk_lightning_indexer_gemm(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * q = dst->src[0]; // [hsk, 4, n_tokens, n_streams]
+    const ggml_tensor * k = dst->src[1]; // [hsk, 1, n_kv, n_streams]
+    const ggml_tensor * w = dst->src[2]; // [4, n_tokens, 1, n_streams]
+    const ggml_tensor * m = dst->src[3]; // [n_kv, n_tokens, 1, n_masks]
+
+    // GGML_VK_LI_GEMM=0: score with the tiled kernel instead of the GEMM
+    const char * env = getenv("GGML_VK_LI_GEMM");
+    if (env != nullptr && atoi(env) == 0) {
+        return false;
+    }
+    if (!ctx->device->coopmat_support || ctx->device->coopmat2) {
+        return false;
+    }
+    vk_matmul_pipeline_key key{GGML_TYPE_F32, GGML_TYPE_F32, false, false};
+    key.li = true;
+    const auto it = ctx->device->pipeline_matmul.find(key);
+    if (it == ctx->device->pipeline_matmul.end() || it->second.empty()) {
+        return false;
+    }
+
+    const uint32_t K  = q->ne[0];
+    const uint32_t M  = k->ne[2];
+    const uint32_t N  = q->ne[1] * q->ne[2];
+    const uint32_t ns = q->ne[3];
+    if (q->ne[1] != 4 || q->ne[2] < 16 || M <= 8 || k->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
+        q->nb[0] != sizeof(float) || k->nb[0] != sizeof(float) || w->nb[0] != sizeof(float) || q->nb[2] != 4 * q->nb[1]) {
+        return false;
+    }
+    // only the aligned pipelines: whole K tiles, and strides that keep the vector loads aligned
+    const uint32_t align = ggml_vk_guess_matmul_pipeline_align_map(ctx, it->second, M, N, false);
+    constexpr size_t vec_bytes = 8 * sizeof(float);
+    if (K % align != 0 || ((q->nb[1] | k->nb[2]) % vec_bytes) != 0 || (ns > 1 && ((q->nb[3] | k->nb[3]) % vec_bytes) != 0)) {
+        return false;
+    }
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, it->second, M, N, true, false);
+    if (CEIL_DIV(M, pipeline->wg_denoms[0]) > ctx->device->properties.limits.maxComputeWorkGroupCount[0] ||
+        CEIL_DIV(N, pipeline->wg_denoms[1]) > ctx->device->properties.limits.maxComputeWorkGroupCount[1]) {
+        return false;
+    }
+
+    vk_mat_mat_push_constants pc {};
+    pc.M = M;
+    pc.N = N;
+    pc.K = K;
+    pc.stride_a = k->nb[2] / sizeof(float);
+    pc.stride_b = q->nb[1] / sizeof(float);
+    pc.stride_d = dst->nb[1] / sizeof(float);
+    pc.batch_stride_a = k->nb[3] / sizeof(float);
+    pc.batch_stride_b = q->nb[3] / sizeof(float);
+    pc.batch_stride_d = dst->nb[3] / sizeof(float);
+    pc.num_batches = ns;
+    pc.k_split = K;
+    pc.ne02 = ns;
+    pc.ne12 = ns;
+    pc.broadcast2 = 1;
+    pc.broadcast3 = 1;
+    pc.padded_N = N;
+    init_pushconst_fastdiv(pc);
+    // the stream-K slots carry the epilogue's strides
+    pc.k_units_per_tile       = w->nb[1] / sizeof(float);
+    pc.work_units_per_group   = w->nb[3] / sizeof(float);
+    pc.groups_with_extra_unit = m->nb[1] / sizeof(ggml_fp16_t);
+    pc.k_units_mp             = m->nb[3] / sizeof(ggml_fp16_t);
+    pc.blocks_m_mp            = m->ne[3];
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        { ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, q), ggml_vk_tensor_subbuffer(ctx, dst),
+          ggml_vk_tensor_subbuffer(ctx, w), ggml_vk_tensor_subbuffer(ctx, m) },
+        pc, { M, N, ns });
+    return true;
+}
+
 void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    if (ggml_vk_lightning_indexer_gemm(ctx, subctx, dst)) {
+        return;
+    }
+
     const ggml_tensor * q = dst->src[0];
     const ggml_tensor * k = dst->src[1];
     const ggml_tensor * w = dst->src[2];

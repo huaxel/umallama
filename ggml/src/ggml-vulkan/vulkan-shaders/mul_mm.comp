@@ -121,7 +121,13 @@ layout (binding = 0) readonly buffer BUF_Q5_K_P32   { block_q5_K_packed32 data[]
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 1) readonly buffer B_SCALAR {B_TYPE_SCALAR data_b_scalar[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
-#ifndef MUL_MAT_ID
+#if defined(LI_EPI)
+// GGML_OP_LIGHTNING_INDEXER as a GEMM: the N columns are (token, head) pairs, head fastest, and the epilogue stores
+// d[m, t] = sum_h(relu(a_m . b_th) * weight[h, t]) + mask[m, t], so the per-head scores are never written.
+#define LI_H 4
+layout (binding = 3) readonly buffer LI_W {float data_li_w[];};
+layout (binding = 4) readonly buffer LI_M {float16_t data_li_m[];};
+#elif !defined(MUL_MAT_ID)
 // Split-K / stream-K partial sums are always f32; the activation rounds to bf16 exactly once
 layout (binding = 3) writeonly buffer S {float data_s[];};
 #endif
@@ -186,6 +192,15 @@ layout (push_constant) uniform parameter
     uint div_Ls1;
 #endif
 } p;
+
+#if defined(LI_EPI)
+// stream-K is never used with LI_EPI, its push constants carry the weight and mask strides (elements)
+#define li_w_nb1   p.k_units_per_tile
+#define li_w_nb3   p.work_units_per_group
+#define li_m_nb1   p.groups_with_extra_unit
+#define li_m_nb3   p.k_units_mp
+#define li_n_masks p.blocks_m_mp
+#endif
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 64;
 layout (constant_id = 1) const uint BM = 64;
@@ -687,6 +702,33 @@ void main() {
                 }
             }
             barrier();
+        }
+    }
+#elif defined(LI_EPI)
+    // TN is a multiple of LI_H and every column tile starts on one, so a TM x TN tile holds TM keys of TN/LI_H whole tokens
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            if (dr + cm_row * TM < p.M && dc + cm_col * TN < p.N) {
+                coopMatStore(sums[cm_col * cms_per_row + cm_row], coopmat_stage, warp_i * TM * TN, TM, gl_CooperativeMatrixLayoutColumnMajor);
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+                [[unroll]] for (uint o = tiw; o < TM * TN / LI_H; o += WARP) {
+                    const uint r   = o % TM;
+                    const uint g   = o / TM;
+                    const uint row = dr + cm_row * TM + r;
+                    const uint col = dc + cm_col * TN + g * LI_H;
+                    if (row < p.M && col < p.N) {
+                        const uint t = col / LI_H;
+                        float score = 0.0;
+                        [[unroll]] for (uint h = 0; h < LI_H; h++) {
+                            score += max(float(coopmat_stage[warp_i * TM * TN + (g * LI_H + h) * TM + r]), 0.0f) *
+                                     data_li_w[h + t * li_w_nb1 + batch_idx * li_w_nb3];
+                        }
+                        data_d[batch_idx * p.batch_stride_d + t * p.stride_d + row] =
+                            score + float(data_li_m[row + t * li_m_nb1 + (batch_idx % li_n_masks) * li_m_nb3]);
+                    }
+                }
+                controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+            }
         }
     }
 #else

@@ -355,10 +355,11 @@ struct vk_matmul_pipeline_key {
     bool hc_x_f16 = false;
     bool pf       = false;  // register-prefetch KHR coopmat variant (mul_mm_pf_funcs.glsl)
     bool xl       = false;  // the 256x256 XL tile tier of the pf variant (aligned only)
+    bool li       = false;  // f32 x f32 with the lightning indexer epilogue (mul_mm.comp LI_EPI)
 
     bool operator<(const vk_matmul_pipeline_key & o) const {
-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d, hc_epi, hc_x_f16, pf, xl)
-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d, o.hc_epi, o.hc_x_f16, o.pf, o.xl);
+        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d, hc_epi, hc_x_f16, pf, xl, li)
+             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d, o.hc_epi, o.hc_x_f16, o.pf, o.xl, o.li);
     }
 };
 
