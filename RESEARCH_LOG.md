@@ -758,3 +758,17 @@ Maskless per-token cell lists plus halo-box's WMMA kernel for Qwen4 prompt ubatc
 corrected account of the 2026-12-19 attempt: docs/QSA_SEL_ATTENTION.md. Harness: `~/bench36/qsa-sel-ab.sh` (32K sel and
 old arms drifted 7% and 4% between their two runs), `~/bench36/qsa-sel-serve.py`.
 Checks: Vulkan ops 28115/28115, arch 458/458. The one-line CUDA/HIP decline in fattn.cu is not compiled yet.
+
+### 2026-12-24: merged upstream llama.cpp d3b8b1d7a (47 commits)
+
+Conflicts: ggml-vulkan.cpp (4, all additive), llama-context.cpp, llama-cparams.h. Not flagged by git: upstream's new
+`FA_FLAG_FP8` took bit 4096, already our `FA_FLAG_MULTI_ROW`; ours moved to 131072. Check the FA_FLAG_* bits on every sync.
+Vulkan ops 28749/28749, arch 458/458, ROCm arch 175/175, MoE/GDN ops 2639/2639. Qwen4 PPL unchanged (5.8348).
+Served, release 5a1a3a501 vs merge (`~/bench36/sync-ab.py`, old/new/new/old, load < 2, 8 prompts x 150 tokens):
+
+| model | prefill old | prefill new | decode old | decode new | accepted old / new |
+|---|---|---|---|---|---|
+| Qwen4 | 2012 / 1992 | 1995 / 1995 | 100.97 / 101.69 | 107.97 / 109.15 | 698/1455, 724/1379 |
+| Qwen3.6 | 2226 / 2219 | 2213 / 2217 | 142.04 / 140.90 | 140.59 / 143.69 | 792/1184, 793/1178 |
+
+Qwen4's +7% decode is mostly fewer draft rounds on these 8 greedy texts (485 -> 460), which can differ on other prompts.

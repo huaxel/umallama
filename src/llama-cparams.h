@@ -51,6 +51,8 @@ struct llama_cparams {
     bool fused_conv_2d_dw;   // use the direct depthwise conv instead of im2col + mul_mat
     bool auto_fcdw;
     bool conv_strided;       // ssm_conv reads the conv window through its transposed view: no transpose pass
+    bool fused_out_prod;     // weighted sums as an outer product instead of a transposed copy and mul_mat
+    bool auto_fop;
     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
     bool auto_fkvr;
     bool fused_kv_rows_multi; // the same with several queries per list (prompt): needs a multi-query rows kernel
