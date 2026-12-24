@@ -918,3 +918,8 @@ submissions (bindings, barriers, overlap), which needs the idle card to attribut
 The measurement is one command when the box frees up:
 
     ~/bench36/node-sum-ab.sh /mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf 4096 2048
+
+One code-level hypothesis is now ruled out without the card: the submission policy is effectively the same in both
+engines (100-node cap, `flops_per_submit = graph_flops / 40` clamped by `flops_cap`; halo caches the count per graph
+shape, we count each graph once), and both make the same 4 submissions for a pp4096 run. So the 4K difference is inside
+the submissions, not in how they are cut.
