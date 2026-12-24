@@ -897,3 +897,24 @@ wall ratio. One contaminated run (98% GPU busy, so wall is not quotable) already
 7446.9 ms (ours) against 8674.0 (halo), a **0.86 node ratio in our favour**, while the wall went the other way. If that
 holds on an idle box, the 4K gap is host-side or in the submit gaps, and no kernel port - f16 MoE chain, expert combine,
 HC epilogue - can close it. That single ratio measurement is the next step, and it needs the card to itself.
+
+### 2026-12-24 (evening): the node-sum ratio harness is ready; the card is not
+
+`~/bench36/node-sum-ab.sh` (with `node-sum.py` and `node-sum-ratio.py`) runs both engines with identical
+arguments, arms reversed in the second round, and prints the verdict that matters:
+
+    node ratio ours/halo < wall ratio ours/halo  ->  we are slower outside the nodes (host, submit gaps)
+    node ratio ours/halo > wall ratio ours/halo  ->  our kernels are slower
+
+Dry run on Qwen3.5-2B-abliterated Q6_K, pp2048 ub512, while another session's two `llama-server` processes held
+the card at 98%: ours node 1978.9 / wall 1949.3 ms, halo node 1798.7 / wall 2194.2 ms, node ratio 1.100 against wall
+ratio 0.888. The plumbing is exercised end to end (parse, medians, verdict) and the numbers are explicitly not quotable -
+a busy card deschedules the wall, which is exactly what the ratio form is designed to survive, not to hide.
+
+Two engine facts worth keeping from the same pass, since they rule out a simple explanation: both engines make **4
+submissions** for a `-p 4096 -b 2048` run, so the 4K difference is not submit *count*; whatever it is sits inside the
+submissions (bindings, barriers, overlap), which needs the idle card to attribute.
+
+The measurement is one command when the box frees up:
+
+    ~/bench36/node-sum-ab.sh /mnt/ai_models/catalogs/halo-box/Qwen4-35B-A3B/Qwen4-35B-A3B-hybrid-vC-mtp.gguf 4096 2048
