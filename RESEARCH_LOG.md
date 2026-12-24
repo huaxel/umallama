@@ -773,3 +773,33 @@ Served, release 5a1a3a501 vs merge (`~/bench36/sync-ab.py`, old/new/new/old, loa
 
 Qwen4's +7% decode is mostly fewer model passes on these 8 greedy texts (1200 tokens - accepted drafts: 502 -> 476, -5%),
 which depends on the texts; about 2% is left for faster passes.
+
+### 2026-12-24: lightning indexer scoring as one GEMM (halo-box's QSA_SCORE idea)
+
+Per-op profiles put QSA scoring at 41 ms of a 32K pass (LIGHTNING_INDEXER 35 + TOP_K 6) against halo-box's ~19 ms,
+and after the maskless attention port that is the largest concrete excess left. GGML_OP_LIGHTNING_INDEXER now has a
+GEMM form: with 4 heads, f32 keys and 16 or more tokens the keys are multiplied against all (token, head) queries in
+one cooperative-matrix GEMM, and the ReLU, weighted head sum and mask run in the shader epilogue (LI_EPI in mul_mm.comp),
+so per-head scores are never written. Other shapes keep the tiled kernels. `GGML_VK_LI_GEMM=0` restores the old path.
+
+Op level (test-backend-ops perf, arms alternating, min of three): ~3x at the Qwen4 shapes, e.g. kv 11328 x 2048 tokens
+4127 -> 1425 us and kv 32832 x 2048 tokens 13504 -> 4217 us; kv 1088 x 1024 179 -> 73 us. 389/389 op tests
+(92 new cases: kv 9..1000 x 16..512 tokens, 1/3 streams, shared and own masks, padded lists); Qwen4 perplexity
+5.8348 -> 5.8314 (c 8192, 4 chunks), unchanged.
+
+Model level, Qwen4 `llama-bench -n 0 -b/-ub 2048 -fa 1 -ctk/-ctv q8_0`, blocks of three arms each (old / new / halo,
+reversed in the next block), median of 4 reps per arm, router stopped for the run (`~/bench36/ligemm-blocks.py`,
+`~/bench36/ligemm-blocks.log`). Load at each arm's start in brackets:
+
+| depth | block | old | new | halo | new/old | halo/new |
+|---|---|---|---|---|---|---|
+| 4K | 0 | 2183.8 [7] | 2192.8 [6] | 2266.3 [6] | +0.4% | +3.4% |
+| 4K | 1 | 1909.6 [4] | 2219.0 [3] | 2278.9 [3] | (old dipped, discarded) | |
+| 32K | 0 | 2000.0 [7] | 2043.6 [5] | 2073.7 [4] | +2.2% | +1.5% |
+| 32K | 1 | 2000.2 [5] | 1596.1 [16] | 2050.5 [5] | (new ran at load 16, discarded) | |
+| 64K | 0 | 1868.5 [7] | 1940.6 [8] | 1840.6 [5] | +3.9% | -5.2% |
+| 64K | 1 | 1856.6 [26] | 1783.1 [25] | 1651.1 [3] | (load 25-26, discarded) | |
+
+The clean blocks scale with depth as the op result predicts, and at 64K we are ahead of halo-box. Two blocks were hit
+by CPU load 16-26 mid-block and are not used; three further blocks (32K x2, 64K x1) were still queued when the box
+filled up with other sessions' GPU work. Full op suite and arch tests on the branch: not run yet.
