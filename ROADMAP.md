@@ -60,17 +60,14 @@ A llama.cpp fork, so items here are patches, not ports.
    defer). [measured here] ~14 ms per pass between our 102 ms and halo's 88 ms.
    Cost: medium, three fusions with their own matchers. Kill if the epilogue
    share does not fall by a third.
-3. **QSA selected-key attention** (`flash_attn_sel_cm`, head-in-columns, plus a
-   maskless QSA graph). [measured here] 10.1% of a pass (10 calls at 14.0 ms)
-   and about 42 ms behind halo-box. Cost: high, and three earlier attempts
-   failed on the graph plumbing rather than the kernel. Do not start it before
-   1 and 2, and before the long-context question below is answered.
+3. ~~QSA selected-key attention~~ **done 2026-12-24** (`flash_attn_sel_cm` plus a maskless QSA graph), see
+   [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md). Kept below: the measurements of the old path.
    Long-context answer (2026-12-23, RESEARCH_LOG): the call grows 12.9 -> 27.1 ->
    29.4 ms at 4K / 32K / 64K with its row count fixed, because every 2-token
    group re-reads its cells from DRAM once the K/V working set passes the 32 MB
    MALL (~165-180 GB/s effective at 32K+). The lists are already in cell order and
-   wider union groups already lost 2x, so a mask-free kernel alone does not
-   address the deep-context cost. Cheaper first step, already in the tree as an
+   wider union groups already lost 2x, which suggested a mask-free kernel
+   would not help at depth; the finished kernel gained 10-11% there, so that inference was wrong. Cheaper first step, already in the tree as an
    opt-in: `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` stops doubling the re-read bytes
    with a whole-cache f16 copy past the MALL. **Measured op level (2026-12-23):**
    `GGML_VK_FA_DEQUANT_CACHE_MAX_MB=32` leaves 4K unchanged (16-19 ms), makes the
@@ -150,24 +147,20 @@ The kernel-portable ideas are all closed here:
 The per-op decomposition is trustworthy for *where* time goes and not for *how much* is recoverable.
 Interleaved profiles (2026-12-23) show the same labelled MoE call twice in one pass at 7,937 and 3,943 us,
 and 2,267 us in isolation; the dense GEMM, by contrast, agrees across instruments (3,686 vs 3,450 us).
-Four targets picked from the decomposition all measured null when built: conv fold (-0.8%), dequant cap
-(+0.25%), f16 MoE chain (a wash), selected-key attention (1.8x slower with half the work).
+Three targets picked from the decomposition all measured null when built: conv fold (-0.8%), dequant cap
+(+0.25%), f16 MoE chain (a wash). The selected-key attention port also lost at first, but that port was faulty;
+the correct one gained 2-11% (2026-12-24).
 
 Size a candidate with a wall-clock A/B of the change itself, and treat any expected gain under ~5% of a
-pass as unproven until that A/B exists. Known real gap: halo-box is 2-5% faster at `pp4096` (1001.5/951.7
-ms interleaved; llama-bench agrees) - the family split inside it is not resolved.
+pass as unproven until that A/B exists. Known real gap: halo-box is about 3% faster at `pp4096`
+and 8% at 32K, level at 64K (2026-12-24, after selected-key attention).
 
 ## Order of work
 
-1. **MoE gate/up pair: switch Qwen4 to the f16 activation chain** (+50.7 ms today).
-   Same-state profiles show the whole pp4096 gap is attention (+48.4) and this
-   pair (+50.7), against our wins on HC (-19.2), dense GEMM (-22.6) and MoE down
-   (-9.6). At the identical shape we run `MUL_MAT_ID_PAIR_SWIGLU_F32` at 10.83 TF
-   where halo runs the 5-node f16 chain at 13.81 TF; both fusions already exist in
-   our `ggml-vulkan.cpp` (40 lines apart), so this is a graph-dtype change plus a
-   measurement, not a new kernel. Ceiling ~27 ms/pass (~3%, above the noise floor).
-   Retired: the HC + MoE epilogue item - HC is 19.2 ms *faster* than halo's.
-2. S4 measurement (long-context composition at 32k-131k). It gates halo 3.
+1. ~~MoE gate/up pair: switch Qwen4 to the f16 activation chain~~ **refuted 2026-12-23**: at the model's exact
+   shape the f16 chain is +5% on q4_K and -3.5% on q5_K, a wash. Also retired: the HC + MoE epilogue item, our
+   HC chain is already about 18 ms per pass faster than halo's.
+2. S4 measurement (long-context composition at 32k-131k): what is left of the gap at 32K (about 8% on 2026-12-24).
 3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
    and now measured at model level (-0.8%, `pp4096`); conv is only 2.1% of a
    pass, so 2.1% was the ceiling all along. G2 is the same kernel work; do not
