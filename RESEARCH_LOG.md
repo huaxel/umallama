@@ -981,17 +981,24 @@ used the env-switched build. Re-run with the final default-on build (3 rotated r
 ROCm was not rebuilt.
 
 
-### 2026-12-24 (late): default-on confirmation; 64K not measurable on this host
+### 2026-12-24 (late): default-on confirmation, corrected from the raw logs
 
-Default-on build (`bin3`, the shipped graph), idle box, rotated rounds:
+Replaces an earlier version of this entry that omitted a slow round, misquoted some baselines and gave a wrong cause
+for the 64K failure. Per-arm means, `~/bench36/hcmix/ab*.log`:
 
-- Qwen4 4K pp4096: default 2282.0 / 2281.9 vs off 2178.2 / 2178.3 / 2160.7 t/s (+4.8%), decode 64.4-65.4 both.
-- Qwen4 32K (`-p 2048 -d 32768`): base 2012.3 / 1964.3, both 2053.6 / 2050.9, halo 2038.0 / 2045.5 t/s
-  (base drifted between rounds; both ahead of halo by ~0.4%).
-- Qwen3.6 4K `LLAMA_MOE_F16=1`: 2857.0 / 2848.7 vs 2852.0 / 2844.2 / 2845.0 neutral, decode 76 both; stays opt-in.
-- ROCm rebuilt: qwen4exp/qwen35moe arch pass, `DSV4_HC_PRE` d_f16 declines (23/23), qwen35moe opt-in passes.
+- Qwen4 4K, shipped build, all three rounds: default 2281.8 / 2282.2 / **2045.2**, off 2178.1 / 2160.0 / 2159.3 t/s;
+  decode default 64.8 / 65.3 / **56.0**, off 64.5 / 64.4 / 64.3. Round 3's default arm fell during the run
+  (2188 -> 2003 -> 1944) and its decode fell too. Contention is suspected (load was 9.9 at the next gate check) but not
+  shown. The size of the gain rests on the earlier four-round run (`ab.log`), where every round agrees: **+4.7%**.
+- Qwen4 4K vs halo-box, two rounds: 2287.8 vs 2236.5 (+2.3%). Halo measured 2283.0 / 2284.7 in an earlier session the same
+  day, so across sessions this is "level to 2% ahead", not a settled lead.
+- Qwen4 32K, two rounds: off 2012.3 / 1964.3, on 2053.6 / 2050.9, halo 2038.0 / 2045.5. Level with halo. The last off arm
+  ran with 7.4 GB of another job's GTT resident, so the gain over off is roughly 2-4%.
+- Qwen3.6 4K: `LLAMA_MOE_F16=1` 2854.6 / 2855.0 / 2882.2, off 2858.7 / 2843.3 / 2845.0. Neutral; stays opt-in.
+- ROCm rebuilt: qwen4exp / qwen35moe arch pass; `DSV4_HC_PRE` with f16 output is declined.
 
-**64K default-on could not be measured**: the host has 62 GB RAM and a 64K-depth Qwen4 `llama-bench` run needs
-~50 GB alongside other sessions' work; the run hit global OOM (earlyoom killed unrelated helper processes) partway
-through the default arm, so no 64K numbers are claimed for this change. Earlier 64K +4.5% belongs to the indexer GEMM,
-not to the f16 intermediates. A 64K check needs the box otherwise empty (>= 55 GB free before start).
+**64K: no result.** The off arm completed (1985.8 t/s, 53 GB free at start), so the host can run this. The default arm slowed
+(977 / 1299 / 524) and the next arm was OOM-killed at 20:15:56. The kernel dump shows 43.3 GiB in TTM pages and another
+session's `blood-host` alive beside our `llama-bench`. The gate only checked before each arm, so nothing stopped the overlap;
+that overlap is the likely cause. Not evidence for or against the f16 change at 64K. A rerun needs the card exclusively and a
+watchdog during the arm.
