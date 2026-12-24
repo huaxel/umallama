@@ -93,6 +93,22 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last);
 
+    // route-only prefill: plan cache slots for the unique selected experts of the layer of w
+    // returns true if the layer was planned (the caller then uploads the fills of each tensor with prefill_tensor)
+    bool prefill_layer(ggml_backend_t backend, const ggml_tensor * w, const int32_t * ids, int64_t n_ids, int64_t n_tokens);
+
+    // route-only prefill: upload the planned fills of w's bank, once per tensor
+    void prefill_tensor(ggml_backend_t backend, const ggml_tensor * w);
+
+    // route-only prefill: start background direct-I/O prefetch of the remaining expert tensors of the layer of w
+    void prefill_prefetch(ggml_backend_t backend, const ggml_tensor * w, const uint8_t * used, int32_t n_expert);
+
+    // true if route-only prefill overlaps the remaining expert reads with GPU work
+    bool prefill_overlap() const;
+
+    // count an upload of large-batch experts that bypassed the cache, for the stats log
+    void count_direct_upload(size_t bytes);
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);

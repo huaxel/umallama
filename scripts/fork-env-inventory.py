@@ -28,7 +28,7 @@ def git(*args: str) -> str:
 
 
 def fork_vars(base: str) -> set[str]:
-    diff = git("diff", "-U0", base, "HEAD", "--", *DIRS)
+    diff = git("diff", "-U0", base, "--", *DIRS)
     found = set()
     for line in diff.splitlines():
         if line.startswith("+") and not line.startswith("+++"):

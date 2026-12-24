@@ -3919,16 +3919,28 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
 
-        st.used.assign(n_expert, false);
+        st.used.assign(n_expert, 0);
+        st.ids_compact.clear();
+        st.ids_compact.reserve((size_t) ids->ne[0]*ids->ne[1]);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
-                st.used[id] = true;
+                st.used[id] = 1;
+                st.ids_compact.push_back(id);
             }
         }
 
         st.ids = ids;
+    }
+
+    // route-only prefill: plan the missing experts of this layer into the bounded MoE cache once per layer and ubatch
+    if (lctx->moe_cache && st.planned_ids != ids) {
+        lctx->moe_cache->prefill_layer(backend, src, st.ids_compact.data(), (int64_t) st.ids_compact.size(), (int64_t) ids->ne[1]);
+        st.planned_ids = ids;
+    }
+    if (lctx->moe_cache) {
+        lctx->moe_cache->prefill_tensor(backend, src);
     }
 
     // group consecutive experts and copy them together
@@ -3950,8 +3962,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
                 e++;
                 continue;
             }
-            if (next < e && !lctx->moe_cache->upload_experts(src, dst, next*expert_size, (e - next)*expert_size)) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+            if (next < e) {
+                const size_t n_bytes = (size_t) (e - next)*expert_size;
+                if (!lctx->moe_cache->upload_experts(src, dst, next*expert_size, n_bytes)) {
+                    ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, n_bytes);
+                }
+                lctx->moe_cache->count_direct_upload(n_bytes);
             }
             e   += n;
             next = e;
@@ -3961,8 +3977,14 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t offset  = next*expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
         const size_t size    = (last + 1 - next)*expert_size + padding;
-        if (size > 0 && !(lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size))) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+        if (size > 0) {
+            const bool queued = lctx->moe_cache && lctx->moe_cache->upload_experts(src, dst, offset, size);
+            if (!queued) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            }
+            if (lctx->moe_cache) {
+                lctx->moe_cache->count_direct_upload(size);
+            }
         }
 
         first = last + 1;
@@ -3970,6 +3992,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     if (lctx->moe_cache) {
         lctx->moe_cache->flush_uploads(backend);
+        if (st.prefetch_ids != ids && ids->ne[1] > 8) {
+            lctx->moe_cache->prefill_prefetch(backend, src, st.used.data(), (int32_t) n_expert);
+            st.prefetch_ids = ids;
+        }
     }
 
     return true;

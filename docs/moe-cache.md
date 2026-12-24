@@ -73,4 +73,8 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 | `LLAMA_MOE_CACHE_WARMUP` | on | `0`: do not fill the cache with whole layers, front to back, when the context is created |
 | `LLAMA_MOE_CACHE_IN_GRAPH` | on, where it applies (see above) | `0`: look up the cache on the host for all ubatches |
 | `LLAMA_MOE_CACHE_DIRECT_IO` | by the model size, see [Models larger than the RAM](#models-larger-than-the-ram) | `0`: always read through mmap; `1`: always use direct I/O for the unpinned experts |
+| `LLAMA_MOE_CACHE_EVICT` | `classlru` | `slru`: segmented LRU with a protected hot segment and a probationary ring; host lookup only (in-graph lookup disabled while active) |
+| `LLAMA_MOE_CACHE_SLRU_PROTECTED` | `0.75` | fraction of the SLRU slots in the protected segment; `0` makes SLRU behave as plain LRU |
+| `LLAMA_MOE_CACHE_PREFILL` | on | `0`: keep large-batch prefill read-only; otherwise route-only prefill plans the selected experts into the bounded cache (per-layer fair share, SLRU only evicts probation) and uploads the fills once instead of re-reading them every ubatch |
+| `LLAMA_MOE_CACHE_PREFETCH` | on | `0`: do not overlap the remaining expert reads of a layer with GPU work; otherwise the remaining tensors of the layer are read ahead with direct I/O while gate/up and the shared expert compute |
 | `LLAMA_MOE_CACHE_TRACE` | unset | `<file>`: write the routing trace that `scripts/moe-cache-tune.py` replays; turns off the lookup within the graph |
