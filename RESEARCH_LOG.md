@@ -946,5 +946,5 @@ is the nanosecond sample. Node time per ubatch is now compared with wall per uba
 
 `~/bench36/ubatch-profile.py` is the tool this needs: all blocks, every row (no top-28 truncation, which was 95.6% /
 93.9% coverage), grouped by ubatch signature (dispatch count) and reported against the wall per ubatch from the same run.
-It is ready and dry-run checked; it needs the idle card, which another session's two `llama-server` processes have held
+Its parser is exercised offline against the stored logs (two ubatch signatures per engine: 1717/1607 dispatches for ours, 1722/2216 for halo, each logged twice); it has not been run on a model yet and needs the idle card, which another session's two `llama-server` processes have held
 at 91-98% for the last two hours.
