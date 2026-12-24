@@ -5,17 +5,13 @@ release `ea2deefdc1a9-slim-20261224-013914` (the indexer GEMM `4731ac826` is on
 main and verified, not installed yet). Experiment history lives in
 [RESEARCH_LOG.md](RESEARCH_LOG.md); this file is the plan, not the record.
 
-**Status 2026-12-24, evening.** Clean-box A/B (load 1-4, arms reversed, `-r 4`): the lightning indexer GEMM is
-**-0.2% at 4K, +3.2% at 32K, +4.5% at 64K**, on-arms agreeing to 0.1%. Against halo-box at 4K the same box gives **halo
-4.8% ahead** (2178.7 vs 2283.0/2284.7 t/s) while the perf-logger family rows cancel to +19.2 ms of a ~92 ms wall difference
-at 95.6%/93.9% coverage. So the 4K gap is real but **not in the kernels that profiler attributes** - it is host-side or
-unlogged, and every 4K kernel target this file has named (MoE pair, f16 activation chain, expert combine, HC epilogue) is
-unproven as its cause. The next 4K step is an instrument (submits per pass, host time per submit, node-sum vs wall), not a
-kernel port; the largest single row remains our 35.2 ms expert combine, worth about 8-10 ms if fused. The "MoE gate/up pair +53.7 ms" target that this
-file carried was a bucketing artifact (halo's `MUL_MAT_ID_CPY16_*` twins matching the bare `CPY` keyword); the corrected
-split is pair +18.9, down -11.8, HC -17.4, dense GEMM -18.8. The f16 MoE activation chain was queued on the artifact and is
-not started. `~/bench36/profile-families.py` now buckets by longest keyword and prints coverage, because family gaps summed
-to more than the pass delta (95.6%/93.9% coverage).
+**Status 2026-12-24, night.** Installed `57ac27658` (release `57ac27658ebc-slim-20261224-192856`): the f16 mixed HC
+stream and f16 MoE activations at Qwen4 prefill give **+4.8% at 4K** (default 2282 vs off 2178 t/s, idle box) and leave
+decode, perplexity and 32K unchanged/better (32K 2053.6 vs 2012.3/1964.3 base, halo 2038.0/2045.5). Against halo-box at 4K
+we are now **about 2% ahead** (2287.8 vs 2236.5) and at 32K level. That overturns two earlier notes: the "f16 MoE chain is a
+wash" came from an op-level synthetic case that was compute-bound, and the 4K gap was not host-side after all. 64K with the
+default-on build could not be measured on this 62 GB host (the run hit OOM); the 64K number remains the indexer GEMM's
++4.5%. Remaining prefill work against halo-box is nothing measured above noise at 4K/32K.
 
 **Status 2026-12-24.** Three items from this roadmap landed and were measured:
 QSA maskless selected-key attention (+2.4% 4K, +9.9% 32K, +11.1% 64K), the
@@ -179,9 +175,10 @@ pass as unproven until that A/B exists. Known real gap after the indexer GEMM (2
 
 ## Order of work
 
-1. ~~MoE gate/up pair: switch Qwen4 to the f16 activation chain~~ **refuted 2026-12-23**: at the model's exact
-   shape the f16 chain is +5% on q4_K and -3.5% on q5_K, a wash. Also retired: the HC + MoE epilogue item, our
-   HC chain is already about 18 ms per pass faster than halo's.
+1. ~~MoE gate/up pair: switch Qwen4 to the f16 activation chain~~ **landed 2026-12-24** (`57ac27658`): the earlier op-level
+   "wash" (q4_K +5%, q5_K -3.5% on a synthetic shape) did not hold at model level: mixed f16 HC stream + f16 MoE
+   activations = +4.8% Qwen4 pp4096, perplexity unchanged, decode unchanged. Guards: Vulkan readers only, not bf16,
+   no LoRA, f32 for CPU-placed experts; Qwen3.6 MoE opt-in (`LLAMA_MOE_F16=1`, neutral). Still unmeasured: 64K.
 2. S4 measurement (long-context composition at 32k-131k): done in the 2026-12-24 profiles; the QSA scoring excess was the
    lightning indexer (41 ms at 32K), now a GEMM. Remaining gap at 32K is 1.5%.
 3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
@@ -194,6 +191,10 @@ pass as unproven until that A/B exists. Known real gap after the indexer GEMM (2
    unchanged. See [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md).
 
 ## Status at close of 2026-12-24
+
+The ubatch instrumentation note below predates the evening release: its open measurement was superseded by the
+model-level A/B that found the 4K gap in the f16 intermediates, which now landed. The profiler caveats (a block is
+one ubatch, per-process op times unreliable) still stand.
 
 A logger block is one **ubatch** (30 layers, 2048 tokens), not a submission. A `-p 4096 -b 2048` run alternates
 ubatch 1 (dense causal attention) with ubatch 2 (indexer + maskless attention). `profile.py` keeps only the last
