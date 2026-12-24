@@ -1475,6 +1475,8 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        size_t  host_bytes = 0;             // expert bytes of this layer
+        size_t  n_scalar = 0;               // per-tensor scalar scales of this layer
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -1735,12 +1737,16 @@ struct llama_moe_cache::impl {
             it->layers.push_back(il);
             it->n_scalar += n_scalar;
             it->host = it->host && std::all_of(experts.begin(), experts.end(), [](const ggml_tensor * t) { return ggml_backend_buffer_is_host(t->buffer); });
+            size_t layer_host_bytes = 0;
             for (size_t ip = 0; ip < experts.size(); ++ip) {
                 const size_t bytes = ggml_nbytes(experts[ip]) +
                     (scale_rows[ip][0] + scale_rows[ip][1]) * experts[ip]->ne[2] * sizeof(float);
+                layer_host_bytes += bytes;
                 it->host_bytes += bytes;
                 devices[id].host_bytes += bytes;
             }
+            layers[il].host_bytes = layer_host_bytes;
+            layers[il].n_scalar   = n_scalar;
         }
         if (groups.empty()) {
             LLAMA_LOG_WARN("%s: no layer has all of its experts in CPU memory, MoE cache is disabled\n", __func__);
@@ -1801,6 +1807,68 @@ struct llama_moe_cache::impl {
                 d.split    = d.host_bytes > 0 ? 1.0 : 0.0;
                 split_sum += d.split;
             }
+        }
+
+        // a ggml tensor must fit one backend buffer: split layers of a group when a projected bank tensor
+        // would exceed the backend buffer limit (each subgroup gets its proportional share of the budget)
+        {
+            std::vector<group> split;
+            for (group & g : groups) {
+                const device & d = devices[g.id];
+                size_t limit = SIZE_MAX;
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(d.backend));
+                auto * get_limit = (size_t (*)(ggml_backend_buffer_type_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_buft_get_max_buffer_size");
+                if (get_limit != nullptr) {
+                    limit = get_limit(d.buft);
+                }
+                if (limit == SIZE_MAX || limit == 0 || d.host_bytes == 0 || g.layers.size() < 2) {
+                    limit = ggml_backend_buft_get_max_size(d.buft);
+                }
+                if (limit == SIZE_MAX || limit == 0 || d.host_bytes == 0 || g.layers.size() < 2) {
+                    split.push_back(std::move(g));
+                    continue;
+                }
+                const double f = (double) size * d.split / split_sum / (double) d.host_bytes;
+                size_t max_layer_bytes = 0;
+                size_t extra_slots_bytes = 0;
+                const int32_t n_expert = g.ref[0]->ne[2];
+                for (size_t ip = 0; ip < g.ref.size(); ++ip) {
+                    size_t slot_bytes = g.ref[ip]->nb[2];
+                    for (int64_t rows : g.scale_rows[ip]) {
+                        if (rows > 0) {
+                            slot_bytes += (size_t) rows * sizeof(float);
+                        }
+                    }
+                    max_layer_bytes = std::max(max_layer_bytes, slot_bytes * (size_t) n_expert);
+                    extra_slots_bytes = std::max(extra_slots_bytes, slot_bytes * (size_t) (n_zero + 1));
+                }
+                const double safe_limit = 0.9 * (double) limit;
+                const double per_layer = f * (double) max_layer_bytes;
+                size_t max_layers = 0;
+                if (f > 0.0 && per_layer > 0.0 && safe_limit > (double) extra_slots_bytes) {
+                    max_layers = (size_t) std::floor((safe_limit - (double) extra_slots_bytes) / per_layer);
+                }
+                if (max_layers >= g.layers.size()) {
+                    split.push_back(std::move(g));
+                    continue;
+                }
+                max_layers = std::max<size_t>(1, max_layers);
+                for (size_t i0 = 0; i0 < g.layers.size(); i0 += max_layers) {
+                    const size_t i1 = std::min(g.layers.size(), i0 + max_layers);
+                    group ng;
+                    ng.id = g.id;
+                    ng.ref = g.ref;
+                    ng.scale_rows = g.scale_rows;
+                    ng.host = g.host;
+                    ng.layers.assign(g.layers.begin() + i0, g.layers.begin() + i1);
+                    for (int32_t il : ng.layers) {
+                        ng.host_bytes += layers[il].host_bytes;
+                        ng.n_scalar   += layers[il].n_scalar;
+                    }
+                    split.push_back(std::move(ng));
+                }
+            }
+            groups = std::move(split);
         }
 
         // within a device the budget is split by the size of the experts, so each group caches the same fraction of its experts

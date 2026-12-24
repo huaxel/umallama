@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-moe-cache.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
@@ -320,6 +321,21 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
     const auto & l = model.layers[il];
     auto * logits = build_lora_mm(l.ffn_gate_inp, routed);
     auto * latent = build_lora_mm(l.ffn_latent_down, routed);
+
+    // the shared expert does not depend on the routed output; on large cache ubatches compute it
+    // between gate/up and down so that it overlaps the down-expert prefetch
+    ggml_tensor * shared_out = nullptr;
+    const bool interleave_shared = moe_cache != nullptr && moe_cache->prefill_overlap() && ubatch.n_tokens > 32;
+    auto build_shared = [&]() -> ggml_tensor * {
+        shared_out = build_ffn(x,
+                l.ffn_up_shexp,   nullptr,
+                nullptr,          nullptr,
+                l.ffn_down_shexp, nullptr,
+                nullptr,
+                LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
+        return shared_out;
+    };
+
     latent = build_moe_ffn(latent,
             l.ffn_gate_inp,
             l.ffn_up_exps,
@@ -330,15 +346,14 @@ ggml_tensor * llama_model_nemochonk::graph::build_moe(ggml_tensor * x, ggml_tens
             LLM_FFN_RELU_SQR, hparams.expert_weights_norm,
             hparams.expert_weights_scale,
             (llama_expert_gating_func_type) hparams.expert_gating_func,
-            il, logits);
+            il, logits, nullptr, nullptr, nullptr, 1e-5f,
+            interleave_shared ? std::function<ggml_tensor * ()>(build_shared) : nullptr);
     latent = build_norm(latent, l.ffn_routed_norm, nullptr, LLM_NORM_RMS, il);
-    auto * shared = build_ffn(x,
-            l.ffn_up_shexp,   nullptr,
-            nullptr,          nullptr,
-            l.ffn_down_shexp, nullptr,
-            nullptr,
-            LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
-    return ggml_add(ctx0, shared, build_lora_mm(l.ffn_latent_up, latent));
+    ggml_tensor * routed_out = build_lora_mm(l.ffn_latent_up, latent);
+    if (!interleave_shared) {
+        build_shared();
+    }
+    return ggml_add(ctx0, shared_out, routed_out);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_indexer_top_k(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il) {
