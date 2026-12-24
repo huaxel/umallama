@@ -975,4 +975,7 @@ be "not in the kernels".
 Guards: a matmul reader must sit on a Vulkan device and not be bf16 (`llm_vk_takes_f16_b`); no LoRA; the CPU has no
 MUL_MAT_ID with an f16 src1, so CPU-placed experts keep f32 (run with `-ot exps=CPU`, `-ngl 0`, `-ngl 1`). Qwen3.5/3.6 MoE
 stays opt-in (`LLAMA_MOE_F16=1`) until its A/B runs. Checks: Vulkan ops 28,843/28,843, arch 458/458. The timings above
-used the env-switched build; the default-on build has the same graph but has not been timed. ROCm was not rebuilt.
+used the env-switched build. Re-run with the final default-on build (3 rotated rounds, `-n 64`): Qwen4 4K default
+2282.0 / 2281.9 vs off 2178.2 / 2178.3 / 2160.7 (+4.8%), decode unchanged (64.4-65.4 both). Qwen3.6 with
+`LLAMA_MOE_F16=1` is neutral (2857.0 / 2848.7 vs 2852.0 / 2844.2 / 2845.0, decode 76 both), so only Qwen4 defaults on.
+ROCm was not rebuilt.
