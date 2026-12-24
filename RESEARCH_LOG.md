@@ -979,3 +979,19 @@ used the env-switched build. Re-run with the final default-on build (3 rotated r
 2282.0 / 2281.9 vs off 2178.2 / 2178.3 / 2160.7 (+4.8%), decode unchanged (64.4-65.4 both). Qwen3.6 with
 `LLAMA_MOE_F16=1` is neutral (2857.0 / 2848.7 vs 2852.0 / 2844.2 / 2845.0, decode 76 both), so only Qwen4 defaults on.
 ROCm was not rebuilt.
+
+
+### 2026-12-24 (late): default-on confirmation; 64K not measurable on this host
+
+Default-on build (`bin3`, the shipped graph), idle box, rotated rounds:
+
+- Qwen4 4K pp4096: default 2282.0 / 2281.9 vs off 2178.2 / 2178.3 / 2160.7 t/s (+4.8%), decode 64.4-65.4 both.
+- Qwen4 32K (`-p 2048 -d 32768`): base 2012.3 / 1964.3, both 2053.6 / 2050.9, halo 2038.0 / 2045.5 t/s
+  (base drifted between rounds; both ahead of halo by ~0.4%).
+- Qwen3.6 4K `LLAMA_MOE_F16=1`: 2857.0 / 2848.7 vs 2852.0 / 2844.2 / 2845.0 neutral, decode 76 both; stays opt-in.
+- ROCm rebuilt: qwen4exp/qwen35moe arch pass, `DSV4_HC_PRE` d_f16 declines (23/23), qwen35moe opt-in passes.
+
+**64K default-on could not be measured**: the host has 62 GB RAM and a 64K-depth Qwen4 `llama-bench` run needs
+~50 GB alongside other sessions' work; the run hit global OOM (earlyoom killed unrelated helper processes) partway
+through the default arm, so no 64K numbers are claimed for this change. Earlier 64K +4.5% belongs to the indexer GEMM,
+not to the f16 intermediates. A 64K check needs the box otherwise empty (>= 55 GB free before start).
