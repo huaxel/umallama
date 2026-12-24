@@ -847,3 +847,32 @@ Under the roadmap's admission rule (wall-clock A/B, >noise) no 4K item qualifies
 1% on a measurement whose own spread is 2-3%. The f16 MoE activation chain (halo's `LLM_FUSED_OP_MOE_F16`) was the port I
 had queued on the +53.7 number; it is not started, because the pair kernel it speeds up is at most 18.9 ms and part of that
 is the CPY16 naming difference above. Recorded so the next session does not retry it on the old arithmetic.
+
+### 2026-12-24 (evening): clean-box numbers; the indexer GEMM is confirmed, the 4K gap is 4.8% and unattributed
+
+The box went idle (load 1.0-3.7, no other model on the card), which is the first window today that allows a real A/B.
+
+Lightning indexer GEMM (`GGML_VK_LI_GEMM` 0/1, same binary, two rounds, arms reversed in the second, `-r 4`, medians):
+
+| depth | off | on | gain |
+|---|---|---|---:|
+| 4K | 2221.4 / 2207.1 | 2212.2 / 2209.3 | -0.2% (neutral) |
+| 32K | 1951.6 / 2002.0 | **2040.1 / 2039.4** | **+3.2%** |
+| 64K | 1857.4 / 1852.1 | **1938.1 / 1940.0** | **+4.5%** |
+
+The on-arms agree to 0.03% at 32K and 0.1% at 64K, which is what an idle box looks like. This supersedes the
+load-contaminated blocks from the morning (+2.2% / +3.9%) in the same direction and larger.
+
+Against halo-box at 4K on the same idle box: ours 2178.7 t/s, halo **2283.0 and 2284.7** (a second `um` arm ran at load 19
+and is discarded) -> **halo leads 4.8%**, not the 1.2% the perf-logger totals suggested (949.2 vs 937.8 ms) nor the 3.4% the
+loaded llama-bench runs suggested.
+
+That disagreement is the finding, not a nuisance. A 4.8% wall difference at 4096 tokens is ~92 ms, while the family rows
+that differ cancel to +19.2 ms and coverage is 95.6%/93.9%. So the 4K difference is **not in the kernels this profiler
+attributes**: it is host-side or in what the logger omits, and the two engines' node sums (949 vs 938 per ubatch) cannot
+account for their wall times (1881 vs 1794 ms for two ubatches). Every 4K target this file has named - the MoE pair, the
+f16 activation chain, the expert combine, the HC epilogue - is therefore unproven as the cause, and the f16 MoE chain port
+stays not started.
+
+Next 4K step is an instrument, not a kernel: submits per pass, host time per submit, and the gap between the node sum and
+the wall on both engines at the same ubatch count.

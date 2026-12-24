@@ -5,9 +5,13 @@ release `ea2deefdc1a9-slim-20261224-013914` (the indexer GEMM `4731ac826` is on
 main and verified, not installed yet). Experiment history lives in
 [RESEARCH_LOG.md](RESEARCH_LOG.md); this file is the plan, not the record.
 
-**Status 2026-12-24, evening.** The 4K prefill gap is **1.2% of a pass** (interleaved profiles: 949.2/940.4 vs
-937.8/936.2 ms), not the 3.4% llama-bench reports, and no single 4K item clears the noise: the largest is our own 35.2 ms
-expert combine, of which the fusion halo uses can return about 8-10 ms. The "MoE gate/up pair +53.7 ms" target that this
+**Status 2026-12-24, evening.** Clean-box A/B (load 1-4, arms reversed, `-r 4`): the lightning indexer GEMM is
+**-0.2% at 4K, +3.2% at 32K, +4.5% at 64K**, on-arms agreeing to 0.1%. Against halo-box at 4K the same box gives **halo
+4.8% ahead** (2178.7 vs 2283.0/2284.7 t/s) while the perf-logger family rows cancel to +19.2 ms of a ~92 ms wall difference
+at 95.6%/93.9% coverage. So the 4K gap is real but **not in the kernels that profiler attributes** - it is host-side or
+unlogged, and every 4K kernel target this file has named (MoE pair, f16 activation chain, expert combine, HC epilogue) is
+unproven as its cause. The next 4K step is an instrument (submits per pass, host time per submit, node-sum vs wall), not a
+kernel port; the largest single row remains our 35.2 ms expert combine, worth about 8-10 ms if fused. The "MoE gate/up pair +53.7 ms" target that this
 file carried was a bucketing artifact (halo's `MUL_MAT_ID_CPY16_*` twins matching the bare `CPY` keyword); the corrected
 split is pair +18.9, down -11.8, HC -17.4, dense GEMM -18.8. The f16 MoE activation chain was queued on the artifact and is
 not started. `~/bench36/profile-families.py` now buckets by longest keyword and prints coverage, because family gaps summed
