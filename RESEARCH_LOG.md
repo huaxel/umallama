@@ -802,7 +802,7 @@ reversed in the next block), median of 4 reps per arm, router stopped for the ru
 
 The clean blocks scale with depth as the op result predicts, and at 64K we are ahead of halo-box. Two blocks were hit
 by CPU load 16-26 mid-block and are not used; three further blocks (32K x2, 64K x1) were still queued when the box
-filled up with other sessions' GPU work. Full op suite and arch tests on the branch: not run yet.
+filled up with other sessions' GPU work. Full suites on the branch before merging: Vulkan ops 28841/28841, arch 458/458. Merged to main as 4731ac826 and pushed.
 
 Rep-by-rep pairing (`~/bench36/ligemm-pairs.py`) turned out to be the wrong instrument here: with `-r 1` in separate
 processes the second arm ran 3-4% slower in every pair, and with `-r 4` blocks the arms are exposed to slow drift
