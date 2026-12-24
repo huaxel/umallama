@@ -1,8 +1,18 @@
 # Port roadmap: what is left to take from the other Strix Halo engines
 
-Dated 2026-12-23, against `main` = `0408379bc` and production release
-`90a79dbe2723-slim-20261223-105711`. Experiment history lives in
+Dated 2026-12-23, updated 2026-12-24, against `main` = `4884dc7ff` and production
+release `ea2deefdc1a9-slim-20261224-013914` (the indexer GEMM `4731ac826` is on
+main and verified, not installed yet). Experiment history lives in
 [RESEARCH_LOG.md](RESEARCH_LOG.md); this file is the plan, not the record.
+
+**Status 2026-12-24.** Three items from this roadmap landed and were measured:
+QSA maskless selected-key attention (+2.4% 4K, +9.9% 32K, +11.1% 64K), the
+upstream `d3b8b1d7a` sync (Qwen4 served decode +7% on the 8 test texts, ~2% of
+it faster passes), and the lightning indexer GEMM (op ~3x; model +0.4% 4K,
++2.2% 32K, +3.9% 64K, perplexity unchanged). Against halo-box the prefill gap
+is now about 3.4% at 4K, 1.5% at 32K, and we are 5% ahead at 64K (clean blocks
+in RESEARCH_LOG.md). Remaining larger items are ROCm-only (S2, S1) and the
+4K gap; nothing else in the Vulkan path is above the noise floor.
 
 ## How to read this
 
@@ -152,15 +162,16 @@ Three targets picked from the decomposition all measured null when built: conv f
 the correct one gained 2-11% (2026-12-24).
 
 Size a candidate with a wall-clock A/B of the change itself, and treat any expected gain under ~5% of a
-pass as unproven until that A/B exists. Known real gap: halo-box is about 3% faster at `pp4096`
-and 8% at 32K, level at 64K (2026-12-24, after selected-key attention).
+pass as unproven until that A/B exists. Known real gap after the indexer GEMM (2026-12-24): halo-box is about
+3.4% faster at 4K and 1.5% at 32K, and we are 5% ahead at 64K.
 
 ## Order of work
 
 1. ~~MoE gate/up pair: switch Qwen4 to the f16 activation chain~~ **refuted 2026-12-23**: at the model's exact
    shape the f16 chain is +5% on q4_K and -3.5% on q5_K, a wash. Also retired: the HC + MoE epilogue item, our
    HC chain is already about 18 ms per pass faster than halo's.
-2. S4 measurement (long-context composition at 32k-131k): what is left of the gap at 32K (about 8% on 2026-12-24).
+2. S4 measurement (long-context composition at 32k-131k): done in the 2026-12-24 profiles; the QSA scoring excess was the
+   lightning indexer (41 ms at 32K), now a GEMM. Remaining gap at 32K is 1.5%.
 3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
    and now measured at model level (-0.8%, `pp4096`); conv is only 2.1% of a
    pass, so 2.1% was the ceiling all along. G2 is the same kernel work; do not
