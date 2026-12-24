@@ -771,4 +771,5 @@ Served, release 5a1a3a501 vs merge (`~/bench36/sync-ab.py`, old/new/new/old, loa
 | Qwen4 | 2012 / 1992 | 1995 / 1995 | 100.97 / 101.69 | 107.97 / 109.15 | 698/1455, 724/1379 |
 | Qwen3.6 | 2226 / 2219 | 2213 / 2217 | 142.04 / 140.90 | 140.59 / 143.69 | 792/1184, 793/1178 |
 
-Qwen4's +7% decode is mostly fewer draft rounds on these 8 greedy texts (485 -> 460), which can differ on other prompts.
+Qwen4's +7% decode is mostly fewer model passes on these 8 greedy texts (1200 tokens - accepted drafts: 502 -> 476, -5%),
+which depends on the texts; about 2% is left for faster passes.
