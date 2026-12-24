@@ -5,6 +5,14 @@ release `ea2deefdc1a9-slim-20261224-013914` (the indexer GEMM `4731ac826` is on
 main and verified, not installed yet). Experiment history lives in
 [RESEARCH_LOG.md](RESEARCH_LOG.md); this file is the plan, not the record.
 
+**Status 2026-12-24, evening.** The 4K prefill gap is **1.2% of a pass** (interleaved profiles: 949.2/940.4 vs
+937.8/936.2 ms), not the 3.4% llama-bench reports, and no single 4K item clears the noise: the largest is our own 35.2 ms
+expert combine, of which the fusion halo uses can return about 8-10 ms. The "MoE gate/up pair +53.7 ms" target that this
+file carried was a bucketing artifact (halo's `MUL_MAT_ID_CPY16_*` twins matching the bare `CPY` keyword); the corrected
+split is pair +18.9, down -11.8, HC -17.4, dense GEMM -18.8. The f16 MoE activation chain was queued on the artifact and is
+not started. `~/bench36/profile-families.py` now buckets by longest keyword and prints coverage, because family gaps summed
+to more than the pass delta (95.6%/93.9% coverage).
+
 **Status 2026-12-24.** Three items from this roadmap landed and were measured:
 QSA maskless selected-key attention (+2.4% 4K, +9.9% 32K, +11.1% 64K), the
 upstream `d3b8b1d7a` sync (Qwen4 served decode +7% on the 8 test texts, ~2% of

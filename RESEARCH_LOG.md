@@ -809,3 +809,41 @@ processes the second arm ran 3-4% slower in every pair, and with `-r 4` blocks t
 instead. ABBA-averaging the pairs cancels that position bias and gives 32K new/old +2.1%, against +2.2% from the clean
 `-r 4` block - two different instruments, same answer, and it is what the 41 -> 19 ms op change predicts for a ~1000 ms
 pass. Depth scaling (0.4% at 4K, 2.2% at 32K, 3.9% at 64K) follows the op ratios.
+
+### 2026-12-24: the 4K prefill gap is 1.2% of a pass, and the family table was measuring its own parser
+
+Two interleaved `profile.py` runs of both engines at pp4096 ub2048 (um, halo, halo, um; card free of other models).
+Reported per-pass totals: **ours 949.2 and 940.4 ms, halo-box 937.8 and 936.2 ms**, i.e. +1.2%. The same box in the same
+hour gave llama-bench 2183/2192 (ours) against 2266/2279 t/s (halo), a 3.4% gap, so at 4K the profile and the benchmark
+disagree by more than the effect: 4K is at the edge of what this box resolves.
+
+The family decomposition I read on 2026-12-23 said the MoE gate/up pair was the largest single item (+53.7 ms). That was a
+bucketing bug: halo's CPY16 twins (`MUL_MAT_ID_CPY16_SWIGLU`, `MUL_MAT_ID_MUL_CPY16`) contain the bare `CPY` that the
+add/cpy family matched first, so 34.8 ms of halo's expert GEMMs were counted as copies. Bucketing by the longest matching
+keyword instead (in `~/bench36/profile-families.py`, which now also prints coverage) gives:
+
+| family | ours | halo | gap |
+|---|---:|---:|---:|
+| dense GEMM | 349.7 | 368.5 | -18.8 |
+| HC chain | 121.8 | 139.2 | -17.4 |
+| MoE pair | 136.5 | 117.6 | **+18.9** |
+| MoE down | 91.8 | 103.6 | -11.8 |
+| GDN/conv/norm | 74.6 | 69.2 | +5.4 |
+| attention | 73.2 | 66.1 | +7.1 |
+| add/cpy/rows | 44.6 | 8.8 | **+35.8** |
+
+Coverage is 95.6% and 93.9% of the reported pass, and the family gaps sum to +19.2 against a pass delta of +11.4, so the
+per-row attribution still cannot be closed to the total: treat any single row as a lead, never as a prize.
+
+What the corrected table does say, with the arithmetic checked:
+- our routed-MoE total is 228.3 ms against halo's 221.2, a 0.75% pass difference, not a 5% one;
+- the largest single row is our own `ADD+ADD+ADD+ADD+ADD+ADD+ADD+ADD` expert combine, 35.2 ms for 38 calls (927 us) moving
+  8 x 2048 x 2048 f32 in and one out, 151 MB at **163 GB/s**. halo folds that reduction into its MoE post kernel
+  (`HC_MOE_EPI_SE`), which can only remove the separate launch and one write + read of the [n_embd, T] result, about
+  8-10 ms of the 35.2;
+- everything else that differs is in our favour (HC -17.4, dense GEMM -18.8, MoE down -11.8).
+
+Under the roadmap's admission rule (wall-clock A/B, >noise) no 4K item qualifies: the best identified one is worth about
+1% on a measurement whose own spread is 2-3%. The f16 MoE activation chain (halo's `LLM_FUSED_OP_MOE_F16`) was the port I
+had queued on the +53.7 number; it is not started, because the pair kernel it speeds up is at most 18.9 ms and part of that
+is the CPY16 naming difference above. Recorded so the next session does not retry it on the old arithmetic.
