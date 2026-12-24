@@ -192,3 +192,9 @@ pass as unproven until that A/B exists. Known real gap after the indexer GEMM (2
    two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
 5. ~~halo 3 (QSA selected-key kernel)~~ **done 2026-12-24**: +2.4% at pp4096, +9.9% at 32K, +11.1% at 64K, perplexity
    unchanged. See [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md).
+
+Correction the same evening: a logger block is one **ubatch** (30 layers, 2048 tokens), not a submission, and a
+-p 4096 run alternates ubatch 1 (dense causal attention) with ubatch 2 (indexer + maskless attention). profile.py only
+keeps the last block, so the 949.2 vs 937.8 ms comparison is ubatch 2 only; ubatch 1 was never measured idle, and the
+86 ms wall gap cannot sit in ubatch 2's 11 ms. `~/bench36/ubatch-profile.py` (all blocks, all rows, grouped by ubatch)
+is the instrument for that; it needs an idle card.

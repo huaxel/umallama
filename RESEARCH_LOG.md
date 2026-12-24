@@ -923,3 +923,28 @@ One code-level hypothesis is now ruled out without the card: the submission poli
 engines (100-node cap, `flops_per_submit = graph_flops / 40` clamped by `flops_cap`; halo caches the count per graph
 shape, we count each graph once), and both make the same 4 submissions for a pp4096 run. So the 4K difference is inside
 the submissions, not in how they are cut.
+
+### 2026-12-24 (night): correcting the block semantics again; the 4K gap is not yet localised
+
+Two of today's own claims were wrong and both came from not checking what a logger block is:
+
+- **A logger block is one ubatch, not one submission.** Every block holds 30 calls of the per-layer attention
+  QKV/gate GEMM, i.e. one 2048-token pass over all 30 layers of Qwen4. A `-p 4096 -b 2048` sample is two ubatches, and
+  the process logs each ubatch twice (warmup + measured) = 4 blocks. The earlier note ("blocks are submissions, both
+  engines submit 4 times") was wrong: the block count is 2 ubatches x 2 passes, not submissions.
+- **The two ubatches are different graphs.** Block 1/3 (ubatch 1, prompt tokens 0..2047) runs dense causal attention:
+  ours `FLASH_ATTN_EXT dst(256,16,2048,1)` 10 calls, 1717 dispatches. Block 2/4 (ubatch 2, tokens 2048..4095) runs the
+  QSA/indexer path: ours `LIGHTNING_INDEXER` 10 (the GEMM) + `TOP_K` 10 + maskless list attention
+  `FLASH_ATTN_EXT dst(256,16,1,2048)` 10 + `MUL_MAT bf16 m=512` 10, 1607 dispatches; halo runs 37 `QSA_SCORE`
+  (m = 1024/896/768/640) + 37 TOP_K + 37 QSA_EXPAND/STEP/SUB/LOG + FA_SEL_KV_DEQUANT and a 2048-token maskless FA,
+  2216 dispatches. `profile.py` keeps only the LAST block, so every idle per-op comparison today was ubatch 2 only
+  (949.2 vs 937.8 ms) and **ubatch 1's node total was never measured on an idle box** - which is a candidate home for
+  the 86 ms wall gap (4.8%) that ubatch 2's 11 ms cannot explain.
+
+Also fixed: `node-sum.py` read `samples_ts` as milliseconds; in llama-bench json it is tokens/second and `samples_ns`
+is the nanosecond sample. Node time per ubatch is now compared with wall per ubatch (`avg_ns / ubatches`).
+
+`~/bench36/ubatch-profile.py` is the tool this needs: all blocks, every row (no top-28 truncation, which was 95.6% /
+93.9% coverage), grouped by ubatch signature (dispatch count) and reported against the wall per ubatch from the same run.
+It is ready and dry-run checked; it needs the idle card, which another session's two `llama-server` processes have held
+at 91-98% for the last two hours.
