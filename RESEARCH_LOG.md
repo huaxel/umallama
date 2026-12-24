@@ -876,3 +876,24 @@ stays not started.
 
 Next 4K step is an instrument, not a kernel: submits per pass, host time per submit, and the gap between the node sum and
 the wall on both engines at the same ubatch count.
+
+### 2026-12-24 (evening): the profiler cannot attribute the 4K gap, and here is why
+
+Chasing the 4.8% at 4K, two instrument defects came out, both of the kind that produce confident wrong answers:
+
+1. **A logger block is one submission, not one pass.** `profile.py` calls the last block a "per-pass total", but both
+   engines submit 4 times for a `-p 4096 -b 2048` bench run, so a block holds an arbitrary slice of the graph and two
+   engines' blocks need not hold the same work. The per-op tables this file quotes (949.2 vs 937.8 ms, and every family
+   split built on them) compare unequal amounts of work, which is why our node sum can be lower while our wall is higher.
+2. **Row lines carry no leading whitespace** (`ADD: 38 x 1313.1 us = 49897.9 us`), so a regex anchored on indentation
+   matches nothing and a "0.0 ms" family table looks like a clean result. Two of my scripts did exactly that.
+
+`~/bench36/node-sum.py` replaces both: it parses the real format, prints submissions / rows / node sum, fails loudly when
+blocks exist but no row parsed, and reports node time against one sample's wall as a note rather than a gap, because the
+logger accumulates every graph the process ran while `samples_ts` is one rep.
+
+The usable cross-engine signal is therefore a ratio comparison: same invocation on both engines, node-sum ratio against
+wall ratio. One contaminated run (98% GPU busy, so wall is not quotable) already shows the shape to test: node sum
+7446.9 ms (ours) against 8674.0 (halo), a **0.86 node ratio in our favour**, while the wall went the other way. If that
+holds on an idle box, the 4K gap is host-side or in the submit gaps, and no kernel port - f16 MoE chain, expert combine,
+HC epilogue - can close it. That single ratio measurement is the next step, and it needs the card to itself.
