@@ -1032,3 +1032,48 @@ halo-box `290950038`, both Vulkan, same Qwen4 file and flags, one session, alter
 
 Every umallama arm mean beats every halo arm mean at all three lengths. This replaces the cross-session "level to 2% ahead" (4K) and
 "level" (32K); the 32K figure there was one ubatch at depth, this is the whole prompt. Script: `~/bench36/hcmix/llama-bench-vs-halo.py`.
+
+## External branch review: itsdestin/llama.cpp `strix-halo-vulkan` (2026-12-25)
+
+Branch tip `b8d25ff50` ("readme"), 19 commits over upstream `7eac9b583` (2026-12-21). Its README reports Qwen4-35B-A3B
+`llama-bench -fa 1 -ngl 99 -ub 512 -p 2048` at a locked 1600 MHz: 820 -> 1016 t/s (+23% at tip? README says 1016 -> 1387
++37% with tip; the kernel commit itself says ub512 820 -> 1007), +42-48% reading through llama-server; perplexity unchanged,
+full Vulkan test-backend-ops passes. Baseline is upstream `7eac9b583`, not our fork.
+
+Comparison with `umallama-slim` main `795d932b0`:
+
+Already present or equivalent in our tree:
+- 5157878 GATED_DELTA_NET writes state straight into the recurrent cache: our `gated_delta_net.comp` carries `state_dst_off` /
+  pendant stores (`ggml_gated_delta_net_ext_store`) and replay fusion.
+- 7d69088 + b5a55df CONCAT + state CPY + SSM_CONV fusion: our Vulkan tree has the halo-box conv fusion (`CONCAT_SSM_CONV_SILU`,
+  `ssm_conv_direct`, `ggml_vk_concat_tail`).
+- ab02abf coopmat int8 output vec4 stores: our `mul_mmq_cm1.comp` already has the packed vec4 store (`3664cfe1a`).
+- a182751 BF16 matmul CI fix #35244: in our history (`d6b5810cc`).
+- 46a8b6f two prompt tokens per K/V row list: our `prompt_group_for` already returns `16/gqa` (= 2 for Qwen4's gqa 8);
+  we measured group 2 vs 8 as +16%/+25% prefill at 16K/32K and kept it. Our maskless per-token QSA lists and row-list
+  flash kernel are newer than this branch's flash path.
+- 3b91d84 row-list tile fold was reverted by c682b06 in the branch and is not in the tip.
+- Test-only commits (26bf74c, 1bce5bd, 9217943, ef38e2a) not needed as-is; 756d29b's own test hunks are useful if ported.
+
+Genuinely new candidates:
+1. **756d29b row-per-lane MUL_MAT_ID kernel** (q4_K/q5_K/q6_K, AMD RDNA3 UMA only). One weight row per lane, no SMEM/barriers,
+   q8_1 activations from workgroup-uniform loads. Default gates: avg rows/expert <= 128 (q4_K), 64 (q5_K), 32 (q6_K);
+   `GGML_VK_FORCE_MMID_ROWS=1` / `DISABLE_MMID_ROWS=1`. Claimed kernel time 0.5-0.6x tiled; Qwen4 pp2048 ub512 +23%,
+   ub2048 +7%. Needs adaptation: our production MoE uses fused `MUL_MAT_ID_PAIR_SWIGLU` (f16 chain) and `mmid_down_stream`,
+   and `dst` must be F32/q8_1 input, so not a drop-in. Highest potential, must be measured against our fused kernels.
+2. **775e216 mul_multi_add** (MUL by routing weights + VIEWs + left-fold ADD chain in one pass, prompt >8 tokens;
+   decode-size MOE_DOWN_SUM <=8 tokens already exists here). Bit-exact by design. Our earlier prefill profiles showed the
+   8-way expert ADD around 3.4% (~35 ms); port looks moderate and low-risk.
+3. **24aa8c7 qwen4exp MTP cache-only catch-up**: for `n_outputs == 0` draft ubatches only expand K/V/indexer-key cache
+   writes (skip query, attention, FFN, head; keep whole graph when cb_eval). Our qwen4exp has no `cache_only`; potentially
+   reduces served prompt/ TTFT cost with MTP on (production uses MTP).
+4. **6b1155d bit-exact generated epilogues**: `precise` x, SCALE fma only with bias, rope theta_scale as push constant
+   (not literal) + `test_fusion_bit_exact`. Our `ggml-vulkan-codegen.cpp` still has the old `float theta = ... pow(literal)`
+   and no precise x. Their measurement: fused vs separate Qwen4 chain KLD 0.017, same-top 94% (quality, not speed).
+5. **e41842a ggml-alloc unused-leaf realloc fix** (+ test): our `ggml_gallocr_needs_realloc` lacks the leaf loop. Small
+   correctness fix.
+6. **6a28024** guard gaps in conv/GDN fusion (output-flag / extra-reader checks) and q6_K whole-dword binding for the row
+   kernel. The q6_K binding is required only if #1 is ported; check whether our fusion guards already cover the former.
+
+Not yet tested against our engine. The served-decode A/B (`serve-ab`) was stopped while the 16 GB `aan-ci` QEMU VM held
+memory below its gate; the router was left active.
