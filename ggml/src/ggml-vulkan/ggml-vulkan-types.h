@@ -1177,6 +1177,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f16;
+    vk_pipeline pipeline_dsv4_hc_pre_gated_f16_f16; // f16 x, f16 mixed stream
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_dsv4_hc_post_norm_f32;

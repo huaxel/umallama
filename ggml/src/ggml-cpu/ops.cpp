@@ -11804,6 +11804,9 @@ void ggml_compute_forward_dsv4_hc_pre(
     } else if (src0->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
         // the f16 hc stream (LLAMA_HC_NORM_F16): f16 activations, f32 gate, f32 output
         ggml_compute_forward_dsv4_hc_pre_t<ggml_fp16_t, float, float>(params, dst);
+    } else if (src0->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F16) {
+        // the f16 mixed stream (LLAMA_HC_MIX_F16)
+        ggml_compute_forward_dsv4_hc_pre_t<ggml_fp16_t, float, ggml_fp16_t>(params, dst);
     } else {
         GGML_ABORT("fatal error");
     }

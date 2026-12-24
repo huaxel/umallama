@@ -5540,10 +5540,13 @@ void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
 
     // Qwen4 MoE gate/up at the production prefill shape: the f32 chain (chain32) against the f16
-    // projection chain, which is what halo-box runs (3-node vs 5-node fusion in ggml-vulkan.cpp)
-    for (ggml_type type_w : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
-        for (bool chain32 : { true, false }) {
-            test_cases.emplace_back(new test_moe_glu_pair(type_w, GGML_TYPE_F32, 2048, 512, 256, 8, 2048, true, chain32));
+    // projection chain, which is what halo-box runs (3-node vs 5-node fusion in ggml-vulkan.cpp), with both
+    // f32 and f16 activations (B); the model's f16 chain feeds f16 B too, which halves the per-tile B gather
+    for (ggml_type type_w : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_IQ4_XS }) {
+        for (ggml_type type_x : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            for (bool chain32 : { true, false }) {
+                test_cases.emplace_back(new test_moe_glu_pair(type_w, type_x, 2048, 512, 256, 8, 2048, true, chain32));
+            }
         }
     }
 

@@ -1767,6 +1767,7 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     // the gated form accepts an f16 x against an f32 gate, which is what the
     // Vulkan hc stream emits; the other forms require x and weights to match
     const bool    x_f16;
+    const bool    d_f16; // f16 mixed stream
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1774,11 +1775,12 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(type, n_embd, n_hc, n_tokens, gated, x_f16);
+        return VARS_TO_STR7(type, n_embd, n_hc, n_tokens, gated, x_f16, d_f16);
     }
 
-    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32, bool x_f16 = false)
-        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type), x_f16(x_f16) {
+    test_dsv4_hc_pre(int64_t n_embd = 31, int64_t n_hc = 4, int64_t n_tokens = 17, bool gated = false, ggml_type type = GGML_TYPE_F32, bool x_f16 = false, bool d_f16 = false)
+        : n_embd(n_embd), n_hc(n_hc), n_tokens(n_tokens), gated(gated), type(type), x_f16(x_f16), d_f16(d_f16) {
+        GGML_ASSERT(!d_f16 || x_f16);
         GGML_ASSERT(!x_f16 || gated);
         GGML_ASSERT(!x_f16 || type == GGML_TYPE_F32);
     }
@@ -1791,7 +1793,8 @@ struct test_dsv4_hc_pre : public test_dsv4_hc {
             ggml_tensor * gate = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
             ggml_set_name(gate, "gate");
 
-            out = ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/n_hc);
+            out = d_f16 ? ggml_dsv4_hc_pre_gated_ext(ctx, x, gate, 1.0f/n_hc, GGML_TYPE_F16)
+                        : ggml_dsv4_hc_pre_gated(ctx, x, gate, 1.0f/n_hc);
         } else {
             ggml_tensor * weights = ggml_new_tensor_2d(ctx, type, n_hc, n_tokens);
             ggml_set_name(weights, "weights");
@@ -4015,6 +4018,8 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_pre(31,   4, 17, true, GGML_TYPE_F32, true));
     test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 1,  true, GGML_TYPE_F32, true)); // decode
     test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 64, true, GGML_TYPE_F32, true)); // prefill
+    test_cases.emplace_back(new test_dsv4_hc_pre(31,   4, 17, true, GGML_TYPE_F32, true, true)); // f16 mixed stream
+    test_cases.emplace_back(new test_dsv4_hc_pre(2048, 4, 64, true, GGML_TYPE_F32, true, true));
     for (int64_t n_hc : {1, 2, 3, 5, 8, 65}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17));
         test_cases.emplace_back(new test_dsv4_hc_pre(128, n_hc, 17, true));

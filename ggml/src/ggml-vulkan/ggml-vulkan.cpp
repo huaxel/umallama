@@ -5106,6 +5106,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     if (device->fp16) {
         ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f16, "dsv4_hc_pre_gated_f16", dsv4_hc_pre_f16_len, dsv4_hc_pre_f16_data, "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f16_f16, "dsv4_hc_pre_gated_f16_f16", dsv4_hc_pre_f16_f16_len, dsv4_hc_pre_f16_f16_data, "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     }
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
@@ -10078,7 +10079,8 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
 
-    vk_pipeline pipeline = (gated && x->type == GGML_TYPE_F16) ? ctx->device->pipeline_dsv4_hc_pre_gated_f16
+    vk_pipeline pipeline = (gated && x->type == GGML_TYPE_F16) ? (dst->type == GGML_TYPE_F16 ? ctx->device->pipeline_dsv4_hc_pre_gated_f16_f16
+                                                                                        : ctx->device->pipeline_dsv4_hc_pre_gated_f16)
                          : (gated ? ctx->device->pipeline_dsv4_hc_pre_gated_f32 : ctx->device->pipeline_dsv4_hc_pre_f32);
     GGML_ASSERT(pipeline != nullptr);
 
@@ -23613,7 +23615,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             {
-                if (op->type != GGML_TYPE_F32) {
+                // the gated PRE may store the mixed stream as f16 when x is f16
+                const bool pre_f16_d = op->op == GGML_OP_DSV4_HC_PRE && op->type == GGML_TYPE_F16 &&
+                                       ggml_get_op_params_i32(op, 1) != 0 && op->src[0] != nullptr &&
+                                       op->src[0]->type == GGML_TYPE_F16 &&
+                                       device->pipeline_dsv4_hc_pre_gated_f16_f16 != nullptr;
+                if (op->type != GGML_TYPE_F32 && !pre_f16_d) {
                     return false;
                 }
                 const bool pre_f16_x = op->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(op, 1) != 0 &&

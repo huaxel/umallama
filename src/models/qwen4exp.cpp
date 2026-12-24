@@ -408,7 +408,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  w_up,
         ggml_tensor *  w_inject,
         ggml_tensor *  w_down_inject,
-        int            il) {
+        int            il,
+        bool           mix_f16) {
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
@@ -494,9 +495,30 @@ llama_model_qwen4exp::graph::build_hc_mix(
     ggml_tensor * mixed = nullptr;
     if (cparams.fused_dsv4_hc_pre && il >= 0) {
         // sigmoid gate and mean over the streams in one op
-        mixed = ggml_dsv4_hc_pre_gated(ctx0,
-                xn_3d != nullptr ? xn_3d : ggml_reshape_3d(ctx0, xn, n_embd, hc, nt),
-                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+        ggml_tensor * hc_x = xn_3d != nullptr ? xn_3d : ggml_reshape_3d(ctx0, xn, n_embd, hc, nt);
+        // LLAMA_HC_MIX_F16: =0: keep the mixed stream f32. It is stored f16 at prefill when every matmul reading it takes one
+        static const bool mix_f16_env = [] {
+            const char * e = getenv("LLAMA_HC_MIX_F16");
+            return e == nullptr || atoi(e) != 0;
+        }();
+        // the weights that may read this mix; the bf16 indexer and PLE projections do not (see the callers)
+        const auto readers_ok = [&] {
+            const auto & l = model.layers[il];
+            for (const ggml_tensor * w : { l.wqkv_gate, l.wqkv, l.wq, l.wk, l.wv, l.ssm_beta_alpha_cat, l.ssm_beta_alpha, l.ssm_alpha, l.ssm_beta, l.ssm_a, l.ssm_dt, l.wqkv_z, l.ffn_gate_inp, l.ffn_gate_inp_shexp,
+                                           l.ffn_up_exps, l.ffn_gate_exps, l.ffn_gate_up_exps, l.ffn_up_shexp, l.ffn_gate_shexp,
+                                           l.ffn_up, l.ffn_gate }) {
+                if (w != nullptr && !llm_vk_takes_f16_b(w)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        // the q8_0 up GEMM is better served by the HC_UP_MIX fusion (f32 output)
+        const bool out_f16 = mix_f16 && mix_f16_env && hc_x->type == GGML_TYPE_F16 && w_up->type != GGML_TYPE_Q8_0 &&
+            (!loras || loras->empty()) && llm_vk_takes_f16_b(w_up) && readers_ok();
+        mixed = ggml_dsv4_hc_pre_gated_ext(ctx0, hc_x,
+                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc,
+                out_f16 ? GGML_TYPE_F16 : hc_x->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : hc_x->type);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
@@ -620,7 +642,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_up,
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
-                il);
+                il,
+                // the full-attention layers read the mix through the bf16 indexer projections: no bf16 x f16 matmul
+                hparams.is_recr(il) && !tap_layer_inp);
         ggml_tensor * cur = attn_mix.cur;
 
         if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
@@ -654,7 +678,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_up,
                 model.layers[il].hc_ffn_inject,
                 model.layers[il].hc_ffn_down_inject,
-                il);
+                il,
+                /* mix_f16 = */ true);
         cur = ffn_mix.cur;
 
         if (ffn_mix.inject) {

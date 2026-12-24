@@ -1137,6 +1137,9 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// true if a matmul with weight w runs on Vulkan and accepts an f16 src1 (weight on a Vulkan device, not bf16)
+bool llm_vk_takes_f16_b(const ggml_tensor * w);
+
 struct llm_graph_context {
     const llama_model & model;
 

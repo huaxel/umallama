@@ -6823,7 +6823,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
         struct ggml_tensor  * x,
         struct ggml_tensor  * weights,
         float                 scale,
-        bool                  gated) {
+        bool                  gated,
+        enum ggml_type        dst_type) {
     GGML_ASSERT(x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16 || (gated && x->type == GGML_TYPE_F16));
     GGML_ASSERT(weights->type == x->type || (gated && x->type == GGML_TYPE_F16 && weights->type == GGML_TYPE_F32));
 
@@ -6844,7 +6845,8 @@ static struct ggml_tensor * ggml_dsv4_hc_pre_impl(
     }
     GGML_ASSERT(weights->ne[3] == 1);
 
-    const enum ggml_type dst_type = x->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : x->type;
+    GGML_ASSERT(dst_type == (x->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : x->type) ||
+                (gated && x->type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F16));
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, dst_type, n_embd, n_tokens);
 
     ggml_set_op_params_f32(result, 0, scale);
@@ -6861,7 +6863,7 @@ struct ggml_tensor * ggml_dsv4_hc_pre(
         struct ggml_context * ctx,
         struct ggml_tensor  * x,
         struct ggml_tensor  * weights) {
-    return ggml_dsv4_hc_pre_impl(ctx, x, weights, 1.0f, false);
+    return ggml_dsv4_hc_pre_impl(ctx, x, weights, 1.0f, false, x->type);
 }
 
 struct ggml_tensor * ggml_dsv4_hc_pre_gated(
@@ -6869,7 +6871,16 @@ struct ggml_tensor * ggml_dsv4_hc_pre_gated(
         struct ggml_tensor  * x,
         struct ggml_tensor  * gate,
         float                 scale) {
-    return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true);
+    return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true, x->type == GGML_TYPE_F16 ? GGML_TYPE_F32 : x->type);
+}
+
+struct ggml_tensor * ggml_dsv4_hc_pre_gated_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * gate,
+        float                 scale,
+        enum ggml_type        out_type) {
+    return ggml_dsv4_hc_pre_impl(ctx, x, gate, scale, true, out_type);
 }
 
 // ggml_dsv4_hc_post

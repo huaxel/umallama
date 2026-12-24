@@ -41,7 +41,14 @@ layout(binding = 0, std430) readonly buffer X { float16_t data_x[]; };
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
 #endif
 layout(binding = 1, std430) readonly buffer W { float data_w[]; };
+#if defined(D_F16)
+// the mixed stream stored as f16: every reader is a matmul B operand. Requires X_F16.
+layout(binding = 2, std430) writeonly buffer D { float16_t data_d[]; };
+#define D_TYPE float16_t
+#else
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+#define D_TYPE float
+#endif
 
 const uint hc = 4;
 
@@ -79,5 +86,5 @@ void main() {
         result = fma(float(data_x[xb + ih * nbx1]), wv, result);
     }
 
-    data_d[d_offset + i0 * nbd0 + it * nbd1] = scale * result;
+    data_d[d_offset + i0 * nbd0 + it * nbd1] = D_TYPE(scale * result);
 }

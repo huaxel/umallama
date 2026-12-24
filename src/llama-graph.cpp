@@ -2477,6 +2477,15 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+bool llm_vk_takes_f16_b(const ggml_tensor * w) {
+    // the CPU backend has no MUL_MAT_ID with an f16 src1, and no backend here multiplies bf16 by f16
+    if (w == nullptr || w->buffer == nullptr || w->type == GGML_TYPE_BF16 || ggml_backend_buffer_is_host(w->buffer)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+    return dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2714,6 +2723,20 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
 
+    // f16 expert activations at prefill: cast the gate/up GEMM outputs to f16, so the pair fusion runs its 5-node f16 chain
+    // and the down projection reads an f16 B. LLAMA_MOE_F16: unset = Qwen4 only, 1 = also Qwen3.5/3.6 MoE (not measured), 0 = off
+    static const int moe_f16_env = [] {
+        const char * e = getenv("LLAMA_MOE_F16");
+        return e == nullptr ? -1 : atoi(e);
+    }();
+    const bool moe_f16 = moe_f16_env != 0 &&
+        (arch == LLM_ARCH_QWEN4EXP || (arch == LLM_ARCH_QWEN35MOE && moe_f16_env > 0)) &&
+        il >= 0 && n_tokens >= 32 && type_op == LLM_FFN_SILU && gate_exps && up_exps && down_exps && !gate_up_exps &&
+        !weight_before_ffn && !up_exps_b && !gate_exps_b && !down_exps_b &&
+        hparams.swiglu_clamp_exp[il] <= 1e-6f && n_expert_used > 1 && (!loras || loras->empty()) &&
+        cache.cpu_ids == nullptr &&
+        llm_vk_takes_f16_b(gate_exps) && llm_vk_takes_f16_b(up_exps) && llm_vk_takes_f16_b(down_exps);
+
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2753,10 +2776,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 up = ggml_add_id(ctx0, up, up_exps_b, ids);
                 cb(up, "ffn_moe_up_biased", il);
             }
+            if (moe_f16) {
+                up = ggml_cast(ctx0, up, GGML_TYPE_F16);
+                cb(up, "ffn_moe_up_f16", il);
+            }
 
             if (gate_exps) {
                 cur = build_lora_mm_id(gate_exps, cur, ids, mm_ids, cached, il); // [n_ff, n_expert_used, n_tokens]
                 cb(cur, "ffn_moe_gate", il);
+                if (moe_f16) {
+                    cur = ggml_cast(ctx0, cur, GGML_TYPE_F16);
+                    cb(cur, "ffn_moe_gate_f16", il);
+                }
             } else {
                 cur = up;
             }

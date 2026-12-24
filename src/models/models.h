@@ -3276,7 +3276,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * w_up,
                     ggml_tensor * w_inject,
                     ggml_tensor * w_down_inject, // [w_down | w_inject] in one weight, can be null
-                            int   il);
+                            int   il,
+                bool mix_f16 = false);
 
         ggml_tensor * build_hc_combine(
                     ggml_tensor * residual,

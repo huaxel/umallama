@@ -948,3 +948,31 @@ is the nanosecond sample. Node time per ubatch is now compared with wall per uba
 93.9% coverage), grouped by ubatch signature (dispatch count) and reported against the wall per ubatch from the same run.
 Its parser is exercised offline against the stored logs (two ubatch signatures per engine: 1717/1607 dispatches for ours, 1722/2216 for halo, each logged twice); it has not been run on a model yet and needs the idle card, which another session's two `llama-server` processes have held
 at 91-98% for the last two hours.
+
+### 2026-12-24 (evening): f16 mixed HC stream + f16 MoE outputs, +4.7% Qwen4 prefill at 4K
+
+Two f32 intermediates that every reader consumes as a matmul B operand are now f16 at prefill (Vulkan):
+`ggml_dsv4_hc_pre_gated_ext(..., F16)` stores the mixed HC stream as f16 (`LLAMA_HC_MIX_F16`), and `build_moe_ffn` casts
+the gate/up outputs to f16 (`LLAMA_MOE_F16`). Idle box, `llama-bench -p 4096 -ub 2048`, 4 rotated rounds x 4 reps:
+
+| arm | t/s (round means) | mean | vs base |
+|---|---|---:|---:|
+| base | 2183.9 / 2178.2 / 2193.4 / 2181.8 | 2184.3 | |
+| mix only | 2261.8 / 2276.3 / 2265.1 / 2272.8 | 2269.0 | +3.9% |
+| moe only | 2218.6 / 2211.3 / 2216.1 / 2214.3 | 2215.1 | +1.4% |
+| both | 2289.8 / 2284.4 / 2287.4 / 2282.7 | 2286.1 | +4.7% |
+
+Second run, 2 rounds x 3 reps: 4K both 2287.8 vs halo-box 2236.5 (+2.3%); 32K base 1988.3, both 2052.2 (+3.2%), halo
+2041.8 (base drifted 2.4% between rounds, so 32K vs halo is a tie). Halo read 2283-2285 at 4K on an earlier idle run
+the same day, so the 4K lead is between 0 and 2%. 64K, decode and served MTP were not measured.
+
+Perplexity, 26 paired 4096-token chunks, delta NLL vs base: mix +0.00017 +- 0.00102, moe +0.00149 +- 0.00100, both
+-0.00012 +- 0.00103. No detectable change.
+
+This overturns two earlier notes: the f16 MoE chain was called "a wash" from an op-level test, and the 4K gap was said to
+be "not in the kernels".
+
+Guards: a matmul reader must sit on a Vulkan device and not be bf16 (`llm_vk_takes_f16_b`); no LoRA; the CPU has no
+MUL_MAT_ID with an f16 src1, so CPU-placed experts keep f32 (run with `-ot exps=CPU`, `-ngl 0`, `-ngl 1`). Qwen3.5/3.6 MoE
+stays opt-in (`LLAMA_MOE_F16=1`) until its A/B runs. Checks: Vulkan ops 28,843/28,843, arch 458/458. The timings above
+used the env-switched build; the default-on build has the same graph but has not been timed. ROCm was not rebuilt.

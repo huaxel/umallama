@@ -2607,6 +2607,14 @@ extern "C" {
             struct ggml_tensor  * gate,
             float                 scale);
 
+    // same, with an explicit output type: F16 is accepted for an F16 x and an F32 gate
+    GGML_API struct ggml_tensor * ggml_dsv4_hc_pre_gated_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * gate,
+            float                 scale,
+            enum   ggml_type      out_type);
+
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]
     //          -> [n_embd, hc, n_tokens]
