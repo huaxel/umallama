@@ -1002,3 +1002,33 @@ for the 64K failure. Per-arm means, `~/bench36/hcmix/ab*.log`:
 session's `blood-host` alive beside our `llama-bench`. The gate only checked before each arm, so nothing stopped the overlap;
 that overlap is the likely cause. Not evidence for or against the f16 change at 64K. A rerun needs the card exclusively and a
 watchdog during the arm.
+
+**64K result (2026-12-24 22:40-23:10, idle host, router stopped, watchdog during each arm; no OOM or GPU reset).** Qwen4
+hybrid-vC-mtp, `-ub 2048 -fa 1`, q8_0 K/V. off = `LLAMA_HC_MIX_F16=0 LLAMA_MOE_F16=0`. The first row uses `hcmix/bin3`, a
+build 20 min older than the one packaged; the others load the installed 57ac27658ebc release's own libraries.
+
+| test | off t/s (mean per arm) | on | halo | on vs off |
+|---|---|---|---|---|
+| pp2048 @ d65536, 3 reps, bin3 | 1906 / 1934 / 1951 | 1971 / 1963 / 1971 | 1840 / 1831 / 1833 | +2.0% |
+| pp4096 | 2199 / 2193 | 2312 / 2315 | - | +5.3% |
+| pp2048 @ d65536, 3 reps | 1922 / 1916 / 1910 | 1965 / 1963 / 1949 | - | +2.3% |
+| **pp65536 from empty**, 2 reps | 2030 / 1989 / 2034 | 2120 / 2131 / 2140 | - | **+5.5%** |
+
+- Use the continuous 64K prompt for this change: it is the served case, and all 6 on reps beat all 6 off reps.
+- The single-ubatch depth test is unstable with f16 on: in all 6 three-rep arms the reps climbed (about 1.90k, 1.95k, 2.03k)
+  while off stayed flat. Ten reps did not settle: one on arm ranged 1803-2032, the other 1648-2000 (load up to 11), off
+  1909-1954. Cause unknown. So the +2% depth figures depend on the rep count.
+- 4K off here (2196) matches this afternoon's 2178, so speeds after tonight's GPU resets look normal without a reboot.
+- Scripts and logs: `~/bench36/hcmix/llama-bench-{64k,rel,full}.py`, `f16-{64k,rel,full}.log`.
+
+**Head-to-head against halo-box, whole prompts from empty (2026-12-24 23:11-23:27).** Installed 57ac27658ebc libraries vs
+halo-box `290950038`, both Vulkan, same Qwen4 file and flags, one session, alternating order, load 0.6-3.2. Mean per arm:
+
+| prompt | umallama-slim | halo-box | lead |
+|---|---|---|---|
+| 4K (5 reps) | 2290 / 2318 / 2310 | 2278 / 2281 / 2256 | +1.5% |
+| 32K (2 reps) | 2239 / 2230 / 2220 | 2164 / 2172 / 2149 | +3.1% |
+| 64K (2 reps) | 2148 / 2167 | 2066 / 2060 | +4.6% |
+
+Every umallama arm mean beats every halo arm mean at all three lengths. This replaces the cross-session "level to 2% ahead" (4K) and
+"level" (32K); the 32K figure there was one ubatch at depth, this is the whole prompt. Script: `~/bench36/hcmix/llama-bench-vs-halo.py`.

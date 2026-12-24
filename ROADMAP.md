@@ -7,12 +7,12 @@ main and verified, not installed yet). Experiment history lives in
 
 **Status 2026-12-24, night.** Installed `57ac27658` (release `57ac27658ebc-slim-20261224-192856`): the f16 mixed HC
 stream and f16 MoE activations at Qwen4 prefill give **+4.7% at 4K** (four rounds, all agreeing) and roughly 2-4% at 32K,
-with perplexity unchanged. Against halo-box we are level to 2% ahead at 4K (halo itself moved 2% between sessions) and level
-at 32K. So the f16 chain is not the wash the op-level case suggested, and the 4K gap was at least largely in these
-intermediates. Why the op-level case missed it is not established. 64K is unmeasured for this change: the attempt overlapped
-another GPU job and hit OOM. See the corrected entry in RESEARCH_LOG.md.
+with perplexity unchanged. On a
+continuous 64K prompt it gives +5.5%. Same-session head-to-head on whole Qwen4 prompts: we lead halo-box by 1.5% at 4K, 3.1%
+at 32K and 4.6% at 64K, so there is no prefill gap left to close on Qwen4. So the f16 chain is not the wash the op-level case suggested, and the 4K gap was at least largely in these
+intermediates. Why the op-level case missed it is not established. See the 2026-12-24 entries in RESEARCH_LOG.md.
 
-**Status 2026-12-24.** Three items from this roadmap landed and were measured:
+**Status 2026-12-24, earlier (halo-box figures superseded above).** Three items from this roadmap landed and were measured:
 QSA maskless selected-key attention (+2.4% 4K, +9.9% 32K, +11.1% 64K), the
 upstream `d3b8b1d7a` sync (Qwen4 served decode +7% on the 8 test texts, ~2% of
 it faster passes), and the lightning indexer GEMM (op ~3x; model +0.4% 4K,
@@ -169,15 +169,15 @@ Three targets picked from the decomposition all measured null when built: conv f
 the correct one gained 2-11% (2026-12-24).
 
 Size a candidate with a wall-clock A/B of the change itself, and treat any expected gain under ~5% of a
-pass as unproven until that A/B exists. Known real gap after the indexer GEMM (2026-12-24): halo-box is about
-3.4% faster at 4K and 1.5% at 32K, and we are 5% ahead at 64K.
+pass as unproven until that A/B exists. No Qwen4 prefill gap to halo-box
+remains (2026-12-24 head-to-head: +1.5% / +3.1% / +4.6% at 4K / 32K / 64K).
 
 ## Order of work
 
 1. ~~MoE gate/up pair: switch Qwen4 to the f16 activation chain~~ **landed 2026-12-24** (`57ac27658`): the earlier op-level
    "wash" (q4_K +5%, q5_K -3.5% on a synthetic shape) did not hold at model level: mixed f16 HC stream + f16 MoE
    activations = +4.7% Qwen4 pp4096, perplexity unchanged. Guards: Vulkan readers only, not bf16,
-   no LoRA, f32 for CPU-placed experts; Qwen3.6 MoE opt-in (`LLAMA_MOE_F16=1`, neutral). Still unmeasured: 64K.
+   no LoRA, f32 for CPU-placed experts; Qwen3.6 MoE opt-in (`LLAMA_MOE_F16=1`, neutral). 64K whole prompt: +5.5%.
 2. S4 measurement (long-context composition at 32k-131k): done in the 2026-12-24 profiles; the QSA scoring excess was the
    lightning indexer (41 ms at 32K), now a GEMM. Remaining gap at 32K is 1.5%.
 3. ~~halo 2 (conv + norm fold, ~5%)~~ **done and neutral**: landed in `b8b9fed11`
