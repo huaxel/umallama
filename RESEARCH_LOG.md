@@ -1162,3 +1162,23 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
 - Tests: QWEN4_HC_SITE had no q6_K or f16 case, and its gates sat near 0 where the sigmoid hides a misplaced gate. Added 24 cases with
   gates spread over the sigmoid; swapping two gates in the shader now fails 18 of 34. Vulkan ops 28881/28881, arch 460/460.
 - Off switch: GGML_VK_HC_UP_MIX=0.
+
+### 2026-12-25: audit of type-gated Vulkan fusions on the served files; f16 GDN output norm for Qwen3.6 (+4.7%)
+
+- Method: both production files behind llama-server with MTP and the perf logger (`~/bench36/hcmix/fuse-audit.py`), prefill and decode ops
+  against the matchers' type gates.
+- Found: RMS_NORM_MUL_SIGMUL_CPY existed only for qwen4exp's sigmoid gate. qwen35/qwen35moe (SILU gate) ran a separate SILU and an f32
+  norm output, so the ssm_out q6_K GEMM (m=2048 k=4096) took 1.74 ms instead of 1.25. The kernel and graph code now cover both gates.
+- First version matched but never fused: graph_optimize took the SILU as an epilogue candidate of the wqkv_gate GEMM and moved it out of the
+  chain (Qwen4's gate comes from the shared wqkv_z GEMM). Chain nodes are now protected. The f16 input alone was worth +1.5%.
+- Qwen3.6 llama-bench pp4096, arms 0/1/1/0: 2844/2853 -> 2983/2978 t/s (+4.6%). Served with MTP, old/new/new/old on an idle box:
+  2494.5/2460.8 -> 2617.5/2575.5 (+4.8%), generation level (141). Replies, drafts and top-20 log-probs identical. An earlier six-arm run was
+  disturbed by another job (new 2527/2584, old 2505/2500); its halo-box arms read 2496/2452.
+- PPL (c 2048, 12 chunks) off/on: Qwen3.6 9.9095/9.9095, Qwen3.5-9B 11.0623/11.0780, Qwen4 6.1710/6.1687. CPU-placed ssm_out falls back to f32.
+- Tests: 18 GDN_NORM_F16 cases; the first draft passed without ever fusing (a view between the nodes), found by swapping the activation in the
+  shader. With the views expanded first the swap fails all SILU cases. Vulkan ops 28899/28899, arch 460/460.
+- llm_vk_takes_f16_b aborted on the meta device (null registry), now reachable from qwen35; fixed.
+- One op-suite run failed POOL_2D masked_view with NaN in both backends: that upstream test leaves its sentinel tensors uninitialised. 0/40 on rerun.
+- Checked, no change: bf16 PLE/indexer weights in Qwen4 (~2.7% of served prefill) stay as they are, see the 2026-12-20 entry in LOCAL.md
+  (LLAMA_BF16_TO_F16: 0.8% for 0.75% perplexity). Unexplained in Qwen4 prefill: CONT 1.4%, MUL 1.0%, CUSTOM 0.7%.
+- Off switch: LLAMA_GDN_NORM_F16=0.
