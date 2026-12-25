@@ -1182,3 +1182,4 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
 - Checked, no change: bf16 PLE/indexer weights in Qwen4 (~2.7% of served prefill) stay as they are, see the 2026-12-20 entry in LOCAL.md
   (LLAMA_BF16_TO_F16: 0.8% for 0.75% perplexity). Unexplained in Qwen4 prefill: CONT 1.4%, MUL 1.0%, CUSTOM 0.7%.
 - Off switch: LLAMA_GDN_NORM_F16=0.
+- ROCm rebuilt with this change: arch 176/176, GDN_NORM_F16 18/18, QWEN4_HC_SITE 26/26 (f16 output declined).
