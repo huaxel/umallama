@@ -287,7 +287,8 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
 
     ggml_tensor * state_dst = ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1], kv_head*row_size);
 
-    // store the inputs of the new tokens as pending; only used when keep, a longer ubatch stores its first n_pend tokens
+    // store the inputs of the new tokens as pending; only needed when keep (otherwise rs_pend == 0 and the
+    // pending rows are never read, and skipping the CPYs keeps k/v single-use so Vulkan can fold q/k norms and conv)
     const auto store_inputs = [&]() {
         const int64_t n_st = std::min(n_seq_tokens*n_steps, n_pend);
 
@@ -322,7 +323,9 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
             ggml_row_size(result->type, S_v*H_v*n_tokens*n_seqs));
     if (!gdn_store_ok) {
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
-        store_inputs();
+        if (keep) {
+            store_inputs();
+        }
     }
 
     return output;
