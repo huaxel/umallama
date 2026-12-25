@@ -4378,19 +4378,26 @@ struct test_qwen4_hc_site : public test_case {
     // the model's graph places an unrelated live node (the GDN conv-history gather) between the up
     // GEMM and the hc pre, so a matcher that assumes a contiguous window never sees the chain
     const bool      split_window;
+    // the f16 streams of the model's prefill graph: hc norm output (x_f16) and mixed stream (d_f16)
+    const bool      x_f16;
+    const bool      d_f16;
 
     test_qwen4_hc_site(ggml_type wtype    = GGML_TYPE_Q4_0,
                        int64_t   n_embd   = 96,
                        int64_t   n_lr     = 32,
                        int64_t   n_tokens = 1,
                        int64_t   n_hc     = 4,
-                       bool      split_window = false) :
+                       bool      split_window = false,
+                       bool      x_f16    = false,
+                       bool      d_f16    = false) :
         wtype(wtype),
         n_embd(n_embd),
         n_hc(n_hc),
         n_lr(n_lr),
         n_tokens(n_tokens),
-        split_window(split_window) {}
+        split_window(split_window),
+        x_f16(x_f16),
+        d_f16(d_f16) {}
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -4398,7 +4405,7 @@ struct test_qwen4_hc_site : public test_case {
     }
 
 
-    std::string vars() override { return VARS_TO_STR6(wtype, n_embd, n_hc, n_lr, n_tokens, split_window); }
+    std::string vars() override { return VARS_TO_STR8(wtype, n_embd, n_hc, n_lr, n_tokens, split_window, x_f16, d_f16); }
 
     bool run_whole_graph() override { return true; }
 
@@ -4424,6 +4431,7 @@ struct test_qwen4_hc_site : public test_case {
             lo = ggml_silu(ctx, lo);
 
             ggml_tensor * w_up  = ggml_new_tensor_2d(ctx, wtype, n_lr, hc_dim);
+            ggml_set_name(w_up, "w_up");
             ggml_tensor * gate  = ggml_mul_mat(ctx, w_up, lo);
 
             ggml_tensor * junk = nullptr;
@@ -4434,8 +4442,12 @@ struct test_qwen4_hc_site : public test_case {
                 ggml_set_name(junk, "hc_window_intruder");
             }
 
-            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, n_hc, n_tokens),
-                                                         ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f);
+            ggml_tensor * hc_x  = ggml_reshape_3d(ctx, x_f16 ? ggml_cast(ctx, xn, GGML_TYPE_F16) : xn, n_embd, n_hc, n_tokens);
+            ggml_tensor * mixed = ggml_dsv4_hc_pre_gated_ext(ctx, hc_x, ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f,
+                                                             d_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32);
+            if (d_f16) {
+                mixed = ggml_cast(ctx, mixed, GGML_TYPE_F32);
+            }
 
             ggml_tensor * w_blk   = ggml_new_tensor_2d(ctx, wtype, n_embd, n_embd);
             ggml_tensor * blk_out = ggml_mul_mat(ctx, w_blk, mixed);
@@ -4456,7 +4468,9 @@ struct test_qwen4_hc_site : public test_case {
             if (t->op != GGML_OP_NONE) {
                 continue;
             }
-            init_tensor_uniform(t, -0.1f, 0.1f);
+            // spread the gates over the sigmoid: near 0 it is 0.5 everywhere and hides a misplaced gate
+            const float range = strcmp(t->name, "w_up") == 0 ? 4.0f : 0.1f;
+            init_tensor_uniform(t, -range, range);
         }
     }
 };
@@ -5569,6 +5583,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     // the model's window: an unrelated live node between the GEMM and the hc pre
     test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 1, 4, true));
     test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q8_0, 2048, 256, 8, 4, true));
+    // prefill: q8_0 and q6_K up GEMMs with the f32 and f16 streams, full and partial column tiles
+    for (ggml_type wtype : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K }) {
+        for (int64_t n_tokens : { 33, 64, 131, 512 }) {
+            test_cases.emplace_back(new test_qwen4_hc_site(wtype, 2048, 256, n_tokens));
+            test_cases.emplace_back(new test_qwen4_hc_site(wtype, 2048, 256, n_tokens, 4, true, true, false));
+            test_cases.emplace_back(new test_qwen4_hc_site(wtype, 2048, 256, n_tokens, 4, true, true, true));
+        }
+    }
 
     for (ggml_type type_w : { GGML_TYPE_Q4_K, GGML_TYPE_Q5_K }) {
         for (ggml_type type_x : { GGML_TYPE_F32, GGML_TYPE_F16 }) {

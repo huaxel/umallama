@@ -1150,3 +1150,15 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
   arch 176/176; Qwen4 PPL (2 chunks, c=512, `/tmp/ppl_final.txt`) 9.3543, identical to baseline; fork env
   inventory regenerated against new merge base 5090ef288 (59 variables).
 - Installed release `c404786e6327-slim-20261225-135315`: staged checksums/source.tar.gz commit verified, 2B sandbox smoke passed; live Qwen3.6 19K needles 3/3 (pp 1652, tg 61.4, acc 36/42); Qwen4 19K 3/3 (pp 1560, tg 59.5, acc 36/45); Qwen4 69K 3/3 (pp 1768, tg 101.1, acc 36/45); zero journal errors. Rollback `c960f7419943-slim-20261225-125952`.
+
+### 2026-12-25: HC_UP_MIX extended to q6_K and the f16 mixed stream (+3.7-4.4% Qwen4 prefill)
+
+- The production Qwen4 file has q6_K hc up projections, and `57ac27658` made the mixed stream f16; HC_UP_MIX only matched q8_0 with
+  an f32 output, so it had not fired there: q6_K m=8192 k=256 (41 ms) + DSV4_HC_PRE (54 ms) per 2K ubatch. Fused: 55 ms.
+  Now q8_0 and q6_K, f32 or f16 output. `create_mm_pipelines` overwrote `key.type_d`, which hid the f16 variants at first.
+- `llama-bench`, arms 0/1/1/0, r 3: pp4096 2301 -> 2402 t/s (+4.4%), pp2048 @ d32768 2051 -> 2135 (+4.1%), tg32 level.
+- Served with MTP (`~/bench36/hcmix/llama-bench-q4-hcmix-ab.py`, new/old/old/new): prompts 2197.5/2170.2 vs 2107.9/2102.7 t/s (+3.7%),
+  generation level; replies, drafts (608/1200) and top-20 log-probs identical. PPL identical (11.7370), fusion confirmed engaged.
+- Tests: QWEN4_HC_SITE had no q6_K or f16 case, and its gates sat near 0 where the sigmoid hides a misplaced gate. Added 24 cases with
+  gates spread over the sigmoid; swapping two gates in the shader now fails 18 of 34. Vulkan ops 28881/28881, arch 460/460.
+- Off switch: GGML_VK_HC_UP_MIX=0.

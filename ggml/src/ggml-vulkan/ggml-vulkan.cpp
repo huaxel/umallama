@@ -3156,7 +3156,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         if (!key.mul_mat_id) {
             ++param_count;
         }
-        for (const ggml_type type_d : { GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+        const ggml_type base_type_d = key.type_d;
+        for (const ggml_type type_d : { base_type_d, GGML_TYPE_BF16 }) {
+            if (type_d == GGML_TYPE_BF16 && base_type_d == GGML_TYPE_BF16) {
+                continue;
+            }
             // The bf16-dst variants declare an extra weight-scale binding.
             const uint32_t param_count_d = param_count + (type_d == GGML_TYPE_BF16 ? 1u : 0u);
             const auto& shader = type_d == GGML_TYPE_BF16 ? shaders.bf16 : shaders.f32;
@@ -3734,6 +3738,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 cm1_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true, false}, tc_mmq_cm1_int, "matmul_q8_0_q8_1_hc", MATMUL_SHADER_F32(matmul_q8_0_q8_1_hc_cm1), sizeof(vk_mat_mat_push_constants), 3);
                 if (device->fp16) {
                     cm1_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true, true}, tc_mmq_cm1_int, "matmul_q8_0_q8_1_hc_f16x", MATMUL_SHADER_F32(matmul_q8_0_q8_1_hc_f16x_cm1), sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_mmq({GGML_TYPE_Q8_0, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F16, true, true}, tc_mmq_cm1_int, "matmul_q8_0_q8_1_hc_f16x_d16", MATMUL_SHADER_F32(matmul_q8_0_q8_1_hc_f16x_d16_cm1), sizeof(vk_mat_mat_push_constants), 3);
                 }
             }
             cm1_create_mmq({GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_iq4_nl_q8_1", MATMUL_SHADERS(matmul_iq4_nl_q8_1_cm1), sizeof(vk_mat_mat_push_constants), 3);
@@ -3743,6 +3748,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q4_k_q8_1",   MATMUL_SHADER_F32(matmul_q4_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_Q5_K, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int,   "matmul_q5_k_q8_1",   MATMUL_SHADER_F32(matmul_q5_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3); }
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1",   MATMUL_SHADERS(matmul_q6_k_q8_1_cm1),   sizeof(vk_mat_mat_push_constants), 3);
+            if (!rdna4) {
+                cm1_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true, false}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1_hc", MATMUL_SHADER_F32(matmul_q6_k_q8_1_hc_cm1), sizeof(vk_mat_mat_push_constants), 3);
+                if (device->fp16) {
+                    cm1_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true, true}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1_hc_f16x", MATMUL_SHADER_F32(matmul_q6_k_q8_1_hc_f16x_cm1), sizeof(vk_mat_mat_push_constants), 3);
+                    cm1_create_mmq({GGML_TYPE_Q6_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F16, true, true}, tc_mmq_cm1_int_k, "matmul_q6_k_q8_1_hc_f16x_d16", MATMUL_SHADER_F32(matmul_q6_k_q8_1_hc_f16x_d16_cm1), sizeof(vk_mat_mat_push_constants), 3);
+                }
+            }
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, false, false}, tc_mmq_cm1_int_k, "matmul_nvfp4_q8_1",  MATMUL_SHADER_F32(matmul_nvfp4_q8_1_cm1),  sizeof(vk_mat_mat_push_constants), 3); }
         }
         if (device->coopmat_acc_f16_support) {
@@ -8974,6 +8986,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool dq8_b_is_f16 = src1->type == GGML_TYPE_F16;
     const bool hc_x_f16 = hc_mix != nullptr && hc_mix->src[0]->type == GGML_TYPE_F16;
     const bool hc_dq8 = dq8_common && hc_mix != nullptr && src0->type == GGML_TYPE_Q8_0 &&
+                        hc_mix->type == GGML_TYPE_F32 &&
                         dq8_src0_off % 4 == 0 && ctx->device->pipeline_matmul_dq8_hcmix[hc_x_f16 ? 1 : 0] != nullptr;
     // With f32 B the conversion costs a full pass over B, so it pays only when the GEMM has enough
     // 128x256 tiles to fill the device. Measured at n=2048, k=2048 (blocks = m/128 * n/256):
@@ -9110,7 +9123,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             // exists for the int8 B path only: with an f16 B the lookup fails, and falling back would skip the
             // hc pre while never writing the mixed stream.
             const std::vector<vk_matmul_pipeline_pair> * hc_map =
-                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, GGML_TYPE_F32, true, hc_x_f16);
+                ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst), false, false, hc_mix->type, true, hc_x_f16);
             GGML_ASSERT(quantize_y && hc_map != nullptr && !hc_map->empty());  // NOLINT
             if (hc_map != nullptr) {
                 pipeline = select_pipeline(*hc_map);
@@ -9380,7 +9393,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ne01, ne11, ne10,
             quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
             split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-            b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8, &hc_args
+            b_col_bytes, (uint64_t)hc_mix->nb[1], hc_mix->type, scale_info, fp8, &hc_args
         );  // NOLINT
     } else {
     ggml_vk_matmul(
@@ -10637,7 +10650,9 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         return 0;
     }
     const ggml_tensor * mm = cgraph->nodes[node_idx];
-    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->type != GGML_TYPE_Q8_0 || mm->src[0]->ne[0] % 32 != 0 ||
+    if (mm->op != GGML_OP_MUL_MAT ||
+        (mm->src[0]->type != GGML_TYPE_Q8_0 && mm->src[0]->type != GGML_TYPE_Q6_K) ||
+        mm->src[0]->ne[0] % ggml_blck_size(mm->src[0]->type) != 0 ||
         mm->ne[2] != 1 || mm->ne[3] != 1 || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
@@ -10679,8 +10694,8 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         if (mm->ne[0] != 4 * n_embd || mm->ne[1] != nt) {
             continue;
         }
-        if (pre->type != GGML_TYPE_F32 || pre->ne[0] != n_embd || pre->ne[1] != nt ||
-            pre->nb[0] != sizeof(float) || !ggml_is_contiguous(pre)) {
+        if ((pre->type != GGML_TYPE_F32 && pre->type != GGML_TYPE_F16) || pre->ne[0] != n_embd || pre->ne[1] != nt ||
+            pre->nb[0] != ggml_type_size(pre->type) || !ggml_is_contiguous(pre)) {
             continue;
         }
         // the epilogue reads x and writes the mixed stream as vec4, which needs four-element alignment
@@ -10695,7 +10710,7 @@ static int ggml_vk_can_fuse_hc_up_mix(ggml_backend_vk_context * ctx, const struc
         const bool hc_x_f16 = x->type == GGML_TYPE_F16;
         if (!ggml_vk_matmul_quantizes_y(ctx, mm->src[0], mm->src[1], mm) ||
             ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mm->src[0]->type, GGML_TYPE_Q8_1,
-                                                 ggml_prec_get_acc(mm), false, false, GGML_TYPE_F32, true, hc_x_f16) == nullptr) {
+                                                 ggml_prec_get_acc(mm), false, false, pre->type, true, hc_x_f16) == nullptr) {
             continue;
         }
         return k;
