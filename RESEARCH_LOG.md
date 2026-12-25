@@ -1149,4 +1149,4 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
 - Verification on merged tree: Vulkan ops 28,857/28,857; Vulkan arch 177/177; CPU arch 167/167; ROCm build and
   arch 176/176; Qwen4 PPL (2 chunks, c=512, `/tmp/ppl_final.txt`) 9.3543, identical to baseline; fork env
   inventory regenerated against new merge base 5090ef288 (59 variables).
-- Not installed yet; GitHub main only.
+- Installed release `c404786e6327-slim-20261225-135315`: staged checksums/source.tar.gz commit verified, 2B sandbox smoke passed; live Qwen3.6 19K needles 3/3 (pp 1652, tg 61.4, acc 36/42); Qwen4 19K 3/3 (pp 1560, tg 59.5, acc 36/45); Qwen4 69K 3/3 (pp 1768, tg 101.1, acc 36/45); zero journal errors. Rollback `c960f7419943-slim-20261225-125952`.

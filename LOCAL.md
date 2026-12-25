@@ -3912,3 +3912,6 @@ spec 113.8-117.7 ms, i.e. ~+10.5 ms per request for the draft context's catch-up
 decoded token at ~100 t/s, against +45% decode from MTP, so the draft head stays on. The first request per
 server process is slower with spec (414-636 ms vs 177-182 ms) because the draft graphs are built then; this is
 paid once per load. Harness: `~/bench36/mtp_prompt_cost.py`, waiter `~/bench36/mtp-prompt-wait.sh`.
+
+
+2026-12-25 13:56: installed release c404786e6327-slim-20261225-135315 (upstream llama.cpp 5090ef288 merged; Vulkan/Xe2/softmax changes, RADV serving path unchanged; Qwen4 PPL 9.3543 identical; tests 28857 ops, 177 VK arch, 167 CPU arch, 176 ROCm arch). Rollback c960f7419943-slim-20261225-125952.
