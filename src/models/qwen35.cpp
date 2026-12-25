@@ -304,6 +304,9 @@ ggml_tensor * llama_model_qwen35::graph::build_norm_gated(
         ggml_tensor * weights,
         ggml_tensor * gate,
         int           layer) {
+    if (ggml_tensor * out = build_norm_gated_f16(input, weights, gate, GGML_UNARY_OP_SILU, layer >= 0 ? model.layers[layer].ssm_out : nullptr, layer)) {
+        return out;
+    }
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated_silu = ggml_silu(ctx0, gate);
 
@@ -516,7 +519,10 @@ ggml_tensor * llama_model_qwen35::graph::build_layer_attn_linear(
     ggml_tensor * attn_out_norm = build_norm_gated(output, model.layers[il].ssm_norm, z_2d, il);
 
     // Final reshape: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * head_dim , n_tokens * n_seqs ]
-    ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
+    // (a padded f16 norm output is viewed, not reshaped: ssm_out reads its rows through the stride)
+    ggml_tensor * final_output = ggml_is_contiguous(attn_out_norm)
+            ? ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs)
+            : ggml_view_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs, attn_out_norm->nb[2], 0);
     cb(final_output, "final_output", il);
 
     // Output projection

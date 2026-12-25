@@ -868,48 +868,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_norm_gated(
         ggml_tensor * gate,
         int           layer) {
     // the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
-    // prefill f16 output norm (LLAMA_GDN_NORM_F16: -1 = auto on Vulkan, 0 = off, 1 = on):
-    // emits RMS_NORM -> MUL(gamma) -> SIGMOID(z) -> MUL -> CPY(f16) back to back so Vulkan runs
-    // RMS_NORM_MUL_SIGMUL_CPY in one pass, writing ssm_out's f16 B directly (with optional row pad).
-    static const int gdn_norm_f16_env = [] {
-        const char * e = getenv("LLAMA_GDN_NORM_F16");
-        return e == nullptr ? -1 : (atoi(e) != 0 ? 1 : 0);
-    }();
-    const bool gdn_f16_device_ok = [&] {
-        if (layer < 0) {
-            return false;
-        }
-        ggml_backend_dev_t dev = model.dev_layer(layer);
-        ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
-        const char * rname = reg ? ggml_backend_reg_name(reg) : nullptr;
-        return rname != nullptr && strcmp(rname, "Vulkan") == 0;
-    }();
-    const bool gdn_norm_f16 = gdn_norm_f16_env < 0 ? gdn_f16_device_ok : gdn_norm_f16_env != 0;
-    const ggml_tensor * w_out = layer >= 0 ? model.layers[layer].ssm_out : nullptr;
-    if (gdn_norm_f16 && n_tokens >= 32 && loras->empty() && w_out != nullptr && w_out->type != GGML_TYPE_BF16) {
-        ggml_build_forward_expand(gf, gate); // gate's own view nodes go ahead of the chain
-        ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
-        ggml_tensor * out = ggml_mul(ctx0, normalized, ggml_sigmoid(ctx0, gate));
-        // LLAMA_GDN_NORM_PAD=N (f16 elements, multiple of 8, default 128, 0 = off): breaks power-of-two
-        // row strides that alias DRAM channels in ssm_out GEMM
-        static const int64_t pad = [] {
-            const char * e = getenv("LLAMA_GDN_NORM_PAD");
-            return e ? (int64_t) (std::clamp(atoi(e), 0, 4096) & ~7) : (int64_t) 128;
-        }();
-        const int64_t row = out->ne[0] * out->ne[1];
-        if (pad > 0 && (row * 2) % 256 == 0 && std::gcd<int64_t>(row * 2 / 256, 16) >= 8 && out->ne[3] == 1) {
-            ggml_tensor * buf = gdn_norm_pad_buf;
-            if (buf == nullptr || buf->ne[0] != row + pad || buf->ne[1] != out->ne[2]) {
-                buf = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, row + pad, out->ne[2]);
-                ggml_set_name(buf, "gdn_norm_pad");
-                gdn_norm_pad_buf = buf;
-            }
-            ggml_tensor * dst = ggml_view_4d(ctx0, buf, out->ne[0], out->ne[1], out->ne[2], 1,
-                    out->ne[0] * ggml_element_size(buf), buf->nb[1], buf->nb[1] * out->ne[2], 0);
-            ggml_build_forward_expand(gf, dst);
-            return ggml_cpy(ctx0, out, dst);
-        }
-        return ggml_cast(ctx0, out, GGML_TYPE_F16);
+    if (ggml_tensor * out = build_norm_gated_f16(input, weights, gate, GGML_UNARY_OP_SIGMOID, layer >= 0 ? model.layers[layer].ssm_out : nullptr, layer)) {
+        return out;
     }
     ggml_tensor * normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
     ggml_tensor * gated = ggml_sigmoid(ctx0, gate);

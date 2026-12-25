@@ -4737,6 +4737,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_mul_small_f32, "rms_norm_mul_mul_small_f32", rms_norm_small_f32_len, rms_norm_small_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1}, 1, true, false, sg);
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_scale_small_f32, "rms_norm_scale_small_f32", rms_norm_small_f32_len, rms_norm_small_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0, 0, 1}, 1, true, false, sg);
         ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_sigmul_small_f32_f16, "rms_norm_mul_sigmul_small_f32_f16", rms_norm_small_f32_f16_len, rms_norm_small_f32_f16_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1, 0, 1}, 1, true, false, sg);
+        ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_silumul_small_f32_f16, "rms_norm_mul_silumul_small_f32_f16", rms_norm_small_f32_f16_len, rms_norm_small_f32_f16_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1, 1, 0, 2}, 1, true, false, sg);
     }
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_partials_f32, "rms_norm_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 0}, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_mul_partials_f32, "rms_norm_mul_partials_f32", rms_norm_partials_f32_len, rms_norm_partials_f32_data, "main", 4, sizeof(vk_op_binary_push_constants), {1, 1, 1}, {0, 1}, 1, true);
@@ -16739,12 +16740,13 @@ static void ggml_vk_rms_norm_small(ggml_backend_vk_context * ctx, vk_context& su
         pipeline = ctx->device->pipeline_rms_norm_scale_small_f32;
         break;
     case RMS_NORM_MUL_SIGMUL_CPY: {
-        // RMS_NORM, MUL(gamma), SIGMOID(z), MUL, CPY(f16): z is the SIGMOID's source, the destination the CPY's
+        // RMS_NORM, MUL(gamma), SIGMOID|SILU(z), MUL, CPY(f16): z is the gate activation's source, the destination the CPY's
         const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
         src1 = mul->src[0] == rms ? mul->src[1] : mul->src[0];
         src2 = cgraph->nodes[node_idx + 2]->src[0];
         dst  = cgraph->nodes[node_idx + 4];
-        pipeline = ctx->device->pipeline_rms_norm_mul_sigmul_small_f32_f16;
+        pipeline = ggml_get_unary_op(cgraph->nodes[node_idx + 2]) == GGML_UNARY_OP_SILU ?
+            ctx->device->pipeline_rms_norm_mul_silumul_small_f32_f16 : ctx->device->pipeline_rms_norm_mul_sigmul_small_f32_f16;
     } break;
     default:
         GGML_ASSERT(ctx->fused_rms_norm_mode == RMS_NORM_COUNT);
@@ -19931,7 +19933,7 @@ static bool ggml_vk_can_fuse_hc_post_sigmoid_gate_norm(const ggml_backend_vk_con
     return true;
 }
 
-// the qwen4exp GDN output norm in the order LLAMA_GDN_NORM_F16 emits it: RMS_NORM, MUL(gamma), SIGMOID(z), MUL, CPY(f16)
+// the GDN output norm in the order LLAMA_GDN_NORM_F16 emits it: RMS_NORM, MUL(gamma), SIGMOID|SILU(z), MUL, CPY(f16)
 static constexpr std::initializer_list<ggml_op> gdn_norm_f16_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_CPY };
 static bool ggml_vk_gdn_norm_f16_wiring(const ggml_cgraph * g, int i) {
     if (i + 5 > g->n_nodes) {
@@ -19939,7 +19941,8 @@ static bool ggml_vk_gdn_norm_f16_wiring(const ggml_cgraph * g, int i) {
     }
     ggml_tensor * const * n = g->nodes + i;
     return n[0]->op == GGML_OP_RMS_NORM && n[1]->op == GGML_OP_MUL && (n[1]->src[0] == n[0] || n[1]->src[1] == n[0]) &&
-           n[2]->op == GGML_OP_UNARY && ggml_get_unary_op(n[2]) == GGML_UNARY_OP_SIGMOID &&
+           n[2]->op == GGML_OP_UNARY &&
+           (ggml_get_unary_op(n[2]) == GGML_UNARY_OP_SIGMOID || ggml_get_unary_op(n[2]) == GGML_UNARY_OP_SILU) &&
            n[3]->op == GGML_OP_MUL && ((n[3]->src[0] == n[1] && n[3]->src[1] == n[2]) || (n[3]->src[0] == n[2] && n[3]->src[1] == n[1])) &&
            n[4]->op == GGML_OP_CPY && n[4]->src[0] == n[3] && n[4]->type == GGML_TYPE_F16;
 }
@@ -22413,6 +22416,15 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
         return true;
     };
+    // nodes of the RMS_NORM_MUL_SIGMUL_CPY chains: the gate activation can also look like an epilogue of the GEMM that computes
+    // the gate (qwen35moe wqkv_gate), which would schedule it away from its chain
+    std::unordered_set<const ggml_tensor *> gdn_norm_nodes;
+    for (int j = 0; j < graph->n_nodes; ++j) {
+        if (ggml_vk_gdn_norm_f16_wiring(graph, j)) {
+            gdn_norm_nodes.insert(graph->nodes + j, graph->nodes + j + gdn_norm_f16_pattern.size());
+        }
+    }
+
     while (first_unused < graph->n_nodes) {
         std::vector<int> current_set;
 
@@ -22624,6 +22636,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             for (int k : r.nodes) {
                 if (fa_gate_nodes.count(graph->nodes[k])) {
                     return false;
+                }
+                if (gdn_norm_nodes.count(graph->nodes[k])) {
+                    return true; // place the anchor alone
                 }
             }
             for (int k : r.nodes) {

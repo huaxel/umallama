@@ -82,6 +82,19 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        s,
             int                  il);
 
+    // prefill GDN output norm rms_norm(input)*weights*act(gate) stored f16 for the ssm_out GEMM (w_out), act: SIGMOID or SILU
+    // returns nullptr when the f32 chain should be built instead; the result can be row-padded, view it through nb[2]
+    ggml_tensor * build_norm_gated_f16(
+            ggml_tensor *       input,
+            ggml_tensor *       weights,
+            ggml_tensor *       gate,
+            ggml_unary_op       act,
+            const ggml_tensor * w_out,
+            int                 il);
+
+    // one row-padded f16 GDN norm destination per graph (see build_norm_gated_f16)
+    ggml_tensor * gdn_norm_pad_buf = nullptr;
+
     // rs_replay variants: replay the kept pending tokens, then keep or commit the new ones [TAG_RECURRENT_REPLAY]
     // x: [channels, n_seq_tokens, n_seqs] new conv inputs; returns [n_conv + n_seq_tokens, channels, n_seqs]
     // a row of conv_states_all can hold several histories [channels, n_conv + n_pend] one after the other (KDA: q, k, v):
@@ -3367,9 +3380,6 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         // one row-padded f16 xn destination per graph (see build_hc_mix)
         ggml_tensor * hc_xn_pad_buf = nullptr;
-
-        // one row-padded f16 GDN norm destination per graph (see build_norm_gated)
-        ggml_tensor * gdn_norm_pad_buf = nullptr;
 
         // one conv history per cache tensor: delta-net and PLE each have their own
         ggml_tensor * build_conv_state_at(

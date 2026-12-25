@@ -2483,7 +2483,9 @@ bool llm_vk_takes_f16_b(const ggml_tensor * w) {
         return false;
     }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
-    return dev != nullptr && strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev)), "Vulkan") == 0;
+    // the meta device (tensor split over several devices) has no backend registry
+    ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    return reg != nullptr && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0;
 }
 
 ggml_tensor * llm_graph_context::build_moe_ffn(

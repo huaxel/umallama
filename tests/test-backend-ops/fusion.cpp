@@ -4474,6 +4474,66 @@ struct test_qwen4_hc_site : public test_case {
         }
     }
 };
+// GDN output norm as the graphs emit it at prefill: rms_norm(x)*gamma*act(z) copied into f16 rows, optionally padded, z a strided
+// view (packed next to the q/k/v projections), read by the ssm_out GEMM
+struct test_gdn_norm_f16 : public test_case {
+    const ggml_unary_op act;
+    const int64_t       n_head;
+    const int64_t       n_tokens;
+    const int64_t       pad;
+    const bool          z_strided;
+    const bool          z_gemm;
+
+    test_gdn_norm_f16(ggml_unary_op act, int64_t n_head, int64_t n_tokens, int64_t pad, bool z_strided, bool z_gemm) :
+        act(act), n_head(n_head), n_tokens(n_tokens), pad(pad), z_strided(z_strided), z_gemm(z_gemm) {}
+
+    std::string op_desc(ggml_tensor * t) override { GGML_UNUSED(t); return "GDN_NORM_F16"; }
+    std::string vars() override {
+        return std::string("act=") + ggml_unary_op_name(act) + "," + VARS_TO_STR5(n_head, n_tokens, pad, z_strided, z_gemm);
+    }
+    bool run_whole_graph() override { return true; }
+    // the gate GEMM quantizes its activations to int8, that alone is ~2e-5 (same with the fusion off)
+    double max_nmse_err() override { return z_gemm ? 5e-4 : 5e-6; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t S = 128, row = S*n_head;
+        ggml_tensor * x     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S, n_head, n_tokens);
+        ggml_tensor * gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S);
+        ggml_tensor * proj  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, z_strided ? 3*row : row, n_tokens);
+        ggml_set_name(proj, "z_proj");
+        if (z_gemm) {
+            // the gate has its own GEMM (qwen35moe wqkv_gate): the activation is then also a candidate epilogue of that GEMM
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, 256, proj->ne[0]);
+            ggml_set_name(w, "w_gate");
+            proj = ggml_mul_mat(ctx, w, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, n_tokens));
+        }
+        ggml_tensor * z = ggml_view_3d(ctx, proj, S, n_head, n_tokens, S*sizeof(float), proj->nb[1], z_strided ? 2*row*sizeof(float) : 0);
+
+        ggml_tensor * buf = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, row + pad, n_tokens);
+        ggml_tensor * dst = ggml_view_3d(ctx, buf, S, n_head, n_tokens, S*sizeof(ggml_fp16_t), buf->nb[1], 0);
+        if (gf) {
+            // the views go ahead of the chain, as in build_norm_gated_f16
+            ggml_build_forward_expand(gf, z);
+            ggml_build_forward_expand(gf, dst);
+        }
+        ggml_tensor * out = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), gamma), ggml_unary(ctx, z, act));
+        out = ggml_cpy(ctx, out, dst);
+        out = ggml_cont(ctx, ggml_view_2d(ctx, out, row, n_tokens, out->nb[2], 0));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                // z wide enough that the activations are not linear
+                const float range = strcmp(t->name, "z_proj") == 0 ? 6.0f : 1.0f;
+                init_tensor_uniform(t, -range, range);
+            }
+        }
+    }
+};
+
 struct test_moe_glu_pair : public test_case {
     const ggml_type type_w;
     const ggml_type type_x;
@@ -5570,6 +5630,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 128, 64,   4, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 32,   8, 1));
     test_cases.emplace_back(new test_gated_delta_net_cache_fusion(GGML_TYPE_F32, 4, 64,   1, 1, false, 4));
+    for (ggml_unary_op act : { GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SILU }) {
+        for (int64_t n_tokens : { 1, 33, 512 }) {
+            test_cases.emplace_back(new test_gdn_norm_f16(act, 32, n_tokens, 0, false, false));
+            test_cases.emplace_back(new test_gdn_norm_f16(act, 32, n_tokens, 128, true, false));
+            test_cases.emplace_back(new test_gdn_norm_f16(act, 32, n_tokens, 128, false, true));
+        }
+    }
+
     // Q8_0 is the type the Vulkan HC_UP_MIX epilogue exists for: the q8_0 gate GEMM folds the gated
     // mix into its epilogue instead of materialising the [hc*n_embd, n] gate.
     test_cases.emplace_back(new test_qwen4_hc_site(GGML_TYPE_Q4_0, 96, 32, 1));
