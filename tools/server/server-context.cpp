@@ -1002,6 +1002,12 @@ struct server_slot {
         if (exact || n_tokens == prompt.n_tokens()) {
             // the receiving slot restores the checkpoint before trimming the KV
             mem.seq_cp(id, other.id, -1, -1);
+
+            // without a checkpoint to restore, the draft goes on from the live state
+            std::vector<uint8_t> data_spec;
+            if (common_speculative_get_state(spec, id, data_spec)) {
+                common_speculative_set_state(spec, other.id, data_spec);
+            }
         } else {
             other.prompt.tokens.keep_first(n_tokens);
             mem.seq_cp(id, other.id, 0, other.prompt.tokens.pos_next());
@@ -1670,9 +1676,8 @@ private:
             };
             share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
 
-            // TODO: test the memory with a bounded rollback (RS), then enable it
             const auto is_supported = [](common_context_seq_rm_type type) {
-                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                return type != COMMON_CONTEXT_SEQ_RM_TYPE_NO;
             };
 
             const char * reason = nullptr;

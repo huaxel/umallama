@@ -151,6 +151,65 @@ def test_share_checkpoint():
     assert res["tokens"] == ref["tokens"]
 
 
+# the MTP drafts give the recurrent state a bounded rollback
+def create_server_mtp():
+    global server
+    log_path = server.log_path
+    server = ServerPreset.small_test()
+    server.log_path = log_path
+    server.debug = True
+    server.kv_unified = True
+    server.no_mmproj = True
+    server.n_ubatch = 128
+    server.temperature = 0.0
+    server.spec_type = "draft-mtp"
+    server.spec_draft_n_max = 3
+
+
+def test_share_mtp_live():
+    global server
+    create_server_mtp()
+    server.start()
+    log = LogReader(server.log_path)
+
+    # the second prompt takes the state of the first one at the end of the shared part
+    prompts = [make_prompt(3, n_same=400), make_prompt(5, n_same=400)]
+    res = completions(prompts, n_predict=48, ignore_eos=True, return_tokens=True)
+
+    content = log.wait_for_tag(TAG_COPY)
+    assert "prompt sharing between slots is enabled" in content
+    assert res[1]["timings"]["cache_n"] == 400
+    for i in range(2):
+        assert res[i]["timings"]["draft_n"] > 0
+        ref = completion(prompts[i], n_predict=48, ignore_eos=True, return_tokens=True, cache_prompt=False)
+        assert res[i]["tokens"] == ref["tokens"]
+
+
+def test_share_mtp_generating():
+    global server
+    create_server_mtp()
+    server.start()
+
+    # the first slot drafts and rolls back while the second one takes its checkpoint
+    prompt = make_prompt(3, n_same=400)
+    branch = make_prompt(5, n_same=400)
+    params = {"n_predict": 128, "ignore_eos": True, "return_tokens": True}
+    stream = server.make_stream_request("POST", "/completion", data={
+        "prompt": prompt, "id_slot": 0, "stream": True, "cache_prompt": True, **params,
+    })
+    content = next(stream)["content"]
+    res = completion(branch, id_slot=1, **params)
+    for data in stream:
+        content += data["content"]
+
+    LogReader(server.log_path).wait_for_tag(TAG_COPY)
+    assert res["timings"]["cache_n"] > 0
+    assert res["timings"]["draft_n"] > res["timings"]["draft_n_accepted"]
+    assert res["tokens"] == completion(branch, id_slot=1, cache_prompt=False, **params)["tokens"]
+    # a stream leaves out the ids of incomplete characters, so compare the text
+    assert content == completion(prompt, id_slot=0, cache_prompt=False, **params)["content"]
+
+
 def test_no_share():
     global server
     server.start()
