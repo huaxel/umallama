@@ -8925,8 +8925,18 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     const ggml_type quantize_type = to_fp8 ? GGML_TYPE_F8_E4M3 : can_quantize_y ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
+    // If prealloc_y already holds src1 converted to f16 (e.g. from wqkv / wqkv_gate right before ssm_beta / ssm_alpha),
+    // reuse it directly with matmul_f32_f16 at zero conversion cost and half the B bandwidth.
+    static const bool reuse_f16_b_enabled = [] {
+        const char * e = getenv("GGML_VK_REUSE_F16_B");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    const bool reuse_f16_b = reuse_f16_b_enabled && is_coopmat && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
+                             ctx->prealloc_y_last_tensor_used == src1 && !ctx->prealloc_y_last_k_padded &&
+                             ctx->prealloc_y_last_pipeline_used != nullptr &&
+                             ctx->prealloc_y_last_pipeline_used == ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, f16_type).get();
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16_b = is_coopmat && (ggml_is_quantized(src0->type) || router_dq8) && src1->type == GGML_TYPE_F32;
+    const bool prefer_f16_b = is_coopmat && (ggml_is_quantized(src0->type) || router_dq8 || reuse_f16_b) && src1->type == GGML_TYPE_F32;
 
     const ggml_type y_kernel_type = router_dq8 ? GGML_TYPE_F16 : ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type, dst->type,
                                         ggml_prec_get_acc(dst), false, quantize_type, prefer_f16_b);
