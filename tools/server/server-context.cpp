@@ -4913,10 +4913,12 @@ private:
                         //  - 4
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            // bounded-rollback memories can fork a busy slot, so keep checkpoints across the last ubatch
+                            const int n_marks = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ? 4 : 1;
 
                             bool should_break = false;
-                            for (int offset : checkpoint_offsets) {
+                            for (int k = 0; k <= n_marks; k++) {
+                                const int offset = 4 + n_ubatch * k / n_marks;
                                 const int n_last = std::min(n_batch, offset);
                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
                                     should_break = true;
