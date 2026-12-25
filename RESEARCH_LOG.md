@@ -1111,3 +1111,27 @@ shortlist on umallama only, production router stopped):
 - halo-box: pp 1895.4 / 1925.5 t/s, tg 75.53 / 75.48 t/s, accepted 625/1159.
 umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cancelled when another session's
 28-core model-ref job held the box; its single completed um arm was contaminated (pp 2097.5, tg 99.28).
+
+## Served Qwen3.6 prompts lost the conv fusion whenever drafting was on (2026-12-25)
+
+- Same-session served A/B on Qwen3.6-vE (10.7K-token prompt, production preset): installed 57ac27658ebc read 2159/2142 t/s,
+  halo-box 290950038 2441/2455 t/s (+14%). Generation: ours 143.3/140.4, halo 103.9/103.1 t/s (+37%).
+  Without drafting the gap was 3% (4162 vs 4026 ms), so drafting itself cost us ~735 ms per prompt, halo ~260 ms.
+- Cause: not the draft model (3.5 ms per 2K batch, store-only). Drafting sets n_rs_seq > 0, which puts the TARGET on the
+  rs_replay graph, and `build_conv_state` materialised the conv window there (CONT of a transpose), so neither the direct conv
+  nor the GDN conv fold matched: per 2K batch CONT +76 ms, SSM_CONV +42, CONCAT +20, against GDN -13. llama-bench never builds
+  that graph, so no unserved benchmark shows it. Qwen4 has its own builder, which already passed the transposed view.
+- Fix: `build_conv_state` passes `cparams.conv_strided` to the replay builder. LLAMA_CONV_STRIDED=0 restores the copy.
+  Applies to qwen35, qwen35moe, qwen3next, clover-moe, zonos3, nemochonk.
+- Result, same binary, 3 rounds each: Qwen3.6 2438/2412/2398 vs 2189/2172/2172 t/s (+11%), generation 143.4 vs 145.4 (text
+  differs slightly: 676/1006 vs 679/999 drafts). Qwen3.5-9B 1393 vs 1321 (+5.5%, one server run per arm).
+  Remaining halo lead on Qwen3.6 served prompts: ~3%.
+- Accuracy: next-token log-probs after 30 served prompts against all fusions off: new 0.1225, old 0.1231 mean |d| on Qwen3.6
+  (9B: 0.0386 vs 0.0410); top-1 29/30 and 30/30 (9B 29/30 both). Same distance, so it is rounding. Arch suite 458/458.
+- Qwen4, cache-only MTP catch-up re-verified on the final code with a 43,016-token prompt: identical output and replies on/off;
+  2050/2032/2045 vs 1987/1975 t/s off (+3.3%; a third off arm ran at load 22 and is excluded), installed release 1976/1966/1962.
+  Generation 98.8 vs 102.0 t/s for the release: ms per draft round is equal (24.33 vs 24.20 median), the bit-exact epilogues
+  change the text and 598 instead of 609 drafts are accepted on these 8 prompts.
+- Handing the target rows to the draft through host memory (halo's choice on Vulkan) was neutral on Qwen3.6 and 2-3% slower on
+  Qwen4 prompts: not taken.
+- Lesson: profile the served configuration. `llama-bench` and the model-level A/Bs so far ran without n_rs_seq.

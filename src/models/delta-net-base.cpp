@@ -60,7 +60,10 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     const int64_t n_seqs = ubatch.n_seqs;
 
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il);
+        // every caller feeds this straight to ggml_ssm_conv, so the window can be read in place where the device allows it:
+        // no transpose pass per layer, and the backend can fuse concat + conv + silu
+        return build_conv_state_replay(inp, conv_states_all, qkv_mixed, conv_kernel_size - 1, conv_channels, il,
+                /*hist_rows*/ nullptr, /*blk*/ 0, cparams.conv_strided);
     }
 
     ggml_tensor * conv_states = build_rs(inp, conv_states_all, hparams.n_embd_r(), n_seqs);
