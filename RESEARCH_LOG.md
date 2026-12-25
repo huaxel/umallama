@@ -1077,3 +1077,37 @@ Genuinely new candidates:
 
 Not yet tested against our engine. The served-decode A/B (`serve-ab`) was stopped while the 16 GB `aan-ci` QEMU VM held
 memory below its gate; the router was left active.
+
+## Cache-only MTP catch-up, bit-exact epilogues, and served Qwen4 vs halo-box (2026-12-25)
+
+Branch review (see previous section): the itsdestin commits that are genuinely new are the row-per-lane MUL_MAT_ID
+kernel, the prompt-size MoE weighted sum, the Qwen4 MTP cache-only catch-up, the bit-exact generated epilogues and
+the ggml-alloc unread-leaf fix. The MoE weighted sum is redundant on our production models: Qwen4's down experts
+are q5_K/q6_K (33/8) and Qwen3.6-vE's are q5_K/q6_K (38/3), all handled by our existing `mmid_down_stream` fused
+down+MUL (plus `MULTI_ADD` for the chain). The row-per-lane kernel is also not a drop-in because our gate/up
+projections use the fused f16 `MUL_MAT_ID_PAIR_SWIGLU`; it remains a candidate only after an op-level comparison.
+
+Landed:
+- `54375e23a` qwen4exp cache-only MTP catch-up + ggml-alloc leaf realloc check.
+  - `graph_mtp`: when `n_outputs == 0`, `crop_before_nextn`, no `cb_eval`, QSA layer, stop after cache writes;
+    `build_qsa_sel(store_only)` skips selection/topk, `build_attn_qsa(store_only)` expands only v/k and cpy_k/v.
+    `LLAMA_MTP_CACHE_ONLY=0` restores the full block.
+  - Verified on Qwen4 server: `graph_mtp` receives `n_outputs=0` catch-up graphs; on/off outputs have the same
+    hash `988840e4181d` on a 6,258-token prompt and the same 47/47 accepted drafts; short prompt hash
+    `8eee9f3a40b0`, 2/2 accepted. `qwen4exp` arch NMSE 1.38e-07; `--mtp-rows` passes; `test-alloc` passes including
+    the new unused-leaf test.
+- Bit-exact generated epilogues (`ggml-vulkan-codegen.cpp`): `precise` x, SCALE without bias is a plain multiply,
+  rope theta_scale travels as a push constant instead of a compile-time literal; dispatch appends it and cache/push
+  size counts it. Added `FUSION_EXACT_NORM_SCALE` and `FUSION_EXACT_NORM_MUL_ROPE` cases (6/6 pass on Vulkan0).
+  The test uses head_dim 512 for RMS_NORM+SCALE: this fork's `rms_norm_small` serves unfused narrow rows and would
+  otherwise compare two different base kernels rather than the fused epilogue against the same ops separately.
+  Qwen4 PPL (2 chunks, c 512, LOCAL.md): generated epilogues on 9.3543, codegen off 9.3974 (inside +/- 1.06).
+
+Gates: Vulkan op suite 28,849/28,849; Vulkan arch suite 176/176; qwen4exp arch 1.38e-07; test-alloc passes.
+
+Served A/B vs halo-box 290950038 on Qwen4 (8 prompts x 128 tokens + 6,258-token prompt, production preset,
+shortlist on umallama only, production router stopped):
+- umallama: pp 1998.3 / 1995.5 t/s, tg 103.92 / 104.36 t/s, accepted 609/1201.
+- halo-box: pp 1895.4 / 1925.5 t/s, tg 75.53 / 75.48 t/s, accepted 625/1159.
+umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cancelled when another session's
+28-core model-ref job held the box; its single completed um arm was contaminated (pp 2097.5, tg 99.28).
