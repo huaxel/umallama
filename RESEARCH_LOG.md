@@ -1140,7 +1140,7 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
 ### 2026-12-25: merged upstream llama.cpp 5090ef288 (30 commits)
 
 - Merge commit `b3c69e40f`; conflicts in `ggml-vulkan.cpp`, `mul_mmq_cm1.comp` and `mul_mmq_cm1_funcs.glsl`
-  resolved keeping our fork plus upstream's Intel Xeon2 int8 coopmat (`cm1_int_xe2`) support. Our `cm1_create_pf`
+  resolved keeping our fork plus upstream's Intel Xe2 int8 coopmat (`cm1_int_xe2`) support. Our `cm1_create_pf`
   and `GGML_VK_REUSE_F16_B` code untouched; our lightning-indexer GEMM call sites updated to the new
   `ggml_vk_guess_matmul_pipeline_*_map` signature that now takes `type_b` (F32).
 - Upstream relevant changes: Xe2 int8 coopmat, `e4b54f391` softmax sweep fusion, `2227b5a97` FA flip/q_in_regs
