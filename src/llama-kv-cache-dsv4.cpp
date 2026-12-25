@@ -1049,8 +1049,7 @@ void llama_dsv4_comp_state::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_
         return;
     }
 
-    clear(seq_id_dst, true);
-
+    // the snapshot planes of the destination are not cleared: rs_max is 0 until it decodes
     // with a pending rollback, the state of the source is in a snapshot plane
     sc_info.ssrc.push_back(rollback*n_stream + (uint32_t) seq_id_src);
     sc_info.sdst.push_back((uint32_t) seq_id_dst);
@@ -1248,7 +1247,8 @@ llama_kv_cache_dsv4::llama_kv_cache_dsv4(
     n_seq_max(n_seq_max),
     n_rs_seq(n_rs_seq),
     rs_idx(n_seq_max, 0),
-    rs_max(n_seq_max, 0) {
+    rs_max(n_seq_max, 0),
+    clear_pending(n_seq_max, false) {
 
     const layer_filter_cb filter_raw = [&](int32_t il) {
         if (filter && !filter(il)) {
@@ -1645,6 +1645,9 @@ void llama_kv_cache_dsv4::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_ds
     lid_state->seq_cp(seq_id_src, seq_id_dst, rs_idx[seq_id_src]);
 
     if (seq_id_src != seq_id_dst) {
+        // the copy replaces all the data, and a copy of a cleared sequence is cleared too
+        clear_pending[seq_id_dst] = clear_pending[seq_id_src];
+
         rs_idx[seq_id_dst] = 0;
         rs_max[seq_id_dst] = 0;
     }
@@ -1898,6 +1901,28 @@ void llama_kv_cache_dsv4::refill_comp_mirrors() {
     }
 }
 
+void llama_kv_cache_dsv4::apply_clears() {
+    for (uint32_t seq_id = 0; seq_id < n_seq_max; ++seq_id) {
+        if (clear_pending[seq_id]) {
+            clear_compressed_data((llama_seq_id) seq_id);
+            clear_pending[seq_id] = false;
+        }
+    }
+}
+
+void llama_kv_cache_dsv4::clear_compressed_data(llama_seq_id seq_id) {
+    //TODO: do not clear the kv-cache during `seq_rm`, ref: https://github.com/ggml-org/llama.cpp/pull/26490#discussion_r3798143663
+    for (const llama_kv_cache * kv : { kv_csa.get(), kv_hca.get(), kv_lid.get() }) {
+        for (uint32_t il : kv->get_layer_ids()) {
+            dsv4_clear_tensor_stream(kv->get_k_storage(il), (uint32_t) seq_id);
+        }
+    }
+
+    csa_state->clear(seq_id, true);
+    hca_state->clear(seq_id, true);
+    lid_state->clear(seq_id, true);
+}
+
 void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     if (seq_id < 0) {
         kv_csa->clear(data);
@@ -1906,25 +1931,24 @@ void llama_kv_cache_dsv4::clear_compressed(llama_seq_id seq_id, bool data) {
     } else {
         GGML_ASSERT((uint32_t) seq_id < n_seq_max);
 
-        const auto clear_seq = [seq_id, data](llama_kv_cache * kv) {
-            kv->seq_rm(seq_id, -1, -1);
-
-            if (data) {
-                //TODO: do not clear the kv-cache during `seq_rm`, ref: https://github.com/ggml-org/llama.cpp/pull/26490#discussion_r3798143663
-                for (uint32_t il : kv->get_layer_ids()) {
-                    dsv4_clear_tensor_stream(kv->get_k_storage(il), (uint32_t) seq_id);
-                }
-            }
-        };
-
-        clear_seq(kv_csa.get());
-        clear_seq(kv_hca.get());
-        clear_seq(kv_lid.get());
+        kv_csa->seq_rm(seq_id, -1, -1);
+        kv_hca->seq_rm(seq_id, -1, -1);
+        kv_lid->seq_rm(seq_id, -1, -1);
     }
 
-    csa_state->clear(seq_id, data);
-    hca_state->clear(seq_id, data);
-    lid_state->clear(seq_id, data);
+    if (seq_id < 0) {
+        csa_state->clear(seq_id, data);
+        hca_state->clear(seq_id, data);
+        lid_state->clear(seq_id, data);
+
+        std::fill(clear_pending.begin(), clear_pending.end(), false);
+    } else if (data) {
+        if (csa_state->sc_info.empty()) {
+            clear_compressed_data(seq_id);
+        } else {
+            clear_pending[seq_id] = true;
+        }
+    }
 
     if (seq_id >= 0) {
         rs_idx[seq_id] = 0;
@@ -2324,6 +2348,8 @@ bool llama_kv_cache_dsv4_context::apply() {
         csa_state->apply_copies(sc_info_csa);
         hca_state->apply_copies(sc_info_hca);
         lid_state->apply_copies(sc_info_lid);
+
+        kv->apply_clears();
     }
 
     kv->refill_comp_mirrors();

@@ -159,6 +159,9 @@ public:
 
     uint32_t get_n_seq_max() const;
 
+    // clear the sequences that were removed after a copy was queued, call after the copies
+    void apply_clears();
+
     // copy the sources into their mirrors after a state read
     void refill_comp_mirrors();
 
@@ -185,6 +188,9 @@ private:
 
     bool comp_mirrors_stale = false;
 
+    // [n_seq_max] compressed data to clear with the next update: a queued copy can still need it
+    std::vector<bool> clear_pending;
+
     std::unique_ptr<llama_kv_cache_iswa> kv_raw;
     std::unique_ptr<llama_kv_cache>      kv_csa;
     std::unique_ptr<llama_kv_cache>      kv_hca;
@@ -194,6 +200,7 @@ private:
     std::unique_ptr<llama_dsv4_comp_state> lid_state;
 
     void clear_compressed(llama_seq_id seq_id, bool data);
+    void clear_compressed_data(llama_seq_id seq_id);
 };
 
 // DSV4 raw attention only uses the SWA half of kv_raw. The base half is kept

@@ -662,19 +662,6 @@ struct case_fork_restored : ctx_test {
         return "a copy of a restored sequence matches the original after the source is dropped";
     }
 
-    std::string skip_reason(model_run & mr) const override {
-        char arch_name[64] = {};
-        llama_model_meta_val_str(mr.model, "general.architecture", arch_name, sizeof(arch_name));
-
-        // TODO: DSV4 copies its compressor state at the next decode, after the source is already cleared
-        const llm_arch arch = llama_arch_from_string(arch_name);
-        if (arch == LLM_ARCH_DEEPSEEK4 || arch == LLM_ARCH_DEEPSEEK41) {
-            return "the copy is deferred past the removal of the source";
-        }
-
-        return ctx_test::skip_reason(mr);
-    }
-
     case_result run(model_run & mr) const override {
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
 
@@ -722,6 +709,85 @@ struct case_fork_restored : ctx_test {
     }
 };
 
+// copy a sequence, then use the state of the copy before any decode: load an older checkpoint into it (the server does this
+// when the prompts split before the end of the source), or save it and load it in another context
+struct case_fork_state : ctx_test {
+    explicit case_fork_state(bool save) : save(save) {}
+
+    test_group group() const override { return TEST_GROUP_RS; }
+
+    const char * name() const override { return save ? "fork-save" : "fork-ckpt"; }
+
+    const char * description() const override {
+        return "the state of a copied sequence can be saved or replaced before the next decode";
+    }
+
+    case_result run(model_run & mr) const override {
+        const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(mr.model));
+
+        constexpr llama_pos n_ckpt   = 30;
+        constexpr llama_pos n_prompt = 40;
+        constexpr llama_pos n_next   = 12;
+
+        const llama_pos p0 = save ? n_prompt : n_ckpt;
+
+        ctx_opts opts;
+        opts.n_ctx      = 256;
+        opts.n_batch    = 64;
+        opts.n_ubatch   = 64;
+        opts.n_seq_max  = 2;
+        opts.kv_unified = 1;
+
+        llama_context_ptr ctx     = mr.ctx(opts);
+        llama_context_ptr ctx_dst = mr.ctx(opts);
+        llama_context_ptr ctx_ref = mr.ctx(opts);
+        if (!ctx || !ctx_dst || !ctx_ref) {
+            return case_result::fail();
+        }
+
+        std::vector<uint8_t> state;
+        CTX_REQUIRE(decode_gen(ctx.get(), n_vocab, 0, 0, n_ckpt) &&
+                    get_seq_state(ctx.get(), 0, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state) &&
+                    decode_gen(ctx.get(), n_vocab, 0, n_ckpt, n_prompt) &&
+                    decode_gen(ctx_ref.get(), n_vocab, 0, 0, n_ckpt) &&
+                    (!save || decode_gen(ctx_ref.get(), n_vocab, 0, n_ckpt, n_prompt)),
+                "the prompt decode failed");
+
+        llama_memory_seq_cp(llama_get_memory(ctx.get()), 0, 1, -1, -1);
+
+        if (save) {
+            CTX_REQUIRE(get_seq_state(ctx.get(), 1, 0, state) && set_seq_state(ctx_dst.get(), 1, 0, state),
+                    "the state copy failed");
+        } else {
+            CTX_REQUIRE(set_seq_state(ctx.get(), 1, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, state) &&
+                        llama_memory_seq_rm(llama_get_memory(ctx.get()), 1, p0, -1),
+                    "the checkpoint restore failed");
+        }
+
+        llama_context * ctx_cur = save ? ctx_dst.get() : ctx.get();
+
+        logits_diff diff;
+        for (llama_pos pos = p0; pos < p0 + n_next; ++pos) {
+            const llama_token tok = gen_token(n_vocab, 1, pos + 100);
+
+            std::vector<float> logits;
+            std::vector<float> logits_ref;
+            CTX_REQUIRE(decode_one(ctx_cur,       tok, pos, 1) && get_current_logits(ctx_cur,       logits) &&
+                        decode_one(ctx_ref.get(), tok, pos, 0) && get_current_logits(ctx_ref.get(), logits_ref),
+                    "the decode after the copy failed at pos " + std::to_string(pos));
+
+            diff.add(logits.data(), logits_ref.data(), logits.size());
+        }
+
+        CTX_REQUIRE(diff.nmse() <= NMSE_THRESHOLD, "logits mismatch after the copy (nmse " + std::to_string(diff.nmse()) + ")");
+
+        return case_result::pass();
+    }
+
+private:
+    const bool save;
+};
+
 std::vector<ctx_test_ptr> make_rs_cases() {
     std::vector<ctx_test_ptr> cases;
 
@@ -735,6 +801,8 @@ std::vector<ctx_test_ptr> make_rs_cases() {
     cases.push_back(std::make_unique<case_fork_rollback>(false));
     cases.push_back(std::make_unique<case_fork_rollback>(true));
     cases.push_back(std::make_unique<case_fork_restored>());
+    cases.push_back(std::make_unique<case_fork_state>(false));
+    cases.push_back(std::make_unique<case_fork_state>(true));
 
     return cases;
 }

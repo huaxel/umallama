@@ -178,6 +178,9 @@ struct llama_context {
     // state save/load
     //
 
+    // call before the state is read or written
+    void state_prepare();
+
     size_t state_get_size();
     size_t state_get_data(      uint8_t * dst, size_t size);
     size_t state_set_data(const uint8_t * src, size_t size);
