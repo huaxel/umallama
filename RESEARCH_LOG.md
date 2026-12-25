@@ -1135,3 +1135,18 @@ umallama is +4.4% on prompt and +38.4% on served decode. Qwen3.6 arms were cance
 - Handing the target rows to the draft through host memory (halo's choice on Vulkan) was neutral on Qwen3.6 and 2-3% slower on
   Qwen4 prompts: not taken.
 - Lesson: profile the served configuration. `llama-bench` and the model-level A/Bs so far ran without n_rs_seq.
+
+
+### 2026-12-25: merged upstream llama.cpp 5090ef288 (30 commits)
+
+- Merge commit `b3c69e40f`; conflicts in `ggml-vulkan.cpp`, `mul_mmq_cm1.comp` and `mul_mmq_cm1_funcs.glsl`
+  resolved keeping our fork plus upstream's Intel Xeon2 int8 coopmat (`cm1_int_xe2`) support. Our `cm1_create_pf`
+  and `GGML_VK_REUSE_F16_B` code untouched; our lightning-indexer GEMM call sites updated to the new
+  `ggml_vk_guess_matmul_pipeline_*_map` signature that now takes `type_b` (F32).
+- Upstream relevant changes: Xe2 int8 coopmat, `e4b54f391` softmax sweep fusion, `2227b5a97` FA flip/q_in_regs
+  for AMD proprietary driver 26.12.1+ (RADV unaffected), `38eff1303` skip startup mmap prefetch for host-resident
+  MoE experts, server embedding-pool span API, GLM-5.4 text. No RADV serving path changes.
+- Verification on merged tree: Vulkan ops 28,857/28,857; Vulkan arch 177/177; CPU arch 167/167; ROCm build and
+  arch 176/176; Qwen4 PPL (2 chunks, c=512, `/tmp/ppl_final.txt`) 9.3543, identical to baseline; fork env
+  inventory regenerated against new merge base 5090ef288 (59 variables).
+- Not installed yet; GitHub main only.
