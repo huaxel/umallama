@@ -201,3 +201,30 @@ block, so the 949.2 vs 937.8 ms comparison is **ubatch 2 only**; ubatch 1 was ne
 ~86 ms wall gap at 4K (4.8%) cannot sit in ubatch 2's 11 ms. Measured and settled today: the lightning indexer GEMM
 (-0.2% 4K, +3.2% 32K, +4.5% 64K) and the upstream merges. Open: `~/bench36/ubatch-profile.py` (all blocks, all rows,
 grouped by ubatch) on an idle card, then the same for the two-ubatch wall; no kernel port is justified before that.
+
+## Left-field research tracks (2026-12-25 to 2026-12-26)
+
+Six tracks were investigated and closed; one landed in production and five failed their kill criteria:
+
+1. **Expert-overlap pruning of MTP verify batches** (`r1`, Vulkan GPU, Qwen4-35B-A3B): **[closed, NO-GO]**.
+   Real routing already overlaps strongly (`U(4) = 20.21` vs 32 unbatched, saving 36.8% of expert reads at prod
+   `n-max 3`; `U(9) = 33.56`, saving 53.4%). Verify depth is capped by draft acceptance collapse (0.72 -> 0.41),
+   not expert union size.
+2. **Workload-calibrated static MoE packing / mixed quant** (`r2`, Vulkan GPU, Qwen4-35B-A3B): **[closed, NO-GO]**.
+   Single-corpus routing is skewed (Gini 0.74-0.80 across prose, code, sql_json; 2,091 decode tokens), but hot
+   expert sets are domain-specific: combined top-32 share drops to 51.9% (< 55% stop gate), cross-corpus top-32
+   Jaccard is 0.053-0.255, and 3-way top-8 Jaccard is 0.000 across all 40 layers.
+3. **Adaptive K in Qwen4 QSA selected-key attention** (`r3`, CPU proxy + 8K full-model PPL): **[closed, NO-GO]**.
+   Threshold/entropy gating loses 25-45% attention accuracy at matched cells; cumulative mass 0.9 cuts ~11% of
+   selected cells (~1% wall ceiling) and degrades 8K PPL more than fixed K=1808 (+0.92% vs +0.49%).
+4. **CPU drafter on idle Zen 5 cores beside iGPU verifier** (`r4`, CPU benchmark): **[closed, NO-GO]**.
+   Lookup drafters take 0.1-55 us p50 in a ~25 ms decode step (~0.2% ceiling) and already avoid DRAM; usable
+   single-CCD L3 budget is ~16 MiB (24 MiB spills 42% to DRAM), with no tiny checkpoint competitive against
+   0.65-accept MTP.
+5. **CoW / bounded-rollback GDN+QSA slot forking** (`r5`): **[landed 2026-12-25]** (`30ac2cfec..728e66b54`,
+   installed as `728e66b54758-slim-20261225-233923`, plus graceful router shutdown save `c8f00838` in dotfiles).
+6. **Fork-entropy guided 4B -> 35B dual-model cascade** (`r6`, Vulkan GPU, Qwen3.5-4B Q8_0 vs Qwen4-35B-A3B,
+   1,195 teacher-forced positions): **[closed, NO-GO]**. Failed pre-registered gates (`enrichment@10% = 2.49 < 3.0`,
+   `captured_regret@10% = 0.235 < 0.50`, base disagreement 29.5%, AUC 0.828). Ablation: `fork` alone is weak
+   (AUC 0.640) and simple `1 - p1` beats `fork + entropy` (AUC 0.840 vs 0.828). Combined with stale-KV /
+   windowed-oracle prefill cost, closed.
