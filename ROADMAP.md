@@ -131,8 +131,8 @@ existence of a gfx1151 tuning table.
 
 | # | item | what it is | our ceiling | cost | next action |
 |---|---|---|---:|---|---|
-| S1 | Shared expert on a second stream (`STRATA_SH_STREAM`) | routed and shared experts overlap on two queues; +1.8% IQ4_XS, +6.7% Q4_K_XL at 8K on Linux gfx1151, negative on Windows | **[their claim] on HIP**; our earlier estimate capped all small-dispatch savings near 6% | medium | our ROCm already has `GGML_CUDA_GRAPH_OPT=1` concurrent-stream interleave; extend it to the shared expert and A/B. Kill under +2% |
-| S2 | hipBLASLt tuning override for production prefill shapes | a per-shape solution table replaces the library's heuristic; 3.1-14.1x per GEMM (median 6.2x) on their shapes | **[their claim]** per GEMM; our whole-model `ROCBLAS_USE_HIPBLASLT=1` gave only +2.0-2.2% Qwen4 prefill | medium | their tables are for hipBLASLt 1.4/1.5 (100400/100401/100500) and ours is 1.2.2 (100202), so generate our own: our library exports `HIPBLASLT_TUNING_OVERRIDE_FILE`, `HIPBLASLT_LOG_LEVEL` and `HIPBLASLT_BENCH_PERF_ALL`, which is enough to enumerate and time every candidate solution for the 12-20 shapes that matter. Kill at +3% whole-model |
+| S1 | Shared expert on a second stream (`STRATA_SH_STREAM`) | routed and shared experts overlap on two queues; +1.8% IQ4_XS, +6.7% Q4_K_XL at 8K on Linux gfx1151, negative on Windows | **[measured here] -5.3% (`d=0`) / -7.2% (`d=8192`)** on Qwen4-35B-A3B ROCm `tg128` (ABBA, 39/39 layers concurrent, MMVQ grouping preserved) | medium | **[closed, NO-GO 2026-12-26]**: decode is memory-bandwidth bound on UMA gfx1151; 2nd-stream sync overhead and L2 contention regress throughput (`52.08 -> 49.31` at d=0, `47.17 -> 43.77` at d=8192). Prototype reverted. |
+| S2 | hipBLASLt tuning override for production prefill shapes | a per-shape solution table replaces the library's heuristic; 3.1-14.1x per GEMM (median 6.2x) on their shapes | **[measured here] +0.56% vs stock rocBLAS** (+4.37% vs default hipBLASLt) on Qwen4-35B-A3B ROCm `pp4096` (ABBA, 11/11 shapes overridden) | medium | **[closed, NO-GO 2026-12-26]**: micro-tuner found -117 ms/pass over default hipBLASLt 1.2.2 (`1451.1 -> 1514.5 t/s`), but stock rocBLAS/Tensile already runs `1506.2 t/s` (+0.56%, below +3% kill gate). Prototype reverted. |
 | S3 | Decode layouts: packed Q8_0 and Q6_K weights, 4-row BF16 GEMV, one-cell-per-thread attention scores (`STRATA_Q8_PACKED`, `STRATA_Q6_PACKED`, `STRATA_MMVF_ROWS`, `STRATA_ATTN_LANECELL`) | decode kernels that read packed weights without a per-launch unpack | [measured here] our ROCm decode already took the K-quant path (`kq_wide`, 1511 dispatches/token, +4.6%); the Q6_K LM head is the remaining big read | medium | profile the ROCm decode head and KV append again; port only the shape that shows above 2% |
 | S4 | Long-prompt QSA machinery: wide top-k above ~90k cells, exact thread scorer (+8.7% at 131k, +16.4% at 230k on their cards) | block selection and exact scoring for sparse attention | **[their claim]**; our preset serves 131k context, so production prompts can reach it | low-medium | measure our own Qwen4 prefill at 16k / 32k / 64k / 131k with the perf logger. This decides both S4 and halo item 3: if top-k and scoring are small at 32k, the QSA kernel buys less than the 42 ms measured at 4k |
 | S5 | Chunked GDN with the output norm fused inside (16-token chunks, FP16 WMMA) | same family as halo's, smaller chunk | [measured here] halo's CL=32 chunk took GDN 50.0 -> 35.1 ms; strata report only 1.5-2% over their own default | low | op-level A/B of CL=16 vs CL=32 before porting anything |
@@ -184,8 +184,11 @@ remains (2026-12-24 head-to-head: +1.5% / +3.1% / +4.6% at 4K / 32K / 64K).
    and now measured at model level (-0.8%, `pp4096`); conv is only 2.1% of a
    pass, so 2.1% was the ceiling all along. G2 is the same kernel work; do not
    expect more from it.
-4. S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream). The only
-   two ROCm items with a plausible wide effect; S3 is shape-hunting afterwards.
+4. ~~S2 (hipBLASLt override) on ROCm, then S1 (shared-expert stream)~~ **closed 2026-12-26 (both NO-GO)**:
+   S2 beat default hipBLASLt (+4.37%, `1451.1 -> 1514.5 t/s`) on all 11 Qwen4 `pp4096` shapes, but only +0.56%
+   over stock rocBLAS (`1506.2 t/s`, kill gate +3%); S1 scheduled 39/39 concurrent MoE/shared-expert regions
+   (parity NMSE 2.18e-07) but regressed decode -5.3% at d=0 (`52.08 -> 49.31 t/s`) and -7.2% at d=8192
+   (`47.17 -> 43.77 t/s`, kill gate +2%). Both prototypes reverted.
 5. ~~halo 3 (QSA selected-key kernel)~~ **done 2026-12-24**: +2.4% at pp4096, +9.9% at 32K, +11.1% at 64K, perplexity
    unchanged. See [docs/QSA_SEL_ATTENTION.md](docs/QSA_SEL_ATTENTION.md).
 
